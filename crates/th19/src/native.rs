@@ -200,6 +200,7 @@ fn observe_update(base: usize, app: usize, step: impl FnOnce() -> i32) -> i32 {
     report(json!({
         "event": "versus_update", "sample": sample, "before": pre_round.frame, "after": post_round.frame,
         "inputs": post_round.inputs, "native_result": result, "update_us": micros,
+        "input_replay_matches": after.poll().map(|poll| poll.first_difference().is_none()),
         "input_polls": activity.input_polls, "draws_inside_update": activity.draws, "draws_total": DRAWS.load(Ordering::Relaxed),
         "allocations_in_game_allocator": activity.allocations, "allocated_bytes": activity.allocated_bytes,
         "frees_in_game_allocator": activity.frees, "changed_bytes": changed, "shadow_round_trip": verified,

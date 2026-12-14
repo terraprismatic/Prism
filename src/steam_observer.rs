@@ -128,6 +128,8 @@ pub fn observe(pid: u32, seconds: u64) -> Result<(), Box<dyn std::error::Error>>
     let mut callbacks_reported = false;
     let mut journal = VersusJournal::default();
     let mut last_inputs = None;
+    let mut input_matches = 0u64;
+    let mut input_mismatches = 0u64;
     while Instant::now() < until {
         let mode = word(&process, base + layout::MODE).zip(word(&process, base + layout::MATCHUP));
         if mode != last_mode {
@@ -135,7 +137,19 @@ pub fn observe(pid: u32, seconds: u64) -> Result<(), Box<dyn std::error::Error>>
             last_mode = mode;
         }
         if let Some(round) = Round::human_versus(&process, base) {
-            journal.sample(&process, base, round);
+            if let Some(poll) = journal.sample(&process, base, round) {
+                if let Some((player, offset)) = poll.first_difference() {
+                    input_mismatches += 1;
+                    if input_mismatches <= 5 {
+                        println!(
+                            "{}",
+                            json!({"event":"input_mismatch","player":player+1,"offset":offset,"frame":round.frame,"inputs":round.inputs})
+                        );
+                    }
+                } else {
+                    input_matches += 1;
+                }
+            }
             let rng = Round::rng(&process, base);
             if Round::human_versus(&process, base) == Some(round) {
                 if !callbacks_reported
@@ -182,6 +196,7 @@ pub fn observe(pid: u32, seconds: u64) -> Result<(), Box<dyn std::error::Error>>
         json!({ "event": "observation_complete", "unique_frames": frames, "skipped_frame_numbers": missed,
             "candidate_checkpoints": journal.captured, "max_rewind_frames_in_shadow": journal.max_rewind_frames,
             "layout_changes": journal.layout_changes, "audit_failures": journal.audit_failures,
+            "input_matches":input_matches,"input_mismatches":input_mismatches,
             "verified_eight_frame_shadow_round_trips": journal.verified_eight_frame_windows })
     );
     Ok(())

@@ -1,5 +1,6 @@
 //! Touhou 19 v1.10c frame layout and diagnostics.
 
+pub mod input;
 pub mod layout;
 pub mod observe;
 

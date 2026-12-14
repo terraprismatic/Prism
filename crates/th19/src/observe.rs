@@ -1,4 +1,5 @@
 use crate::checkpoint::{Checkpoint, Region, Window};
+use crate::input::{InputBlock, Poll};
 use crate::layout;
 
 /// Reads named state from the version-checked Touhou 19 image.
@@ -93,7 +94,7 @@ pub(crate) fn capture(
     let p1 = word(memory, base + layout::P1_ROOT)? as usize;
     let p2 = word(memory, base + layout::P2_ROOT)? as usize;
     let [seed1, seed2, seed3, seed4] = layout::RNG_WORDS.map(|rva| base + rva);
-    let mut regions = Vec::with_capacity(11);
+    let mut regions = Vec::with_capacity(13);
     for (name, address, length) in [
         (
             "match_globals",
@@ -104,6 +105,16 @@ pub(crate) fn capture(
         ("match_task", task, layout::GAME_TASK_LEN),
         ("p1_input", base + layout::P1_INPUT, layout::INPUT_BLOCK_LEN),
         ("p2_input", base + layout::P2_INPUT, layout::INPUT_BLOCK_LEN),
+        (
+            "p1_previous",
+            base + layout::P1_PREVIOUS,
+            layout::INPUT_BLOCK_LEN,
+        ),
+        (
+            "p2_previous",
+            base + layout::P2_PREVIOUS,
+            layout::INPUT_BLOCK_LEN,
+        ),
         ("p1_player_prefix", p1, layout::PLAYER_PREFIX_LEN),
         ("p2_player_prefix", p2, layout::PLAYER_PREFIX_LEN),
         ("rng_1", seed1, 4),
@@ -122,6 +133,16 @@ pub(crate) fn capture(
         });
     }
     Some(Checkpoint(regions))
+}
+
+impl Checkpoint {
+    pub(crate) fn poll(&self) -> Option<Poll> {
+        let block = |name| InputBlock::decode(&self.0.iter().find(|r| r.name == name)?.bytes);
+        Some(Poll {
+            previous: [block("p1_previous")?, block("p2_previous")?],
+            current: [block("p1_input")?, block("p2_input")?],
+        })
+    }
 }
 
 /// Exercises the rollback storage against data read from an actual match.
@@ -144,7 +165,7 @@ impl VersusJournal {
         self.window.clear();
     }
 
-    pub fn sample(&mut self, memory: &impl GameMemory, base: usize, round: Round) -> Option<()> {
+    pub fn sample(&mut self, memory: &impl GameMemory, base: usize, round: Round) -> Option<Poll> {
         if self.previous == Some((round.address, round.frame)) {
             return None;
         }
@@ -154,6 +175,7 @@ impl VersusJournal {
         }
         let task = match_task(&update_tasks(memory, app)?, base)?;
         let snapshot = capture(memory, base, round, task)?;
+        let poll = snapshot.poll()?;
         if Round::human_versus(memory, base) != Some(round) {
             return None;
         }
@@ -183,7 +205,7 @@ impl VersusJournal {
                 }
             }
         }
-        Some(())
+        Some(poll)
     }
 }
 
