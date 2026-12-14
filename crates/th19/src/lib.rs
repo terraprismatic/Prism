@@ -2,6 +2,7 @@
 
 pub mod input;
 pub mod layout;
+pub mod movement;
 pub mod observe;
 
 mod checkpoint;

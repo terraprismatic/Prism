@@ -56,7 +56,8 @@ pub const ROUND_ROOT: usize = 0x1d1a54;
 pub const ROUND_LEN: usize = 0x180;
 pub const ROUND_FLAGS: usize = 0x140;
 pub const ROUND_ACTIVE: u32 = 0x04000000;
-pub const ROUND_PAUSED_OR_TRANSITION: u32 = 0x03010084;
+// 0x03000000 stays set after resuming. Only 0x10 tracks the open pause menu.
+pub const ROUND_PAUSED_OR_TRANSITION: u32 = 0x00010094;
 pub const ROUND_FRAME: usize = 0x14;
 pub const VERSUS_GLOBALS: usize = 0x22b0c0;
 pub const GLOBALS_LEN: usize = 0xa68;
@@ -64,7 +65,8 @@ pub const MODE: usize = VERSUS_GLOBALS + 0x194;
 pub const MATCHUP: usize = VERSUS_GLOBALS + 0x198;
 pub const P1_ROOT: usize = 0x1d1a64;
 pub const P2_ROOT: usize = 0x1d1aa0;
-pub const PLAYER_PREFIX_LEN: usize = 0x2100;
+pub const PLAYER_PREFIX_LEN: usize = 0x2234;
+pub const GAME_SPEED: usize = 0x1c6418;
 
 pub const APP_ROOT: usize = 0x1d1a24;
 pub const UPDATE_LIST: usize = 0x18;

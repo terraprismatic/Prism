@@ -40,6 +40,14 @@ prism-check observe (Get-Process th19).Id 15
 
 The observer opens a read-only handle, checks the executable hash and live instructions, then samples the two players, inputs, match globals, round, task data and four RNG words. It keeps eight adjacent changes and periodically verifies both endpoints by undoing and reapplying those changes in private memory. A frame gap, pause or incompatible layout breaks the history. A successful audit covers only the sampled regions. External sampling can catch an update in progress, and these regions omit dynamic entities, allocation lifetimes and presentation state. No game memory is restored.
 
+Move both players and hold/release buttons during observation. After sampling, two local GGRS peers replay the input and ordinary player movement with a three-tick packet delay and zero local input delay. Each segment starts with a captured checkpoint. The peers then advance from held-button masks alone. The final JSON includes `ggrs_replay`.
+
+* `confirmed_frames` counts input frames checked on both peers, including the device and gameplay timers. `movement_frames` counts frames checked for position, velocity, direction, focus, speed and the 33-position trail.
+* `peer_rewinds` counts corrections across both peers. A trace with no corrections does not exercise rollback. The two mismatch counters count confirmed frames where either peer disagrees with the game.
+* `excluded_samples` includes starting checkpoints and unsupported inputs. Pauses and gaps split the trace. Time scaling and forced movement can disable movement checks. Respawns and other scripted changes can cause mismatches. A zero frame count means the corresponding check did not run.
+
+This is a partial replay. It cannot yet resimulate enemies, projectiles, attacks, collisions, RNG progression or round transitions. A successful movement test does not enable online matches.
+
 For standalone v1.10c, `prism-check rollback-layout GAME_FOLDER` checks the on-disk calls. Use `prism-check probe GAME_FOLDER PROFILE PRISM_TH19.dll STAGE_PARENT` with a thcrap profile to prepare a separate directory and launch it. The module records input polls, update and draw boundaries, selected allocation calls and up to 120 Versus update samples in `prism-probe.jsonl`. Close the staged game before removing its directory.
 
 ## Host a signaling endpoint

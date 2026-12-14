@@ -122,6 +122,7 @@ pub fn observe(pid: u32, seconds: u64) -> Result<(), Box<dyn std::error::Error>>
     );
     let until = Instant::now() + Duration::from_secs(seconds);
     let mut last_mode = None;
+    let mut last_flags = None;
     let mut last_round = None;
     let mut frames = 0u64;
     let mut missed = 0u64;
@@ -130,15 +131,27 @@ pub fn observe(pid: u32, seconds: u64) -> Result<(), Box<dyn std::error::Error>>
     let mut last_inputs = None;
     let mut input_matches = 0u64;
     let mut input_mismatches = 0u64;
+    let mut trace = prism_netplay::th19_replay::Trace::default();
     while Instant::now() < until {
+        if let Some(address) = word(&process, base + layout::ROUND_ROOT)
+            && address != 0
+            && let Some(flags) = word(&process, address as usize + layout::ROUND_FLAGS)
+            && last_flags != Some(flags)
+        {
+            last_flags = Some(flags);
+            println!(
+                "{}",
+                json!({"event":"round_flags","flags":format!("{flags:08x}"),"frame":word(&process,address as usize+layout::ROUND_FRAME)})
+            );
+        }
         let mode = word(&process, base + layout::MODE).zip(word(&process, base + layout::MATCHUP));
         if mode != last_mode {
             println!("{}", json!({ "event": "game_mode", "mode": mode }));
             last_mode = mode;
         }
         if let Some(round) = Round::human_versus(&process, base) {
-            if let Some(poll) = journal.sample(&process, base, round) {
-                if let Some((player, offset)) = poll.first_difference() {
+            if let Some(sample) = journal.sample(&process, base, round) {
+                if let Some((player, offset)) = sample.poll.first_difference() {
                     input_mismatches += 1;
                     if input_mismatches <= 5 {
                         println!(
@@ -149,6 +162,10 @@ pub fn observe(pid: u32, seconds: u64) -> Result<(), Box<dyn std::error::Error>>
                 } else {
                     input_matches += 1;
                 }
+                if last_round.is_some_and(|(address, _)| address != round.address) {
+                    trace.interrupt();
+                }
+                trace.push(round.frame, sample);
             }
             let rng = Round::rng(&process, base);
             if Round::human_versus(&process, base) == Some(round) {
@@ -187,13 +204,16 @@ pub fn observe(pid: u32, seconds: u64) -> Result<(), Box<dyn std::error::Error>>
             }
         } else {
             journal.interrupt();
+            trace.interrupt();
             last_round = None;
         }
         std::thread::sleep(Duration::from_millis(4));
     }
+    let replay = trace.verify()?;
     println!(
         "{}",
         json!({ "event": "observation_complete", "unique_frames": frames, "skipped_frame_numbers": missed,
+            "ggrs_replay":replay,
             "candidate_checkpoints": journal.captured, "max_rewind_frames_in_shadow": journal.max_rewind_frames,
             "layout_changes": journal.layout_changes, "audit_failures": journal.audit_failures,
             "input_matches":input_matches,"input_mismatches":input_mismatches,

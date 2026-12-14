@@ -1,6 +1,7 @@
 use crate::checkpoint::{Checkpoint, Region, Window};
 use crate::input::{InputBlock, Poll};
 use crate::layout;
+use crate::movement::{Movement, Sample};
 
 /// Reads named state from the version-checked Touhou 19 image.
 pub trait GameMemory {
@@ -94,7 +95,7 @@ pub(crate) fn capture(
     let p1 = word(memory, base + layout::P1_ROOT)? as usize;
     let p2 = word(memory, base + layout::P2_ROOT)? as usize;
     let [seed1, seed2, seed3, seed4] = layout::RNG_WORDS.map(|rva| base + rva);
-    let mut regions = Vec::with_capacity(13);
+    let mut regions = Vec::with_capacity(14);
     for (name, address, length) in [
         (
             "match_globals",
@@ -121,6 +122,7 @@ pub(crate) fn capture(
         ("rng_2", seed2, 4),
         ("rng_3", seed3, 4),
         ("rng_4", seed4, 4),
+        ("game_speed", base + layout::GAME_SPEED, 4),
     ] {
         let mut bytes = vec![0; length];
         if address == 0 || !memory.read(address, &mut bytes) {
@@ -136,6 +138,17 @@ pub(crate) fn capture(
 }
 
 impl Checkpoint {
+    fn movement(&self) -> Option<[Movement; 2]> {
+        let bytes = |name| self.0.iter().find(|r| r.name == name).map(|r| &r.bytes[..]);
+        if bytes("game_speed")? != 1.0f32.to_le_bytes() {
+            return None;
+        }
+        Some([
+            Movement::decode(bytes("p1_player_prefix")?)?,
+            Movement::decode(bytes("p2_player_prefix")?)?,
+        ])
+    }
+
     pub(crate) fn poll(&self) -> Option<Poll> {
         let block = |name| InputBlock::decode(&self.0.iter().find(|r| r.name == name)?.bytes);
         Some(Poll {
@@ -165,7 +178,12 @@ impl VersusJournal {
         self.window.clear();
     }
 
-    pub fn sample(&mut self, memory: &impl GameMemory, base: usize, round: Round) -> Option<Poll> {
+    pub fn sample(
+        &mut self,
+        memory: &impl GameMemory,
+        base: usize,
+        round: Round,
+    ) -> Option<Sample> {
         if self.previous == Some((round.address, round.frame)) {
             return None;
         }
@@ -175,7 +193,10 @@ impl VersusJournal {
         }
         let task = match_task(&update_tasks(memory, app)?, base)?;
         let snapshot = capture(memory, base, round, task)?;
-        let poll = snapshot.poll()?;
+        let sample = Sample {
+            poll: snapshot.poll()?,
+            movement: snapshot.movement(),
+        };
         if Round::human_versus(memory, base) != Some(round) {
             return None;
         }
@@ -205,7 +226,7 @@ impl VersusJournal {
                 }
             }
         }
-        Some(poll)
+        Some(sample)
     }
 }
 
@@ -236,6 +257,10 @@ mod tests {
             (layout::P2_INPUT, 16),
         ]);
         assert_eq!(Round::human_versus(&memory, 0).unwrap().inputs, [4, 16]);
+        memory.insert(0x10000 + layout::ROUND_FLAGS, 0x07000010);
+        assert!(Round::human_versus(&memory, 0).is_none());
+        memory.insert(0x10000 + layout::ROUND_FLAGS, 0x07000000);
+        assert!(Round::human_versus(&memory, 0).is_some());
         memory.insert(layout::MATCHUP, 3);
         assert!(Round::human_versus(&memory, 0).is_none());
         memory.insert(layout::MATCHUP, 0);
