@@ -1,0 +1,19 @@
+# Replace this hostname and secret on your TURN server.
+realm=turn.example.com
+static-auth-secret=REPLACE_WITH_A_RANDOM_SECRET
+
+use-auth-secret
+fingerprint
+listening-port=3478
+min-port=49160
+max-port=49200
+no-cli
+no-multicast-peers
+
+# If this host sits behind NAT, supply its public and private addresses.
+# external-ip=PUBLIC_IP/PRIVATE_IP
+
+# Example signaling server environment:
+# PRISM_STUN_URL=stun:turn.example.com:3478
+# PRISM_TURN_URLS=turn:turn.example.com:3478?transport=udp
+# PRISM_TURN_SECRET must match static-auth-secret above.

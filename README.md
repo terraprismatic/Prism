@@ -1,0 +1,45 @@
+# Prism for Touhou 19
+
+Prism is a Windows development preview of a rollback netplay tool for Touhou 19. This build identifies installations, compares thcrap profiles, and connects two players for a compatibility check. Playable matches are pending deterministic save, restore, and frame stepping in the actual game.
+
+## Try the compatibility checker
+
+1. Open `prism-netplay.exe` and choose the folder containing `th19.exe`.
+2. Select **Stock** or an installed thcrap profile. Prism hashes the executable, data archives, patch engine, and ordered patch files. It shows **Th19Balance** and **Th19BalanceTest** separately.
+3. Run `prism-room-server.exe` for a local check with two launchers. Use the same `ws://127.0.0.1:7341/v1/signal` address in both. Click **Host room** in one launcher and copy its code into the other launcher. For remote players, use the same `wss://` signaling endpoint on both machines.
+
+You can also export two manifests and open either one in the other launcher. Exported manifests contain fingerprints and patch IDs. Local install paths are excluded.
+
+## Build and test
+
+Use Rust 1.91 or newer and the Visual Studio C++ build tools with x64 and x86 support.
+
+```powershell
+rustup target add i686-pc-windows-msvc
+cargo test --workspace --all-targets
+cargo run
+```
+
+`scripts/package.ps1` builds the Windows launcher, compatibility CLI, signaling server, and 32-bit thcrap probe and writes `dist/Prism-preview-win64.zip`. You supply your Touhou 19 and thcrap files.
+
+### Command-line checks
+
+```powershell
+prism-check profiles 'C:\Games\Touhou19'
+prism-check inspect 'C:\Games\Touhou19' 'lang_en-Th19Balance'
+prism-check compare .\local.json .\peer.json
+```
+
+For the standalone v1.10c probe, use `prism-check probe GAME_FOLDER PROFILE PRISM_TH19.dll STAGE_PARENT`. It prepares a separate game directory, launches the selected profile through thcrap, and reports that directory. The module writes `prism-probe.jsonl` there when it loads and when it sees the game input poll. Close the staged game before removing its directory. A probe report confirms input-loop access only.
+
+## Host a signaling endpoint
+
+Run `prism-room-server` behind a TLS reverse proxy and give both players the `wss://YOUR_HOST/v1/signal` URL. The server binds to `127.0.0.1:7341` by default. Set `PRISM_BIND` to select a different address.
+
+Set `PRISM_STUN_URL` to a reachable STUN server. For relay fallback, configure coturn using [deploy/turnserver.conf.example](deploy/turnserver.conf.example), then set `PRISM_TURN_URLS` and `PRISM_TURN_SECRET` in the signaling server's environment. Use the same secret as coturn. Expose TURN's listening port and relay range on the TURN host. The room server issues short-lived credentials to each participant. A room code expires after 15 minutes.
+
+For Caddy, use `reverse_proxy 127.0.0.1:7341` inside a site block for your signaling hostname. The service exposes `/healthz` for a liveness check.
+
+## Implementation references
+
+Prism uses GGRS for prediction and rollback. The executable catalog comes from thcrap’s version database. HiganRTool and Junowen document the behaviors of the Touhou 9 and Touhou 19 tools that informed Prism's design. [GGRS](https://github.com/gschup/ggrs) [thcrap version database](https://raw.githubusercontent.com/thpatch/thcrap-tsa/master/base_tsa/versions.js) [HiganRTool](https://github.com/Mako-th/HiganRTool) [Junowen](https://github.com/progre/junowen)

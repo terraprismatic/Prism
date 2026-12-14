@@ -1,0 +1,76 @@
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use prism_netplay::compatibility::{Manifest, identify};
+use prism_netplay::installation::{Installation, Profile, profiles};
+
+fn main() -> ExitCode {
+    match run(std::env::args_os().skip(1).collect()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
+    let help = "Usage:\n  prism-check profiles GAME_FOLDER\n  prism-check inspect GAME_FOLDER [PROFILE]\n  prism-check compare LOCAL.json PEER.json\n  prism-check probe GAME_FOLDER PROFILE PRISM_TH19.dll STAGE_PARENT";
+    match args.as_slice() {
+        [command, game] if command == "profiles" => {
+            for profile in profiles(Path::new(game))? {
+                println!("{}", profile.label());
+            }
+        }
+        [command, game] | [command, game, _] if command == "inspect" => {
+            let profile = arg_profile(args.get(2))?;
+            let install = Installation::scan(Path::new(game), profile)?;
+            println!("{}", serde_json::to_string_pretty(&install.manifest)?);
+        }
+        [command, local, peer] if command == "compare" => {
+            let local = parse_manifest(Path::new(local))?;
+            let peer = parse_manifest(Path::new(peer))?;
+            local.compare(&peer)?;
+            println!(
+                "Matching installation fingerprints ({} / {}).",
+                local.build_label(),
+                local.balance_label()
+            );
+        }
+        [command, game, profile, module, parent] if command == "probe" => {
+            let install = Installation::scan(Path::new(game), arg_profile(Some(profile))?)?;
+            if !identify(install.manifest.executable).is_some_and(|build| build.probe_available) {
+                return Err(format!(
+                    "The frame probe currently requires Standalone v1.10c. Found {}.",
+                    install.manifest.build_label()
+                )
+                .into());
+            }
+            let stage = install.stage(Path::new(parent), Some(Path::new(module)))?;
+            let path = stage.path().canonicalize()?;
+            let mut command = stage.command();
+            let _launcher = command.spawn()?;
+            stage.persist();
+            println!("{}", path.display());
+        }
+        [] => println!("{help}"),
+        _ => return Err(help.into()),
+    }
+    Ok(())
+}
+
+fn arg_profile(name: Option<&OsString>) -> Result<Profile, Box<dyn std::error::Error>> {
+    let label = name
+        .map(|name| name.to_str().ok_or("profile names must be UTF-8"))
+        .transpose()?;
+    Ok(match label {
+        None | Some("Stock") => Profile::Stock,
+        Some(name) => Profile::Thcrap(name.to_owned()),
+    })
+}
+
+fn parse_manifest(path: &Path) -> Result<Manifest, Box<dyn std::error::Error>> {
+    let path = PathBuf::from(path);
+    Ok(serde_json::from_reader(std::fs::File::open(path)?)?)
+}

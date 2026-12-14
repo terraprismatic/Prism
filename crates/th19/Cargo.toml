@@ -1,0 +1,13 @@
+[package]
+name = "prism-th19"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT"
+
+[lib]
+name = "prism_th19"
+crate-type = ["cdylib"]
+
+[target.'cfg(all(windows, target_arch = "x86"))'.dependencies]
+serde_json = "1"
