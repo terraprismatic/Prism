@@ -30,7 +30,17 @@ prism-check inspect 'C:\Games\Touhou19' 'lang_en-Th19Balance'
 prism-check compare .\local.json .\peer.json
 ```
 
-For the standalone v1.10c probe, use `prism-check probe GAME_FOLDER PROFILE PRISM_TH19.dll STAGE_PARENT`. It prepares a separate game directory, launches the selected profile through thcrap, and reports that directory. The module writes `prism-probe.jsonl` there when it loads and when it sees the game input poll. Close the staged game before removing its directory. A probe report confirms input-loop access only.
+### Rollback diagnostics
+
+Start Steam or standalone v1.10c normally and enter a local human vs human Versus round. In PowerShell, run the following for a 15-second sample.
+
+```powershell
+prism-check observe (Get-Process th19).Id 15
+```
+
+The observer opens a read-only handle, checks the executable hash and live instructions, then samples the two players, inputs, match globals, round, task data and four RNG words. It keeps eight adjacent changes and periodically verifies both endpoints by undoing and reapplying those changes in private memory. A frame gap, pause or incompatible layout breaks the history. A successful audit covers only the sampled regions. External sampling can catch an update in progress, and these regions omit dynamic entities, allocation lifetimes and presentation state. No game memory is restored.
+
+For standalone v1.10c, `prism-check rollback-layout GAME_FOLDER` checks the on-disk calls. Use `prism-check probe GAME_FOLDER PROFILE PRISM_TH19.dll STAGE_PARENT` with a thcrap profile to prepare a separate directory and launch it. The module records input polls, update and draw boundaries, selected allocation calls and up to 120 Versus update samples in `prism-probe.jsonl`. Close the staged game before removing its directory.
 
 ## Host a signaling endpoint
 

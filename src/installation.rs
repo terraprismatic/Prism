@@ -2,6 +2,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use prism_th19::layout;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -270,6 +271,11 @@ impl Installation {
                 "the probe requires the verified standalone v1.10c executable",
             ));
         }
+        if probe.is_some() {
+            let executable = self.root.join(GAME_FILES[0]);
+            layout::verify_image(&at(&executable, fs::read(&executable))?)
+                .map_err(|error| invalid(&executable, error))?;
+        }
         at(parent, fs::create_dir_all(parent))?;
         let parent = at(parent, parent.canonicalize())?;
         let directory = at(
@@ -339,13 +345,28 @@ impl Installation {
                 let probe_dir = thcrap_stage.join("repos/Prism/probe");
                 copy_file(probe, &bin_stage.join("prism_th19.dll"))?;
                 write_json(&probe_dir.join("patch.js"), &json!({ "id": "probe" }))?;
-                // Verified whole x86 instructions at the standalone 1.10c input poll.
+                let binhacks: serde_json::Map<_, _> = layout::CALLS
+                    .into_iter()
+                    .map(|site| {
+                        (
+                            site.name.to_owned(),
+                            json!({
+                                "addr": format!("Rx{:X}", site.rva),
+                                "expected": hex::encode(site.instruction),
+                                "code": format!("E8[{}]", site.name),
+                            }),
+                        )
+                    })
+                    .collect();
                 write_json(
                     &probe_dir.join("th19.v1.10c.js"),
                     &json!({
+                        "binhacks": binhacks,
                         "breakpoints": {
                             "prism_input_tick": {
-                                "addr": "RxB888A", "cavesize": 10, "expected": "6986242e0000d4030000"
+                                "addr": format!("Rx{:X}", layout::INPUT_POLL),
+                                "cavesize": layout::INPUT_POLL_BYTES.len(),
+                                "expected": hex::encode(layout::INPUT_POLL_BYTES),
                             }
                         }
                     }),

@@ -5,6 +5,10 @@ use std::process::ExitCode;
 use prism_netplay::compatibility::{Manifest, identify};
 use prism_netplay::installation::{Installation, Profile, profiles};
 
+#[cfg(windows)]
+#[path = "../steam_observer.rs"]
+mod steam_observer;
+
 fn main() -> ExitCode {
     match run(std::env::args_os().skip(1).collect()) {
         Ok(()) => ExitCode::SUCCESS,
@@ -16,7 +20,7 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
-    let help = "Usage:\n  prism-check profiles GAME_FOLDER\n  prism-check inspect GAME_FOLDER [PROFILE]\n  prism-check compare LOCAL.json PEER.json\n  prism-check probe GAME_FOLDER PROFILE PRISM_TH19.dll STAGE_PARENT";
+    let help = "Usage:\n  prism-check profiles GAME_FOLDER\n  prism-check inspect GAME_FOLDER [PROFILE]\n  prism-check compare LOCAL.json PEER.json\n  prism-check probe GAME_FOLDER PROFILE PRISM_TH19.dll STAGE_PARENT\n  prism-check rollback-layout GAME_FOLDER\n  prism-check observe PID SECONDS";
     match args.as_slice() {
         [command, game] if command == "profiles" => {
             for profile in profiles(Path::new(game))? {
@@ -37,6 +41,23 @@ fn run(args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
                 local.build_label(),
                 local.balance_label()
             );
+        }
+        [command, game] if command == "rollback-layout" => {
+            let exe = Path::new(game).join("th19.exe");
+            let bytes = std::fs::read(exe)?;
+            prism_th19::layout::verify_image(&bytes)?;
+            for site in prism_th19::layout::CALLS {
+                println!(
+                    "{} RVA {:06x} calls {:06x}",
+                    site.name, site.rva, site.target
+                );
+            }
+        }
+        #[cfg(windows)]
+        [command, pid, duration] if command == "observe" => {
+            let pid = pid.to_string_lossy().parse::<u32>()?;
+            let seconds = duration.to_string_lossy().parse::<u64>()?;
+            steam_observer::observe(pid, seconds)?;
         }
         [command, game, profile, module, parent] if command == "probe" => {
             let install = Installation::scan(Path::new(game), arg_profile(Some(profile))?)?;

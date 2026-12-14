@@ -1,4 +1,12 @@
-//! thcrap module for checking an actual Touhou 19 launch and input cadence.
+//! Touhou 19 v1.10c frame layout and diagnostics.
+
+pub mod layout;
+pub mod observe;
+
+mod checkpoint;
+
+#[cfg(all(windows, target_arch = "x86"))]
+mod native;
 
 #[cfg(all(windows, target_arch = "x86"))]
 mod probe {
@@ -16,7 +24,7 @@ mod probe {
     static INPUT_COUNT: AtomicU32 = AtomicU32::new(0);
     static FIRST_INPUT: OnceLock<Instant> = OnceLock::new();
 
-    fn report(event: serde_json::Value) {
+    pub(crate) fn report(event: serde_json::Value) {
         let Some(path) = REPORT.get() else { return };
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(file, "{event}");
@@ -33,6 +41,10 @@ mod probe {
             return 1;
         }
         let _ = REPORT.set(PathBuf::from(path));
+        if !crate::native::initialize() {
+            report(json!({ "event": "unsupported_native_layout" }));
+            return 1;
+        }
         report(json!({ "event": "plugin_loaded", "pid": std::process::id() }));
         0
     }
@@ -47,6 +59,7 @@ mod probe {
         _registers: *mut c_void,
         _breakpoint: *mut c_void,
     ) -> usize {
+        crate::native::observe_input();
         let frame = INPUT_COUNT.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         if frame == 1 || frame == 60 || frame == 600 {
             let elapsed = FIRST_INPUT.get_or_init(Instant::now).elapsed().as_millis();

@@ -3092,6 +3092,7 @@ dependencies = [
  "hex",
  "hmac",
  "json5",
+ "prism-th19",
  "rand 0.9.5",
  "rfd",
  "serde",
@@ -3103,6 +3104,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.28.0",
  "webrtc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
