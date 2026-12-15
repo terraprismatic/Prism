@@ -1,0 +1,370 @@
+//! Local v1.10c Versus stage checkpoints. Native addresses identify regions
+//! within a single round. They are never accepted from a file or the network.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::time::Instant;
+
+mod restore;
+pub use restore::{Audit, Changes, StageImage};
+
+use crate::layout;
+use crate::observe::{GameMemory, Round, capture, match_task, update_tasks, word};
+
+const PAGE: usize = 4096;
+const ROOT: usize = 0x1d1a60;
+const STRIDE: usize = 0x3c;
+const ENEMY_NODE: usize = 0x152c;
+const ENEMY_LEN: usize = 0x68e4;
+const MAX_ENEMIES: usize = 256;
+const MAX_REWIND: usize = 8;
+
+// Offset in a side's root table, task priority, callback RVA, allocation
+// size and offset of the side number followed by the root back-pointer.
+const MANAGERS: [(usize, u32, usize, usize, usize); 10] = [
+    (0x00, 37, 0x0f4950, 0x815728, 0x81571c),
+    (0x04, 28, 0x146070, 0x014c48, 0x014c40),
+    (0x08, 35, 0x10b120, 0x004c88, 0x004c80),
+    (0x0c, 38, 0x120b30, 0x0ff908, 0x0ff900),
+    (0x10, 39, 0x0f6c40, 0x0000c8, 0x0000bc),
+    (0x18, 30, 0x0e7860, 0x0000d0, 0x0000c8),
+    (0x1c, 32, 0x0edab0, 0x000040, 0x000038),
+    (0x20, 26, 0x0dd6b0, 0x001008, 0x001000),
+    (0x24, 25, 0x152a20, 0x001078, 0x001070),
+    (0x28, 40, 0x105cf0, 0x009040, 0x009038),
+];
+
+type Result<T> = std::result::Result<T, &'static str>;
+
+fn u32_at(bytes: &[u8], offset: usize) -> usize {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Kind {
+    Core(&'static str),
+    Manager(usize, u32),
+    Enemy(usize, usize),
+}
+
+#[derive(Clone)]
+struct Region {
+    kind: Kind,
+    len: usize,
+    pages: Vec<Arc<[u8]>>,
+}
+
+#[derive(Clone)]
+pub struct Stage {
+    round: Round,
+    regions: BTreeMap<usize, Region>,
+    pub bullets: [usize; 2],
+    pub enemies: [usize; 2],
+    pub bytes: usize,
+    pub fresh_bytes: usize,
+}
+
+impl GameMemory for Stage {
+    fn read(&self, address: usize, mut output: &mut [u8]) -> bool {
+        let Some((&start, region)) = self.regions.range(..=address).next_back() else {
+            return false;
+        };
+        let mut offset = address - start;
+        if offset > region.len || output.len() > region.len - offset {
+            return false;
+        }
+        while !output.is_empty() {
+            let source = &region.pages[offset / PAGE][offset % PAGE..];
+            let count = source.len().min(output.len());
+            output[..count].copy_from_slice(&source[..count]);
+            output = &mut output[count..];
+            offset += count;
+        }
+        true
+    }
+}
+
+impl Stage {
+    fn empty(round: Round) -> Self {
+        Self {
+            round,
+            regions: BTreeMap::new(),
+            bullets: [0; 2],
+            enemies: [0; 2],
+            bytes: 0,
+            fresh_bytes: 0,
+        }
+    }
+
+    pub fn frame(&self) -> u32 {
+        self.round.frame
+    }
+
+    fn insert(
+        &mut self,
+        prior: Option<&Self>,
+        start: usize,
+        kind: Kind,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let end = start.checked_add(bytes.len()).ok_or("address overflow")?;
+        if start == 0
+            || bytes.is_empty()
+            || end > u32::MAX as usize
+            || self
+                .regions
+                .range(..end)
+                .next_back()
+                .is_some_and(|(&a, r)| a + r.len > start)
+        {
+            return Err("invalid or overlapping stage regions");
+        }
+        let previous = prior
+            .and_then(|s| s.regions.get(&start))
+            .filter(|r| r.kind == kind && r.len == bytes.len());
+        let pages = bytes
+            .chunks(PAGE)
+            .enumerate()
+            .map(|(i, page)| {
+                if let Some(old) = previous
+                    && old.pages[i].as_ref() == page
+                {
+                    return old.pages[i].clone();
+                }
+                self.fresh_bytes += page.len();
+                Arc::from(page)
+            })
+            .collect();
+        self.bytes += bytes.len();
+        self.regions.insert(
+            start,
+            Region {
+                kind,
+                len: bytes.len(),
+                pages,
+            },
+        );
+        Ok(())
+    }
+
+    fn same_roots(&self, other: &Self) -> bool {
+        self.round.address == other.round.address
+            && self
+                .regions
+                .iter()
+                .filter(|(_, r)| !matches!(r.kind, Kind::Enemy(..)))
+                .map(|(a, r)| (a, r.kind, r.len))
+                .eq(other
+                    .regions
+                    .iter()
+                    .filter(|(_, r)| !matches!(r.kind, Kind::Enemy(..)))
+                    .map(|(a, r)| (a, r.kind, r.len)))
+    }
+}
+
+fn bullet_count(pool: &[u8], base: usize) -> Result<usize> {
+    let mut node = u32_at(pool, 0x8156d8);
+    let mut count = 0;
+    while node != 0 {
+        let at = node.checked_sub(base).ok_or("bullet node outside pool")?;
+        if !(0x60..0x60 + 2000 * 0x1088).contains(&at)
+            || !(at - 0x60).is_multiple_of(0x1088)
+            || u32_at(pool, at) != node
+            || count >= 2000
+        {
+            return Err("inconsistent bullet list");
+        }
+        node = u32_at(pool, at + 4);
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn capture_stage(
+    memory: &impl GameMemory,
+    base: usize,
+    round: Round,
+    prior: Option<&Stage>,
+    buffer: &mut Vec<u8>,
+) -> Result<Stage> {
+    let app = word(memory, base + layout::APP_ROOT).ok_or("no application")? as usize;
+    let tasks = update_tasks(memory, app).ok_or("no task list")?;
+    let task = match_task(&tasks, base).ok_or("no Versus task")?;
+    let core = capture(memory, base, round, task).ok_or("unreadable core state")?;
+    let mut stage = Stage::empty(round);
+    stage.insert(
+        prior,
+        base + layout::APP_ROOT,
+        Kind::Core("app_root"),
+        &(app as u32).to_le_bytes(),
+    )?;
+    stage.insert(
+        prior,
+        base + layout::ROUND_ROOT,
+        Kind::Core("round_root"),
+        &(round.address as u32).to_le_bytes(),
+    )?;
+    for region in core.0 {
+        if !matches!(region.name, "p1_player_prefix" | "p2_player_prefix") {
+            stage.insert(
+                prior,
+                region.address,
+                Kind::Core(region.name),
+                &region.bytes,
+            )?;
+        }
+    }
+    let mut ids = [0; 8];
+    if !memory.read(base + 0x1d1a44, &mut ids) {
+        return Err("unreadable enemy IDs");
+    }
+    stage.insert(prior, base + 0x1d1a44, Kind::Core("enemy_ids"), &ids)?;
+    let mut roots = [0; 2 * STRIDE];
+    if !memory.read(base + ROOT, &mut roots) {
+        return Err("unreadable side roots");
+    }
+    stage.insert(prior, base + ROOT, Kind::Core("roots"), &roots)?;
+    for side in 0..2 {
+        let root = base + ROOT + side * STRIDE;
+        for (slot, priority, callback, len, owner) in MANAGERS {
+            let address = u32_at(&roots, side * STRIDE + slot);
+            if address == 0 || !tasks.contains(&(priority, base + callback, address)) {
+                return Err("stage manager does not match registered task");
+            }
+            if buffer.len() < len.max(ENEMY_LEN) {
+                buffer.resize(len.max(ENEMY_LEN), 0);
+            }
+            let data = &mut buffer[..len];
+            if !memory.read(address, data) {
+                return Err("unreadable manager");
+            }
+            if u32_at(data, owner) != side || u32_at(data, owner + 4) != root {
+                return Err("manager has incorrect side or owner");
+            }
+            stage.insert(prior, address, Kind::Manager(side, priority), data)?;
+            if priority == 37 {
+                stage.bullets[side] = bullet_count(data, address)?;
+            }
+            if priority == 35 {
+                let mut previous = address + 0x4b4c;
+                let mut node = u32_at(data, 0x4b50);
+                while node != 0 {
+                    let enemy = node.checked_sub(ENEMY_NODE).ok_or("invalid enemy node")?;
+                    let data = &mut buffer[..ENEMY_LEN];
+                    if stage.enemies[side] >= MAX_ENEMIES
+                        || !memory.read(enemy, data)
+                        || u32_at(data, ENEMY_NODE) != enemy
+                        || u32_at(data, ENEMY_NODE + 8) != previous
+                        || u32_at(data, 0x68dc) != side
+                        || u32_at(data, 0x68e0) != root
+                    {
+                        return Err("inconsistent enemy list");
+                    }
+                    let generation = u32_at(data, 0x6858);
+                    stage.insert(prior, enemy, Kind::Enemy(side, generation), data)?;
+                    stage.enemies[side] += 1;
+                    previous = node;
+                    node = u32_at(data, ENEMY_NODE + 4);
+                }
+            }
+        }
+    }
+    let mut end_roots = [0; 2 * STRIDE];
+    if !memory.read(base + ROOT, &mut end_roots)
+        || roots != end_roots
+        || Round::human_versus(memory, base) != Some(round)
+    {
+        return Err("stage changed during capture");
+    }
+    if Round::human_versus(&stage, base) != Some(round) {
+        return Err("checkpoint does not resolve to captured round");
+    }
+    Ok(stage)
+}
+
+#[derive(Default)]
+pub struct History {
+    frames: VecDeque<Stage>,
+    scratch: Vec<u8>,
+}
+
+impl History {
+    pub fn clear(&mut self) {
+        self.frames.clear();
+    }
+    pub fn latest(&self) -> Option<&Stage> {
+        self.frames.back()
+    }
+    pub fn capture(&mut self, memory: &impl GameMemory, base: usize, round: Round) -> Result<()> {
+        if self.latest().is_some_and(|s| {
+            s.round.address != round.address || s.frame().checked_add(1) != Some(round.frame)
+        }) {
+            self.clear();
+        }
+        let stage = capture_stage(memory, base, round, self.frames.back(), &mut self.scratch)?;
+        self.push(stage);
+        Ok(())
+    }
+
+    fn push(&mut self, stage: Stage) {
+        if self.latest().is_some_and(|s| {
+            !s.same_roots(&stage) || s.frame().checked_add(1) != Some(stage.frame())
+        }) {
+            self.clear();
+        }
+        self.frames.push_back(stage);
+        if self.frames.len() > MAX_REWIND + 1 {
+            self.frames.pop_front();
+        }
+    }
+
+    pub fn checkpoint(&self, depth: usize) -> Result<&Stage> {
+        self.frames
+            .iter()
+            .rev()
+            .nth(depth)
+            .ok_or("stage checkpoint unavailable")
+    }
+
+    /// Keep the window alive for auditing after the timed capture loop.
+    pub fn window(&self) -> Result<Window> {
+        self.checkpoint(MAX_REWIND)?;
+        Ok(Window(self.frames.iter().cloned().collect()))
+    }
+}
+
+pub struct Window(Vec<Stage>);
+
+#[cfg(test)]
+mod tests;
+
+impl Window {
+    pub fn audit(&self) -> Result<Audit> {
+        let current = self.0.last().ok_or("empty stage history")?;
+        let oldest = &self.0[0];
+        let mut image = StageImage::new(current);
+        let start = Instant::now();
+        let restored = image.restore(oldest)?;
+        let micros = start.elapsed().as_micros();
+        image.verify(oldest)?;
+        let mut births = 0;
+        let mut deaths = 0;
+        let mut replayed = 0;
+        for stage in &self.0[1..] {
+            let changes = image.restore(stage)?;
+            births += changes.created;
+            deaths += changes.removed;
+            image.verify(stage)?;
+            replayed += 1;
+        }
+        Ok(Audit {
+            start_frame: oldest.frame(),
+            end_frame: current.frame(),
+            restored_bytes: restored.bytes,
+            restore_us: micros,
+            created: births,
+            removed: deaths,
+            replayed,
+        })
+    }
+}

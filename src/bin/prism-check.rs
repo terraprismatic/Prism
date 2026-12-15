@@ -20,7 +20,7 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
-    let help = "Usage:\n  prism-check profiles GAME_FOLDER\n  prism-check inspect GAME_FOLDER [PROFILE]\n  prism-check compare LOCAL.json PEER.json\n  prism-check probe GAME_FOLDER PROFILE PRISM_TH19.dll STAGE_PARENT\n  prism-check rollback-layout GAME_FOLDER\n  prism-check observe PID SECONDS [PACKET_DELAY_TICKS]";
+    let help = "Usage:\n  prism-check profiles GAME_FOLDER\n  prism-check inspect GAME_FOLDER [PROFILE]\n  prism-check compare LOCAL.json PEER.json\n  prism-check probe GAME_FOLDER PROFILE PRISM_TH19.dll STAGE_PARENT\n  prism-check rollback-layout GAME_FOLDER\n  prism-check observe PID SECONDS [PACKET_DELAY_TICKS]\n  prism-check stage PID SECONDS";
     match args.as_slice() {
         [command, game] if command == "profiles" => {
             for profile in profiles(Path::new(game))? {
@@ -52,6 +52,13 @@ fn run(args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
                     site.name, site.rva, site.target
                 );
             }
+        }
+        #[cfg(windows)]
+        [command, pid, duration] if command == "stage" => {
+            steam_observer::stage(
+                pid.to_string_lossy().parse()?,
+                duration.to_string_lossy().parse()?,
+            )?;
         }
         #[cfg(windows)]
         [command, pid, duration] | [command, pid, duration, _] if command == "observe" => {

@@ -48,6 +48,8 @@ Move both players and hold/release buttons during observation. After sampling, t
 
 This is a partial replay. It cannot yet resimulate enemies, projectiles, attacks, collisions, RNG progression or round transitions. A successful movement test does not enable online matches.
 
+For a separate stage restoration test, run `prism-check stage (Get-Process th19).Id 10` during local human Versus. This reads roughly 20 MB per frame. It builds a private copy of the stage, rewinds selected eight-frame windows and verifies each recorded state as it catches up. The test fails if no complete window was available. See [rollback verification](docs/rollback.md) for coverage and limitations.
+
 For standalone v1.10c, `prism-check rollback-layout GAME_FOLDER` checks the on-disk calls. Use `prism-check probe GAME_FOLDER PROFILE PRISM_TH19.dll STAGE_PARENT` with a thcrap profile to prepare a separate directory and launch it. The module records input polls, update and draw boundaries, selected allocation calls and up to 120 Versus update samples in `prism-probe.jsonl`. Close the staged game before removing its directory.
 
 ## Host a signaling endpoint

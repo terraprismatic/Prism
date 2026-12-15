@@ -86,6 +86,11 @@ pub fn observe(pid: u32, seconds: u64, delay: usize) -> Result<(), Box<dyn std::
     if !(1..=prism_netplay::rollback::MAX_PREDICTION).contains(&delay) {
         return Err("Packet delay must be 1 through 8 ticks".into());
     }
+    let (process, base) = checked_game(pid, seconds)?;
+    observe_game(process, base, seconds, delay)
+}
+
+fn checked_game(pid: u32, seconds: u64) -> Result<(Process, usize), Box<dyn std::error::Error>> {
     if !(1..=120).contains(&seconds) {
         return Err("Observe duration must be 1–120 seconds".into());
     }
@@ -123,6 +128,90 @@ pub fn observe(pid: u32, seconds: u64, delay: usize) -> Result<(), Box<dyn std::
         "{}",
         json!({ "event": "layout_verified", "build": build.edition, "version": build.version, "pid": pid })
     );
+    Ok((process, base))
+}
+
+pub fn stage(pid: u32, seconds: u64) -> Result<(), Box<dyn std::error::Error>> {
+    let (process, base) = checked_game(pid, seconds)?;
+    let until = Instant::now() + Duration::from_secs(seconds);
+    let mut history = prism_th19::stage::History::default();
+    let mut frames = 0usize;
+    let mut errors = std::collections::BTreeMap::new();
+    let mut peak = [0; 2];
+    let mut enemies = [0; 2];
+    let mut windows = 0;
+    let mut trials = Vec::new();
+    let mut max_activity = 0;
+    let mut elapsed = 0;
+    while Instant::now() < until {
+        let Some(round) = Round::human_versus(&process, base) else {
+            history.clear();
+            std::thread::sleep(Duration::from_millis(4));
+            continue;
+        };
+        if history.latest().is_some_and(|s| s.frame() == round.frame) {
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        let start = Instant::now();
+        if let Err(e) = history.capture(&process, base, round) {
+            *errors.entry(e).or_insert(0usize) += 1;
+            std::thread::sleep(Duration::from_millis(1));
+            continue;
+        }
+        let micros = start.elapsed().as_micros();
+        elapsed += micros;
+        let state = history.latest().unwrap();
+        for i in 0..2 {
+            peak[i] = peak[i].max(state.bullets[i]);
+            enemies[i] = enemies[i].max(state.enemies[i]);
+        }
+        frames += 1;
+        if let Ok(old) = history.checkpoint(8) {
+            windows += 1;
+            let activity = state.enemies[0].abs_diff(old.enemies[0])
+                + state.enemies[1].abs_diff(old.enemies[1])
+                + state.bullets.iter().sum::<usize>();
+            if windows == 1 || activity > max_activity {
+                max_activity = activity;
+                trials.truncate(1);
+                trials.push(history.window()?);
+            }
+        }
+        if frames <= 3 || frames.is_multiple_of(60) {
+            println!(
+                "{}",
+                json!({"event":"stage_sample","frame":state.frame(),"bytes":state.bytes,
+                "fresh_bytes":state.fresh_bytes,"bullets":state.bullets,"enemies":state.enemies,"capture_us":micros})
+            );
+        }
+    }
+    for window in trials {
+        let audit = window.audit()?;
+        println!(
+            "{}",
+            json!({"event":"stage_restore_verified","from":audit.end_frame,"to":audit.start_frame,
+            "restored_bytes":audit.restored_bytes,"restore_us":audit.restore_us,
+            "verified_forward_frames":audit.replayed,"enemy_births":audit.created,"enemy_removals":audit.removed})
+        );
+    }
+    println!(
+        "{}",
+        json!({"event":"stage_complete","frames":frames,"eight_frame_windows":windows,
+        "peak_bullets":peak,"peak_enemies":enemies,"mean_capture_us":elapsed/(frames.max(1) as u128),"rejected":errors})
+    );
+    if windows == 0 {
+        return Err("No uninterrupted eight-frame stage window was captured".into());
+    }
+    Ok(())
+}
+
+fn observe_game(
+    process: Process,
+    base: usize,
+    seconds: u64,
+    delay: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
     let until = Instant::now() + Duration::from_secs(seconds);
     let mut last_mode = None;
     let mut last_flags = None;

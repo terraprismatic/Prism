@@ -29,6 +29,16 @@ The second run used three starting samples. An earlier run that advanced ordinar
 
 `cargo test --test rooms` exercises the same partial simulation with generated inputs on a local WebRTC connection, including a deliberate stall on one peer. It also checks that a stock vs Balance mismatch blocks the input socket.
 
+## Stage memory
+
+`prism-check stage (Get-Process th19).Id 10` exercises a larger set of regions in a private address space. The active frame and eight prior frames share unchanged 4 KiB pages. The observer checks each side's manager against its registered update task and owner. It captures ten allocations per side including both complete players, the two 2,000-slot bullet pools, the 316-slot pools, enemy managers and individual linked enemies. Enemy IDs distinguish reuse of the same address. Invalid lists, overlapping regions and mismatched frame boundaries reject a capture.
+
+The command retains the first complete window and a window selected for object activity. For each, it materializes the newest frame in independent writable buffers, restores the oldest frame and verifies the bytes and allocation identities. It then applies all eight recorded transitions, checking every result. The restore time covers the page copies and lifetime changes in private memory. It excludes verification, capture and running the game.
+
+On stock Steam v1.10c a ten-second development run captured 591 frames, with 575 complete windows and eight rejected attempts. Restoring from frame 1852 to 1844 recreated four enemies that disappeared during the corresponding forward updates. This checks captured memory and object lifetimes. It does not establish how the stage would evolve under corrected inputs.
+
+[HiganRTool's technical notes](https://github.com/Mako-th/HiganRTool/blob/v1.3.0/TECHNICAL.en.md) describe spectator catch-up using queued inputs and multiple updates per draw. Its rollback path also restores allocation state. Prism's private stage copies do not yet own the native allocator or reproduce its allocation sequence.
+
 ## Remaining native work
 
 The read-only observer can sample in the middle of an update. Its captures contain process-local pointers and cannot be used as portable saves. The standalone thcrap probe measures changes around the native update call. Its allocation counters cover only the instrumented call sites on the update thread.
