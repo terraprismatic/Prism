@@ -1,6 +1,14 @@
+use prism_netplay::link_test::{self, Metrics};
+use prism_netplay::lobby::{Entry, Listing, RoomPlan};
+use prism_netplay::rollback::{MAX_DELAY, recommended_delay};
+use prism_th19::versus::MatchCheck;
+use prism_th19::versus::{BARRIERS, CARDS, DIFFICULTIES, MINUTES, Rules};
+use rand::seq::IndexedRandom;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 use eframe::egui::{self, Color32, Frame, Margin, RichText, Stroke, Vec2};
 use prism_netplay::compatibility::{Manifest, identify};
@@ -26,6 +34,9 @@ pub fn run() -> eframe::Result {
         Box::new(|creation| {
             let mut style = (*creation.egui_ctx.style()).clone();
             style.visuals = egui::Visuals::dark();
+            style
+                .text_styles
+                .insert(egui::TextStyle::Small, egui::FontId::proportional(12.5));
             style.visuals.panel_fill = Color32::from_rgb(17, 22, 30);
             style.visuals.selection.bg_fill = Color32::from_rgb(40, 92, 80);
             style.spacing.item_spacing = Vec2::new(10.0, 8.0);
@@ -47,7 +58,29 @@ struct Launcher {
     room_server: String,
     join_code: String,
     room: Option<RoomWorker>,
-    route: Option<Route>,
+    connection: Option<Connection>,
+    stats: Option<Metrics>,
+    checks: [Option<MatchCheck>; 2],
+    name: String,
+    rules: Rules,
+    delay: Option<u8>,
+    public: bool,
+    directory: Directory,
+}
+
+#[derive(Default)]
+struct Directory {
+    entries: Vec<Entry>,
+    pending: Option<Receiver<Result<Vec<Entry>, String>>>,
+    checked: Option<Instant>,
+    error: Option<String>,
+}
+
+struct Connection {
+    route: Route,
+    name: String,
+    ping: Duration,
+    rules: Rules,
 }
 
 struct RoomWorker {
@@ -55,10 +88,14 @@ struct RoomWorker {
     invite: Invite,
     cancel: tokio::sync::oneshot::Sender<()>,
     updates: Receiver<RoomUpdate>,
+    delay: watch::Sender<Option<u8>>,
+    check: tokio::sync::mpsc::Sender<()>,
 }
 
 enum RoomUpdate {
-    Connected { peer: Manifest, route: Route },
+    Connected(Box<Manifest>, Connection),
+    Stats(Metrics),
+    Checked(usize, MatchCheck),
     Closed(String),
 }
 
@@ -76,7 +113,14 @@ impl Default for Launcher {
                 .unwrap_or_else(|_| rooms::DEFAULT_SIGNAL_URL.to_owned()),
             join_code: String::new(),
             room: None,
-            route: None,
+            connection: None,
+            stats: None,
+            checks: [None; 2],
+            name: "Player".into(),
+            rules: Rules::default(),
+            delay: None,
+            public: false,
+            directory: Directory::default(),
         }
     }
 }
@@ -176,87 +220,158 @@ impl Launcher {
         if let Some(room) = self.room.take() {
             let _ = room.cancel.send(());
             self.peer = None;
-            self.route = None;
+            self.connection = None;
+            self.stats = None;
+            self.checks = [None; 2];
+            self.directory = Directory::default();
         }
     }
 
-    fn start_room(&mut self, role: Role, context: &egui::Context) {
+    fn start_room(&mut self, role: Role, entry: Option<Entry>, context: &egui::Context) {
         let Some(install) = &self.install else { return };
-        let invite = match role {
-            Role::Host => Invite::generate(),
-            Role::Guest => match Invite::parse(&self.join_code) {
-                Ok(code) => code,
-                Err(error) => {
-                    self.notice = Some((error.to_string(), true));
+        let manifest = install.manifest.clone();
+        let name = self.name.trim().to_owned();
+        let code = entry
+            .as_ref()
+            .map_or(self.join_code.as_str(), |e| e.code.as_str());
+        let invite = if role == Role::Host && (self.public || code.trim().is_empty()) {
+            Invite::generate()
+        } else {
+            match Invite::parse(code) {
+                Ok(invite) => invite,
+                Err(e) => {
+                    self.notice = Some((e.to_string(), true));
                     return;
                 }
-            },
+            }
         };
+        let public = if self.public {
+            Some(entry.map_or_else(
+                || Listing::new(name.clone(), &manifest, self.rules),
+                |e| e.listing,
+            ))
+        } else {
+            None
+        };
+        let rules = public.as_ref().map_or(self.rules, |ad| ad.rules);
+        let plan = RoomPlan {
+            role,
+            invite: invite.clone(),
+            name,
+            rules,
+            public,
+        };
+        if let Err(e) = plan.validate(&manifest) {
+            self.notice = Some((e.to_string(), true));
+            return;
+        }
         let url = self.room_server.trim().to_owned();
-        let manifest = install.manifest.clone();
         let context = context.clone();
         let (cancel, mut stop) = tokio::sync::oneshot::channel();
         let (update, updates) = mpsc::channel();
-        let worker_invite = invite.clone();
+        let (delay, changes) = watch::channel(self.delay);
+        let (check, mut requests) = tokio::sync::mpsc::channel(1);
+        let folder = self.folder.clone().expect("scanned folder");
         std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build();
-            let runtime = match runtime {
-                Ok(runtime) => runtime,
+            let publish = |event| {
+                let _ = update.send(event);
+                context.request_repaint();
+            };
+            let runtime = match runtime() {
+                Ok(r) => r,
                 Err(error) => {
-                    let _ = update.send(RoomUpdate::Closed(error.to_string()));
-                    context.request_repaint();
+                    publish(RoomUpdate::Closed(error));
                     return;
                 }
             };
             runtime.block_on(async {
-                let room = match rooms::connect_until(&url, worker_invite, role, &manifest, async {
+                let mut room = match rooms::open(&url, plan, &manifest, async {
                     let _ = (&mut stop).await;
                 })
                 .await
                 {
                     Ok(room) => room,
                     Err(error) => {
-                        let _ = update.send(RoomUpdate::Closed(error.to_string()));
-                        context.request_repaint();
+                        publish(RoomUpdate::Closed(error.to_string()));
                         return;
                     }
                 };
-                let _ = update.send(RoomUpdate::Connected {
-                    peer: room.peer_manifest.clone(),
-                    route: room.route,
-                });
-                context.request_repaint();
-                while room.connected() {
-                    tokio::select! {
-                        _ = &mut stop => { room.close().await; return; }
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+                let auto = recommended_delay(room.ping);
+                publish(RoomUpdate::Connected(
+                    Box::new(room.peer_manifest.clone()),
+                    Connection {
+                        name: room.peer_name.clone(),
+                        ping: room.ping,
+                        route: room.route,
+                        rules: room.rules,
+                    },
+                ));
+                let socket = room.take_game_socket();
+                let test = async {
+                    match socket {
+                        Some(socket) => {
+                            link_test::run(socket, role, auto, changes, |stats| {
+                                publish(RoomUpdate::Stats(stats))
+                            })
+                            .await
+                        }
+                        None => std::future::pending().await,
                     }
+                };
+                let monitor = async {
+                    let mut liveness = tokio::time::interval(Duration::from_millis(500));
+                    loop {
+                        tokio::select! {
+                            _=liveness.tick()=>if !room.connected() {
+                                break "The peer disconnected.".to_string();
+                            },
+                            Some(())=requests.recv()=>{
+                                let path=folder.clone();
+                                let exe=manifest.executable;
+                                let rules=room.rules;
+                                let status=tokio::task::spawn_blocking(move||
+                                    prism_netplay::game_process::check_running(&path,exe,rules)
+                                ).await.unwrap_or(MatchCheck::Unavailable);
+                                if let Err(e)=room.share_check(status).await { break e.to_string(); }
+                                publish(RoomUpdate::Checked(0,status));
+                            },
+                            result=room.peer_check()=>match result {
+                                Ok(status)=>publish(RoomUpdate::Checked(1,status)),
+                                Err(e)=>break e.to_string(),
+                            }
+                        }
+                    }
+                };
+                tokio::select! {
+                    _=&mut stop=>{},
+                    reason=monitor=>publish(RoomUpdate::Closed(reason)),
+                    result=test=>if let Err(e)=result {publish(RoomUpdate::Closed(e.to_string()));}
                 }
                 room.close().await;
-                let _ = update.send(RoomUpdate::Closed("The peer disconnected.".to_owned()));
-                context.request_repaint();
             });
         });
         self.notice = None;
         self.peer = None;
-        self.route = None;
+        self.directory = Directory::default();
         self.room = Some(RoomWorker {
             role,
             invite,
             cancel,
             updates,
+            delay,
+            check,
         });
     }
 
     fn poll_room(&mut self) {
         let Some(room) = &self.room else { return };
         match room.updates.try_recv() {
-            Ok(RoomUpdate::Connected { peer, route }) => {
-                self.peer = Some(peer);
-                self.route = Some(route);
+            Ok(RoomUpdate::Connected(peer, connection)) => {
+                self.peer = Some(*peer);
+                self.connection = Some(connection);
             }
+            Ok(RoomUpdate::Stats(stats)) => self.stats = Some(stats),
+            Ok(RoomUpdate::Checked(side, check)) => self.checks[side] = Some(check),
             Ok(RoomUpdate::Closed(message)) => {
                 self.leave_room();
                 self.notice = Some((message, true));
@@ -339,38 +454,7 @@ impl eframe::App for Launcher {
                 ui.add_space(8.0);
                 card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.heading("Private room");
-                    if let Some(room) = &self.room {
-                        let label = match self.route {
-                            Some(route) => route.label(),
-                            None if room.role == Role::Host => "Waiting for your opponent…",
-                            None => "Connecting…",
-                        };
-                        ui.horizontal(|ui| {
-                            if self.route.is_none() { ui.spinner(); }
-                            ui.colored_label(ACCENT, label);
-                        });
-                        if room.role == Role::Host {
-                            ui.horizontal(|ui| {
-                                ui.monospace(room.invite.as_str());
-                                if ui.button("Copy code").clicked() { ui.ctx().copy_text(room.invite.as_str().to_owned()); }
-                            });
-                        }
-                        if ui.button("Leave room").clicked() { self.leave_room(); }
-                    } else {
-                        ui.label("Signaling server");
-                        ui.add(egui::TextEdit::singleline(&mut self.room_server).desired_width(510.0));
-                        let can_connect = self.install.is_some() && !self.room_server.trim().is_empty();
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.add_enabled(can_connect, egui::Button::new("Host room")).clicked() {
-                                self.start_room(Role::Host, context);
-                            }
-                            ui.add(egui::TextEdit::singleline(&mut self.join_code).hint_text("Room code").desired_width(230.0).char_limit(64));
-                            if ui.add_enabled(can_connect && !self.join_code.trim().is_empty(), egui::Button::new("Join room")).clicked() {
-                                self.start_room(Role::Guest, context);
-                            }
-                        });
-                    }
+                    self.room_panel(ui,context);
                     ui.separator();
                     ui.horizontal(|ui| {
                         if ui.add_enabled(self.install.is_some(), egui::Button::new("Export my manifest")).clicked() {
@@ -394,8 +478,361 @@ impl eframe::App for Launcher {
                     ui.colored_label(if *warning { WARNING } else { ACCENT }, notice);
                 }
                 ui.add_space(6.0);
-                ui.label(RichText::new("Development build · Online play requires a verified Touhou 19 rollback adapter.").color(SECONDARY));
+                ui.label(RichText::new("Preview   /   Online connection tests only. Playable TH19 rollback is still in development.").color(SECONDARY));
             });
         });
+    }
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+impl Directory {
+    fn refresh(&mut self, url: &str, context: &egui::Context) {
+        if let Some(receiver) = &self.pending {
+            let result = match receiver.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Err("Room search stopped.".into()),
+            };
+            self.error = result.as_ref().err().cloned();
+            self.entries = result.unwrap_or_default();
+            self.pending = None;
+            self.checked = Some(Instant::now());
+        }
+        let cycle = Duration::from_secs(3);
+        if let Some(wait) = self.checked.and_then(|t| cycle.checked_sub(t.elapsed())) {
+            context.request_repaint_after(wait);
+            return;
+        }
+        if url.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some(rx);
+        let context = context.clone();
+        let url = url.to_owned();
+        std::thread::spawn(move || {
+            let result = runtime()
+                .and_then(|rt| rt.block_on(rooms::browse(&url)).map_err(|e| e.to_string()));
+            let _ = tx.send(result);
+            context.request_repaint();
+        });
+    }
+}
+
+fn choice(ui: &mut egui::Ui, id: &str, index: &mut u8, labels: &[&str]) {
+    egui::ComboBox::from_id_salt(id)
+        .width(86.0)
+        .selected_text(labels[*index as usize])
+        .show_ui(ui, |ui| {
+            for (i, label) in labels.iter().enumerate() {
+                ui.selectable_value(index, i as u8, *label);
+            }
+        });
+}
+
+fn rule_editor(ui: &mut egui::Ui, rules: &mut Rules) {
+    ui.horizontal_wrapped(|ui| {
+        choice(ui, "difficulty", &mut rules.difficulty, &DIFFICULTIES);
+        ui.label("First to");
+        ui.add(egui::DragValue::new(&mut rules.wins).range(1..=3));
+        let timer = |m| {
+            if m == 0 {
+                "No timer".to_string()
+            } else {
+                format!("{m} min")
+            }
+        };
+        egui::ComboBox::from_id_salt("time")
+            .width(90.0)
+            .selected_text(timer(rules.minutes))
+            .show_ui(ui, |ui| {
+                for m in MINUTES {
+                    ui.selectable_value(&mut rules.minutes, m, timer(m));
+                }
+            });
+        ui.label("Cards");
+        choice(ui, "cards", &mut rules.cards, &CARDS);
+    });
+    ui.horizontal_wrapped(|ui| {
+        for (id, side) in ["P1", "P2"].into_iter().enumerate() {
+            ui.strong(side);
+            ui.label("Lives");
+            ui.add(egui::DragValue::new(&mut rules.lives[id]).range(1..=5));
+            ui.label("Barrier");
+            choice(ui, side, &mut rules.barriers[id], &BARRIERS);
+        }
+    });
+}
+
+impl Launcher {
+    fn room_panel(&mut self, ui: &mut egui::Ui, context: &egui::Context) {
+        ui.horizontal_wrapped(|ui| {
+            if self.room.is_none() {
+                ui.selectable_value(&mut self.public, false, "Private room");
+                ui.selectable_value(&mut self.public, true, "Public rooms");
+            } else {
+                ui.heading(if self.public {
+                    "Public room"
+                } else {
+                    "Private room"
+                });
+            }
+            ui.separator();
+            ui.label("Input delay");
+            let before = self.delay;
+            egui::ComboBox::from_id_salt("delay")
+                .width(90.0)
+                .selected_text(
+                    self.delay
+                        .map_or_else(|| "Auto".into(), |d| format!("{d} frames")),
+                )
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.delay, None, "Auto");
+                    for d in 0..=MAX_DELAY {
+                        ui.selectable_value(&mut self.delay, Some(d), format!("{d} frames"));
+                    }
+                });
+            if before != self.delay
+                && let Some(room) = &self.room
+            {
+                let _ = room.delay.send(self.delay);
+            }
+        });
+        ui.separator();
+        if let Some(room) = &self.room {
+            if let Some(link) = &self.connection {
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading(&link.name);
+                    ui.colored_label(ACCENT, link.route.label());
+                    ui.monospace(format!(
+                        "RTT {} ms",
+                        self.stats
+                            .and_then(|s| s.ping_ms)
+                            .unwrap_or(link.ping.as_millis())
+                    ));
+                });
+                ui.label(link.rules.label());
+                if self
+                    .install
+                    .as_ref()
+                    .zip(self.peer.as_ref())
+                    .is_some_and(|(i, p)| i.manifest.compare(p).is_ok())
+                {
+                    ui.colored_label(
+                        SECONDARY,
+                        "19 characters required  /  Live input and movement test",
+                    );
+                    if let Some(m) = self.stats {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.monospace(format!(
+                                "Rollback {}f peak   Delay {}f   {:.1} Hz   {} waits",
+                                m.peak_rollback, m.delay, m.hz, m.waits
+                            ));
+                        });
+                    } else {
+                        ui.label(format!(
+                            "Synchronizing  /  Recommended delay {}f",
+                            recommended_delay(link.ping)
+                        ));
+                    }
+                    if ui.button("Check and share local Versus status").on_hover_text("Read the selected running v1.10c game. Only the result is shared. Check again after changing rounds.").clicked() {
+                        let _=room.check.try_send(());
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, result) in ["Last local check", "Peer report"]
+                            .into_iter()
+                            .zip(self.checks)
+                        {
+                            let color = match result {
+                                Some(MatchCheck::Verified) => ACCENT,
+                                Some(_) => WARNING,
+                                None => SECONDARY,
+                            };
+                            ui.colored_label(
+                                color,
+                                format!(
+                                    "{} / {}",
+                                    label,
+                                    result.map_or("Unchecked", MatchCheck::label)
+                                ),
+                            );
+                        }
+                    });
+                    if ui.button("Export agreed rules").clicked() {
+                        save_rules(link.rules);
+                    }
+                }
+            } else {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(if room.role == Role::Host {
+                        "Waiting for an opponent"
+                    } else {
+                        "Connecting to host"
+                    });
+                });
+                if room.role == Role::Host {
+                    ui.label(self.rules.label());
+                    if !self.public {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.monospace(room.invite.as_str());
+                            if ui.button("Copy invite").clicked() {
+                                context.copy_text(room.invite.as_str().to_owned());
+                            }
+                        });
+                    }
+                }
+            }
+            if ui.button("Leave room").clicked() {
+                self.leave_room();
+            }
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Player");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.name)
+                    .char_limit(24)
+                    .desired_width(122.0),
+            );
+            ui.label("Server");
+            if ui
+                .add(egui::TextEdit::singleline(&mut self.room_server).desired_width(292.0))
+                .changed()
+            {
+                self.directory = Directory::default();
+            }
+        });
+        ui.collapsing("Host rules   /   All 19 characters required", |ui| {
+            rule_editor(ui, &mut self.rules);
+            if ui.button("Export rules for offline test").clicked() {
+                save_rules(self.rules);
+            }
+        });
+        ui.colored_label(SECONDARY, self.rules.label());
+        let enabled = self.install.is_some() && !self.room_server.trim().is_empty();
+        if !self.public {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.join_code)
+                        .hint_text("Shared name or invite code")
+                        .desired_width(245.0)
+                        .char_limit(48),
+                );
+                if ui
+                    .add_enabled(enabled, egui::Button::new("Host room"))
+                    .clicked()
+                {
+                    self.start_room(Role::Host, None, context);
+                }
+                if ui
+                    .add_enabled(
+                        enabled && !self.join_code.trim().is_empty(),
+                        egui::Button::new("Join room"),
+                    )
+                    .clicked()
+                {
+                    self.start_room(Role::Guest, None, context);
+                }
+            });
+            ui.small(
+                "Leave the name blank to host with a random code. Guests use the host's rules.",
+            );
+        } else {
+            self.browser(ui, context, enabled);
+        }
+    }
+
+    fn browser(&mut self, ui: &mut egui::Ui, context: &egui::Context, enabled: bool) {
+        let Some(install) = &self.install else {
+            ui.label("Choose a game installation to browse compatible rooms.");
+            return;
+        };
+        self.directory.refresh(self.room_server.trim(), context);
+        let manifest = &install.manifest;
+        let known = enabled && identify(manifest.executable).is_some();
+        let mut request = None;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(known, egui::Button::new("Host public"))
+                .clicked()
+            {
+                request = Some((Role::Host, None));
+            }
+            let ready = self.directory.checked.is_some() && self.directory.error.is_none();
+            if ui
+                .add_enabled(known && ready, egui::Button::new("Quick match"))
+                .clicked()
+            {
+                let candidates: Vec<_> = self
+                    .directory
+                    .entries
+                    .iter()
+                    .filter(|e| e.listing.rules == self.rules && e.listing.compatible(manifest))
+                    .collect();
+                request = Some(match candidates.choose(&mut rand::rng()) {
+                    Some(entry) => (Role::Guest, Some((*entry).clone())),
+                    None => (Role::Host, None),
+                });
+            }
+            if self.directory.pending.is_some() {
+                ui.spinner();
+            } else if ui.button("Refresh").clicked() {
+                self.directory.checked = None;
+                context.request_repaint();
+            }
+            ui.small(format!("{} waiting", self.directory.entries.len()));
+        });
+        ui.small(
+            "Quick match picks a random exact match or lists you publicly. Filled rooms disappear.",
+        );
+        if let Some(error) = &self.directory.error {
+            ui.colored_label(WARNING, error);
+        }
+        for entry in &self.directory.entries {
+            let listing = &entry.listing;
+            let ok = listing.compatible(manifest);
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(&listing.name);
+                ui.label(listing.build());
+                ui.colored_label(if ok { ACCENT } else { WARNING }, &listing.balance);
+                if ui
+                    .add_enabled(
+                        ok && enabled,
+                        egui::Button::new(if ok { "Join" } else { "Incompatible" }),
+                    )
+                    .clicked()
+                {
+                    request = Some((Role::Guest, Some(entry.clone())));
+                }
+            });
+            ui.small(listing.rules.label());
+        }
+        if let Some((role, entry)) = request {
+            self.start_room(role, entry, context);
+        }
+    }
+}
+
+fn save_rules(rules: Rules) {
+    if let Some(path) = rfd::FileDialog::new()
+        .set_file_name("prism-rules.json")
+        .save_file()
+        && let Err(error) = fs::write(
+            path,
+            serde_json::to_vec_pretty(&rules).expect("serializable rules"),
+        )
+    {
+        rfd::MessageDialog::new()
+            .set_title("Could not save rules")
+            .set_description(error.to_string())
+            .show();
     }
 }

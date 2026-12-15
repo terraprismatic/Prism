@@ -25,11 +25,11 @@ impl Default for Rules {
     fn default() -> Self {
         Self {
             difficulty: 3,
-            minutes: 0,
-            wins: 1,
-            cards: 2,
-            lives: [3; 2],
-            barriers: [2; 2],
+            minutes: 5,
+            wins: 2,
+            cards: 3,
+            lives: [2; 2],
+            barriers: [1; 2],
         }
     }
 }
@@ -82,7 +82,7 @@ impl Rules {
             format!("{} min", self.minutes)
         };
         format!(
-            "{} / FT{} / {} / Cards {} / P1 {} {} / P2 {} {}",
+            "{}  |  FT{}  |  {}  |  Cards {}  |  P1 Life {} ({})  |  P2 Life {} ({})",
             DIFFICULTIES[self.difficulty as usize],
             self.wins,
             limit,
@@ -139,6 +139,61 @@ pub fn roster_enabled(memory: &impl GameMemory, base: usize) -> bool {
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchCheck {
+    Verified,
+    RulesDiffer,
+    Locked,
+    Unavailable,
+}
+
+impl MatchCheck {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Verified => "Rules and roster match",
+            Self::RulesDiffer => "Different rules",
+            Self::Locked => "Incomplete roster",
+            Self::Unavailable => "No verified local round",
+        }
+    }
+
+    pub fn inspect(memory: &impl GameMemory, base: usize, expected: Rules) -> Self {
+        use crate::layout;
+        let get = |offset| word(memory, base + offset);
+        let active = || {
+            let round = get(layout::ROUND_ROOT)? as usize;
+            if round == 0 || get(layout::MODE)? != 2 || get(layout::MATCHUP)? != 0 {
+                return None;
+            }
+            let flags = word(memory, round.checked_add(layout::ROUND_FLAGS)?)?;
+            // Permit pause while the player switches to the launcher.
+            (flags & layout::ROUND_ACTIVE != 0
+                && flags & (layout::ROUND_PAUSED_OR_TRANSITION & !0x10) == 0)
+                .then_some(round)
+        };
+        let Some(round) = active() else {
+            return Self::Unavailable;
+        };
+        let Some(actual) = Rules::read(memory, base) else {
+            return Self::Unavailable;
+        };
+        let Some(roster) = saved_roster(memory, base) else {
+            return Self::Unavailable;
+        };
+        if active() != Some(round) || Rules::read(memory, base) != Some(actual) {
+            return Self::Unavailable;
+        }
+        if actual != expected {
+            Self::RulesDiffer
+        } else if roster != FULL_ROSTER && !roster_enabled(memory, base) {
+            Self::Locked
+        } else {
+            Self::Verified
+        }
+    }
+}
+
 pub fn saved_roster(memory: &impl GameMemory, base: usize) -> Option<u32> {
     let root = word(memory, base + 0x1d1c00)? as usize;
     let mut flags = [0; 19];
@@ -179,6 +234,41 @@ mod tests {
             assert_eq!(Rules::decode(bad), None);
         }
     }
+    #[test]
+    fn match_check_needs_a_live_round_matching_rules_and_all_characters() {
+        use crate::layout;
+        struct Memory(Vec<u8>);
+        impl GameMemory for Memory {
+            fn read(&self, a: usize, out: &mut [u8]) -> bool {
+                out.copy_from_slice(&self.0[a..a + out.len()]);
+                true
+            }
+        }
+        let mut data = Memory(vec![0; 0x230000]);
+        let rules = Rules::default();
+        for (offset, value) in RULE_WORDS.into_iter().zip([3u32, 0xd2, 9, 9]).chain([
+            (layout::MODE, 2),
+            (layout::ROUND_ROOT, 0x2000),
+            (0x1d1c00, 0x4000),
+            (0x2000 + layout::ROUND_FLAGS, layout::ROUND_ACTIVE | 0x10),
+        ]) {
+            data.0[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        assert_eq!(MatchCheck::inspect(&data, 0, rules), MatchCheck::Locked);
+        data.0[0x4000 + 0x2eaf6..][..19].fill(1);
+        assert_eq!(MatchCheck::inspect(&data, 0, rules), MatchCheck::Verified);
+        data.0[ACTIVE_RULES + 8] = 10;
+        assert_eq!(
+            MatchCheck::inspect(&data, 0, rules),
+            MatchCheck::RulesDiffer
+        );
+        data.0[layout::MODE] = 0;
+        assert_eq!(
+            MatchCheck::inspect(&data, 0, rules),
+            MatchCheck::Unavailable
+        );
+    }
+
     #[test]
     fn all_selection_sites_required() {
         struct Mock(usize);

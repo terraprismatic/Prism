@@ -40,7 +40,7 @@ fn action(frame: i32, seat: usize) -> Buttons {
 
 fn manifest() -> Manifest {
     Manifest {
-        protocol: 1,
+        protocol: prism_netplay::compatibility::PROTOCOL_REVISION,
         simulation: 1,
         executable: Fingerprint(
             hex::decode("8918fb39d511c9906ef769c6dd2761e7cb44ded5b7c4c1cd99c8992d12c078e9")
@@ -174,5 +174,285 @@ async fn exchanges_manifests_over_a_real_peer_link_and_gates_input_on_mismatches
     assert!(guest.take_game_socket().is_none());
     host.close().await;
     guest.close().await;
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn directory_hides_private_full_and_cancelled_rooms_and_pins_rules() {
+    use prism_netplay::lobby::{Listing, RoomPlan};
+    use prism_netplay::rooms::{browse, open};
+    use prism_th19::versus::Rules;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v1/signal", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router(ServerConfig::default()))
+            .await
+            .unwrap()
+    });
+    let stock = manifest();
+    let rules = Rules {
+        lives: [5, 1],
+        barriers: [0, 3],
+        minutes: 10,
+        wins: 3,
+        ..Rules::default()
+    };
+    let listing = Listing::new("Mystia".into(), &stock, rules);
+    let mut other = stock.clone();
+    other.patches.push(PatchIdentity {
+        id: "SuperChrim/Th19Balance".into(),
+        contents: Fingerprint([3; 32]),
+    });
+    assert!(!listing.compatible(&other));
+    other = stock.clone();
+    other.executable = Fingerprint([5; 32]);
+    assert!(!listing.compatible(&other));
+    let host = |public: bool| {
+        let plan = RoomPlan {
+            role: Role::Host,
+            invite: if public {
+                Invite::generate()
+            } else {
+                Invite::parse("  Red moon ").unwrap()
+            },
+            name: listing.name.clone(),
+            rules,
+            public: public.then_some(listing.clone()),
+        };
+        let url = url.clone();
+        let stock = stock.clone();
+        let (stop, rx) = tokio::sync::oneshot::channel();
+        (
+            stop,
+            tokio::spawn(async move {
+                open(&url, plan, &stock, async {
+                    let _ = rx.await;
+                })
+                .await
+            }),
+        )
+    };
+    let url_ref = &url;
+    let wait_for = |size| async move {
+        let url = url_ref;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let entries = browse(url).await.unwrap();
+                if entries.len() == size {
+                    break entries;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let (_private_stop, private) = host(false);
+    let (cancel, first) = host(true);
+    let (_keep, second) = host(true);
+    let entries = wait_for(2).await;
+    assert!(entries.iter().all(|e| e.listing == listing));
+    cancel.send(()).unwrap();
+    assert!(first.await.unwrap().is_err());
+    let entry = wait_for(1).await.pop().unwrap();
+    let mut plan = RoomPlan {
+        role: Role::Guest,
+        invite: Invite::parse(&entry.code).unwrap(),
+        name: "Yukari".into(),
+        rules,
+        public: Some(entry.listing),
+    };
+    plan.rules.wins = 1;
+    plan.public.as_mut().unwrap().rules = plan.rules;
+    assert!(
+        open(&url, plan.clone(), &stock, std::future::pending())
+            .await
+            .is_err()
+    );
+    assert_eq!(browse(&url).await.unwrap().len(), 1);
+    plan.rules = rules;
+    plan.public = Some(listing);
+    let mut guest = open(&url, plan, &stock, std::future::pending())
+        .await
+        .unwrap();
+    let mut public = second.await.unwrap().unwrap();
+    assert_eq!(guest.rules, rules);
+    assert_eq!(public.rules, rules);
+    assert_eq!(public.peer_name, "Yukari");
+    assert!(guest.ping > Duration::ZERO);
+    wait_for(0).await;
+    use prism_th19::versus::MatchCheck;
+    guest.share_check(MatchCheck::Locked).await.unwrap();
+    assert_eq!(public.peer_check().await.unwrap(), MatchCheck::Locked);
+    public.share_check(MatchCheck::Verified).await.unwrap();
+    assert_eq!(guest.peer_check().await.unwrap(), MatchCheck::Verified);
+    let (set_delay, rx) = tokio::sync::watch::channel(None);
+    let (send, mut read) = tokio::sync::mpsc::unbounded_channel();
+    let publish = |id: usize| {
+        let tx = send.clone();
+        move |m| {
+            let _ = tx.send((id, m));
+        }
+    };
+    let a = prism_netplay::link_test::run(
+        public.take_game_socket().unwrap(),
+        Role::Host,
+        0,
+        rx.clone(),
+        publish(0),
+    );
+    let b = prism_netplay::link_test::run(
+        guest.take_game_socket().unwrap(),
+        Role::Guest,
+        0,
+        rx,
+        publish(1),
+    );
+    let verify = async {
+        for delay in [0, 9] {
+            let mut hz = [0.0; 2];
+            while hz.contains(&0.0) {
+                let (id, stats) = read.recv().await.unwrap();
+                if stats.delay == delay {
+                    hz[id] = stats.hz;
+                    assert!(stats.hz > 30.0, "{stats:?}");
+                    println!("Peer {id}: {stats:?}");
+                }
+            }
+            set_delay.send(Some(9)).unwrap();
+        }
+    };
+    tokio::select! {
+        r=a=>panic!("Host test stopped: {r:?}"),
+        r=b=>panic!("Guest test stopped: {r:?}"),
+        _=tokio::time::sleep(Duration::from_secs(10))=>panic!("No telemetry"),
+        _=verify=>{}
+    }
+    guest.close().await;
+    public.close().await;
+    let guest = connect(
+        &url,
+        Invite::parse("red Moon").unwrap(),
+        Role::Guest,
+        &stock,
+    )
+    .await
+    .unwrap();
+    let private = private.await.unwrap().unwrap();
+    assert_eq!(guest.rules, rules);
+    assert_eq!(guest.peer_name, "Mystia");
+    guest.close().await;
+    private.close().await;
+    server.abort();
+}
+
+/// Optional real-time stress test. Hold received WebRTC packets for
+/// additional ticks. The first hop adds real scheduling jitter.
+/// Run both ticks in one executor turn. Otherwise peer B can receive A's
+/// current input during that same tick and systematically see one less frame.
+#[tokio::test]
+#[ignore = "paced two-peer WebRTC benchmark"]
+async fn paced_rollback() {
+    let _timer = prism_netplay::link_test::FrameTimer::request();
+    use ggrs::{Message, NonBlockingSocket};
+    use std::collections::VecDeque;
+    use std::time::Instant;
+    struct Buffered {
+        socket: prism_netplay::rooms::RoomSocket,
+        pending: VecDeque<(usize, Message, usize)>,
+        tick: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        hold: usize,
+    }
+    impl NonBlockingSocket<usize> for Buffered {
+        fn send_to(&mut self, msg: &Message, to: &usize) {
+            self.socket.send_to(msg, to);
+        }
+        fn receive_all_messages(&mut self) -> Vec<(usize, Message)> {
+            let tick = self.tick.load(std::sync::atomic::Ordering::Relaxed);
+            for (from, msg) in self.socket.receive_all_messages() {
+                self.pending.push_back((tick + self.hold, msg, from));
+            }
+            let mut ready = Vec::new();
+            while self.pending.front().is_some_and(|p| p.0 <= tick) {
+                let (_, msg, from) = self.pending.pop_front().unwrap();
+                ready.push((from, msg));
+            }
+            ready
+        }
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/v1/signal", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router(ServerConfig::default()))
+            .await
+            .unwrap()
+    });
+    for depth in 4..=7 {
+        let (mut host, mut guest) = pair(&url, manifest(), manifest()).await;
+        let tick = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let socket = |r: &mut ConnectedRoom| Buffered {
+            socket: r.take_game_socket().unwrap(),
+            pending: VecDeque::new(),
+            tick: tick.clone(),
+            hold: depth - 1,
+        };
+        let mut peers = [
+            Rollback::start(start_state(), Seat::Host, 1, 0, socket(&mut host)).unwrap(),
+            Rollback::start(start_state(), Seat::Guest, 0, 0, socket(&mut guest)).unwrap(),
+        ];
+        let mut clock = tokio::time::interval(Duration::from_secs_f64(1. / 60.));
+        let mut start: Option<(Instant, [usize; 2])> = None;
+        let mut frames = [0usize; 2];
+        let mut rewinds = [0; 2];
+        let mut peak = [0; 2];
+        let mut waits = [0; 2];
+        let mut samples = 0;
+        for t in 0..700 {
+            clock.tick().await;
+            tick.store(t, std::sync::atomic::Ordering::Relaxed);
+            // Align the simulation clocks before measuring. Peer handshakes
+            // can finish a tick apart even with identical network conditions.
+            let earliest = frames[0].min(frames[1]);
+            for (id, peer) in peers.iter_mut().enumerate() {
+                if start.is_none() && frames[id] > earliest {
+                    continue;
+                }
+                let input = if (frames[id] + id).is_multiple_of(2) {
+                    Buttons::SHOT | Buttons::LEFT
+                } else {
+                    Buttons::FOCUS | Buttons::RIGHT
+                };
+                match peer.tick(Buttons::new(input)).unwrap() {
+                    Tick::Advanced { frame, rewound, .. } => {
+                        frames[id] = frame as usize;
+                        if start.is_some() {
+                            rewinds[id] += usize::from(usize::from(rewound) >= depth);
+                            peak[id] = peak[id].max(rewound);
+                        }
+                    }
+                    Tick::Waiting { .. } if start.is_some() => waits[id] += 1,
+                    _ => {}
+                }
+            }
+            if let Some((when, initial)) = start {
+                samples += 1;
+                if samples == 240 {
+                    let elapsed = Instant::now().duration_since(when).as_secs_f64();
+                    let hz = [0, 1].map(|i| (frames[i] - initial[i]) as f64 / elapsed);
+                    println!(
+                        "depth {depth} Hz {hz:?} corrections at depth or deeper {rewinds:?} peaks {peak:?} waits {waits:?}"
+                    );
+                    assert!(hz.iter().all(|rate| *rate > 59.0));
+                    assert!(rewinds.iter().all(|count| *count >= 228));
+                    break;
+                }
+            } else if frames.iter().all(|f| *f >= 20) {
+                start = Some((Instant::now(), frames));
+            }
+        }
+        assert_eq!(samples, 240);
+        host.close().await;
+        guest.close().await;
+    }
     server.abort();
 }

@@ -1,14 +1,37 @@
 # Prism for Touhou 19
 
-Prism is a Windows development preview of a rollback netplay tool for Touhou 19. This build identifies installations, compares thcrap profiles, and connects two players for a compatibility check. Playable matches are pending deterministic save, restore, and frame stepping in the actual game.
+Prism is a Windows development preview. It connects two players, negotiates Versus rules and runs an input and movement test over WebRTC. **Online TH19 matches are still in development.** The launcher does not drive the game or restore live rounds.
 
-## Try the compatibility checker
+## Try a room
 
-1. Open `prism-netplay.exe` and choose the folder containing `th19.exe`.
-2. Select **Stock** or an installed thcrap profile. Prism hashes the executable, data archives, patch engine, and ordered patch files. It shows **Th19Balance** and **Th19BalanceTest** separately.
-3. Run `prism-room-server.exe` for a local check with two launchers. Use the same `ws://127.0.0.1:7341/v1/signal` address in both. Click **Host room** in one launcher and copy its code into the other launcher. For remote players, use the same `wss://` signaling endpoint on both machines.
+1. Use the launcher and room server from the same release. This preview uses protocol 2. Run `prism-room-server.exe` for a local test with two launchers on `ws://127.0.0.1:7341/v1/signal`. Remote players need the same hosted `wss://` endpoint.
+2. Open `prism-netplay.exe`, choose the folder containing `th19.exe`, select Stock or a thcrap profile and enter your player name. Prism checks the executable, archives, patch engine, settings and ordered patch contents. Th19Balance and Th19BalanceTest are distinct.
+3. Expand **Host rules** to edit difficulty, time limit, wins required, ability cards, lives and barrier settings. Both sides confirm the host's settings and the requirement for all 19 characters over the peer link. Guests can export the agreed rules. This agreement describes the intended match. Use the separate running-game check below to compare the actual settings.
 
-You can also export two manifests and open either one in the other launcher. Exported manifests contain fingerprints and patch IDs. Local install paths are excluded.
+| Option | How to connect |
+| --- | --- |
+| Private room | One player hosts, the other joins using the same name or code. Names ignore ASCII case and surrounding spaces. Leave the field blank when hosting for a random code. Short names are guessable. |
+| Public rooms | Host publicly or choose a waiting opponent. The list refreshes every three seconds and shows name, build, patch, and rules. Incompatible rows are disabled. Filled, expired and cancelled rooms disappear. |
+| Quick match | Picks a random compatible public listing with identical rules, or hosts publicly if none match. Simultaneous searches can both become hosts. |
+
+The signaling server sees room codes. Public listings also share the host name, rules, executable fingerprint, balance label and a digest of the installation manifest. The players recheck full manifests over WebRTC. Installation paths stay local. Ping is measured after connecting. There are no spectators in this build.
+
+## Connection test and delay
+
+Compatible peers automatically exchange generated inputs. The launcher shows peer RTT, maximum rollback depth over the last second, local delay, simulation updates per second and waits. The display measures the connection test. It cannot measure native rendering FPS. The game is optional for this test.
+
+**Auto** uses the fourth fastest of five setup round trips. It estimates one-way travel in 60 Hz frames, rounds up, subtracts four frames for prediction and clamps the result to 0-9. This keeps four more prediction frames in reserve for jitter. Set delay manually before connecting or during the test. GGRS fills repeated inputs when increasing delay and can drop inputs when lowering it. Returning to Auto restores the original recommendation.
+
+## Checking a running game
+
+Start a local human vs human v1.10c round in the selected installation. Pausing is fine. Click **Check and share local Versus status** on each launcher. Only the result is sent. The peer report is self-reported, and both checks are snapshots. Repeat after changes. These checks read the executable, layout, active rules and roster. They cannot attest to the actual loaded patch stack. Use the CLI to select a specific PID when multiple instances are running.
+
+```powershell
+prism-check versus (Get-Process th19).Id .\prism-rules.json
+prism-check benchmark
+```
+
+Export the JSON from **Host rules** or a compatible connection. The first command reports the active rules and exits unsuccessfully for a mismatch, locked characters or an unsupported round. The benchmark checks 4-7 frame corrections on two local GGRS peers. See [rollback verification](docs/rollback.md) for scope and the standalone roster experiment.
 
 ## Build and test
 

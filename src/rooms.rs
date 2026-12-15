@@ -1,4 +1,4 @@
-//! Private room signaling and peer compatibility exchange over WebRTC.
+//! Room signaling and peer compatibility exchange over WebRTC.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +23,9 @@ use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::stats::StatsReportType;
 
 use crate::compatibility::{Manifest, Mismatch};
+use crate::lobby::{self, Entry, Listing, RoomPlan};
+use prism_th19::versus::{FULL_ROSTER, Rules};
+use std::time::Instant;
 
 pub const DEFAULT_SIGNAL_URL: &str = "ws://127.0.0.1:7341/v1/signal";
 pub const ROOM_WAIT: Duration = Duration::from_secs(15 * 60);
@@ -47,9 +50,14 @@ impl Invite {
 
     pub fn parse(text: &str) -> Result<Self, RoomError> {
         let code = text.trim();
-        if code.len() != 32 || !code.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if code.is_empty()
+            || code.chars().count() > 48
+            || !code
+                .chars()
+                .all(|c| c.is_alphanumeric() || " _.-".contains(c))
+        {
             return Err(RoomError::Protocol(
-                "Enter the 32-character room code.".to_owned(),
+                "Enter a room name or code (up to 48 letters, digits, spaces, dots, underscores or hyphens).".to_owned(),
             ));
         }
         Ok(Self(code.to_ascii_lowercase()))
@@ -61,10 +69,31 @@ impl Invite {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Join {
+    Browse,
+    Open {
+        role: Role,
+        code: String,
+        public: Option<Listing>,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Join {
-    pub role: Role,
-    pub code: String,
+struct Hello {
+    manifest: Manifest,
+    name: String,
+    proposed: Option<Rules>,
+    roster: u32,
+}
+
+#[derive(Serialize, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Agreement {
+    rules: Rules,
+    roster: u32,
+    compatible: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -78,6 +107,7 @@ pub struct IceServer {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Signal {
     Ready { ice: Vec<IceServer> },
+    Rooms { entries: Vec<Entry>, more: bool },
     Description { sdp: Box<RTCSessionDescription> },
     Reject { reason: String },
 }
@@ -115,15 +145,37 @@ pub enum RoomError {
     Timeout(&'static str),
 }
 
+use prism_th19::versus::MatchCheck;
 pub struct ConnectedRoom {
+    control: Arc<webrtc::data_channel::RTCDataChannel>,
+    messages: mpsc::Receiver<Vec<u8>>,
     connection: Arc<RTCPeerConnection>,
     pub peer_manifest: Manifest,
+    pub peer_name: String,
+    pub rules: Rules,
+    pub ping: Duration,
     pub compatibility: Result<(), Mismatch>,
     pub route: Route,
     socket: Option<RoomSocket>,
 }
 
 impl ConnectedRoom {
+    /// Only a status is shared. No process information or save contents.
+    pub async fn share_check(&self, status: MatchCheck) -> Result<(), RoomError> {
+        if self.compatibility.is_err() {
+            return Err(RoomError::Protocol("Incompatible room.".into()));
+        }
+        self.control
+            .send_text(serde_json::to_string(&status)?)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn peer_check(&mut self) -> Result<MatchCheck, RoomError> {
+        let bytes = self.messages.recv().await.ok_or(RoomError::Cancelled)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
     pub async fn close(&self) {
         let _ = self.connection.close().await;
     }
@@ -160,26 +212,22 @@ pub async fn connect_until(
     manifest: &Manifest,
     cancel: impl Future<Output = ()>,
 ) -> Result<ConnectedRoom, RoomError> {
-    connect_with_policy(
-        url,
-        invite,
-        role,
-        manifest,
-        cancel,
-        RTCIceTransportPolicy::All,
-    )
-    .await
+    open(url, RoomPlan::private(role, invite), manifest, cancel).await
 }
 
-async fn connect_with_policy(
+pub async fn open(
     url: &str,
-    invite: Invite,
-    role: Role,
+    plan: RoomPlan,
     manifest: &Manifest,
     cancel: impl Future<Output = ()>,
-    ice_transport_policy: RTCIceTransportPolicy,
 ) -> Result<ConnectedRoom, RoomError> {
-    tokio::pin!(cancel);
+    connect_with_policy(url, plan, manifest, cancel, RTCIceTransportPolicy::All).await
+}
+
+type Signaling =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn request_server(url: &str, request_body: Join) -> Result<Signaling, RoomError> {
     let request = url.into_client_request().map_err(RoomError::Signal)?;
     let uri = request.uri();
     if uri.scheme_str() != Some("wss")
@@ -193,11 +241,63 @@ async fn connect_with_policy(
     let socket_config = WebSocketConfig::default()
         .max_frame_size(Some(MAX_SIGNAL))
         .max_message_size(Some(MAX_SIGNAL));
+    let (mut signal, _) = timed(
+        CONNECT_WAIT,
+        "Could not reach the room server.",
+        tokio_tungstenite::connect_async_with_config(request, Some(socket_config), false),
+    )
+    .await??;
+    signal
+        .send(WsMessage::Text(
+            serde_json::to_string(&request_body)?.into(),
+        ))
+        .await?;
+    Ok(signal)
+}
+
+pub async fn browse(url: &str) -> Result<Vec<Entry>, RoomError> {
+    timed(Duration::from_secs(8), "The room list timed out.", async {
+        let mut signal = request_server(url, Join::Browse).await?;
+        let mut rooms = Vec::new();
+        loop {
+            let Signal::Rooms { entries, more } = next_signal(&mut signal, CONNECT_WAIT).await?
+            else {
+                return Err(RoomError::Protocol("Expected the public room list.".into()));
+            };
+            if entries.len() + rooms.len() > lobby::LIMIT
+                || (entries.is_empty() && more)
+                || entries
+                    .iter()
+                    .any(|e| !e.listing.valid() || !public_code(&e.code))
+            {
+                return Err(RoomError::Protocol("Invalid public room list.".into()));
+            }
+            rooms.extend(entries);
+            if !more {
+                return Ok(rooms);
+            }
+        }
+    })
+    .await?
+}
+
+pub(crate) fn public_code(code: &str) -> bool {
+    code.len() == 32 && code.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+async fn connect_with_policy(
+    url: &str,
+    plan: RoomPlan,
+    manifest: &Manifest,
+    cancel: impl Future<Output = ()>,
+    ice_transport_policy: RTCIceTransportPolicy,
+) -> Result<ConnectedRoom, RoomError> {
+    plan.validate(manifest)?;
+    tokio::pin!(cancel);
     let (mut signal, ice) = tokio::select! {
         _ = &mut cancel => return Err(RoomError::Cancelled),
         result = async {
-            let (mut signal, _) = timed(CONNECT_WAIT, "Could not reach the room server.", tokio_tungstenite::connect_async_with_config(request, Some(socket_config), false)).await??;
-            signal.send(WsMessage::Text(serde_json::to_string(&Join { role, code: invite.0 })?.into())).await?;
+            let mut signal = request_server(url,Join::Open{role:plan.role,code:plan.invite.0.clone(),public:plan.public.clone()}).await?;
             match next_signal(&mut signal, CONNECT_WAIT).await? {
                 Signal::Ready { ice } => Ok((signal, ice)),
                 _ => Err(RoomError::Protocol("The room server did not return its connection settings.".to_owned())),
@@ -223,7 +323,7 @@ async fn connect_with_policy(
 
     let outcome = tokio::select! {
         _ = &mut cancel => Err(RoomError::Cancelled),
-        result = connect_peer(&connection, &mut signal, role, manifest) => result,
+        result = connect_peer(&connection, &mut signal, &plan, manifest) => result,
     };
     if outcome.is_err() {
         let _ = connection.close().await;
@@ -234,7 +334,7 @@ async fn connect_with_policy(
 async fn connect_peer<S>(
     connection: &Arc<RTCPeerConnection>,
     signal: &mut S,
-    role: Role,
+    plan: &RoomPlan,
     manifest: &Manifest,
 ) -> Result<ConnectedRoom, RoomError>
 where
@@ -242,6 +342,7 @@ where
         + SinkExt<WsMessage, Error = tokio_tungstenite::tungstenite::Error>
         + Unpin,
 {
+    let role = plan.role;
     let control = connection
         .create_data_channel(
             "prism-control",
@@ -276,12 +377,12 @@ where
             let _ = game_opened.send(());
         })
     }));
-    let (manifest_send, mut manifest_receive) = mpsc::channel(2);
+    let (control_send, mut messages) = mpsc::channel(8);
     control.on_message(Box::new(move |message| {
-        let queue = manifest_send.clone();
+        let queue = control_send.clone();
         Box::pin(async move {
             if message.data.len() <= MAX_SIGNAL {
-                let _ = queue.try_send(message.data);
+                let _ = queue.try_send(message.data.to_vec());
             }
         })
     }));
@@ -329,7 +430,12 @@ where
     )
     .await?
     .map_err(|_| RoomError::Protocol("The peer closed the control channel.".to_owned()))?;
-    let json = serde_json::to_string(manifest)?;
+    let json = serde_json::to_string(&Hello {
+        manifest: manifest.clone(),
+        name: plan.name.clone(),
+        roster: FULL_ROSTER,
+        proposed: (role == Role::Host).then_some(plan.rules),
+    })?;
     if json.len() > MAX_SIGNAL {
         return Err(RoomError::Protocol(
             "The local installation manifest is too large.".to_owned(),
@@ -339,11 +445,76 @@ where
     let peer_manifest = timed(
         CONNECT_WAIT,
         "The peer did not send an installation manifest.",
-        manifest_receive.recv(),
+        messages.recv(),
     )
     .await?
     .ok_or_else(|| RoomError::Protocol("The peer left before sharing its manifest.".to_owned()))?;
-    let peer_manifest = serde_json::from_slice(&peer_manifest)?;
+    let Hello {
+        manifest: peer_manifest,
+        name: peer_name,
+        roster,
+        proposed,
+    } = serde_json::from_slice(&peer_manifest)?;
+    if !lobby::valid_name(&peer_name)
+        || roster != FULL_ROSTER
+        || proposed.is_some() != (role == Role::Guest)
+    {
+        return Err(RoomError::Protocol(
+            "Invalid player, roster or host proposal.".into(),
+        ));
+    }
+    let rules = proposed.unwrap_or(plan.rules);
+    if rules.encode().is_none()
+        || (role == Role::Guest
+            && plan.public.as_ref().is_some_and(|selected| {
+                *selected != Listing::new(peer_name.clone(), &peer_manifest, rules)
+            }))
+    {
+        control.send_text("rejected").await?;
+        return Err(RoomError::Protocol(
+            "Host settings changed since the room was listed.".into(),
+        ));
+    }
+    let compatibility = manifest.compare(&peer_manifest);
+    let agreement = Agreement {
+        rules,
+        roster: FULL_ROSTER,
+        compatible: compatibility.is_ok(),
+    };
+    control
+        .send_text(serde_json::to_string(&agreement)?)
+        .await?;
+    let ack = timed(
+        CONNECT_WAIT,
+        "Peer did not confirm the rules.",
+        messages.recv(),
+    )
+    .await?
+    .ok_or_else(|| RoomError::Protocol("The peer left during setup.".into()))?;
+    if serde_json::from_slice::<Agreement>(&ack)? != agreement {
+        return Err(RoomError::Protocol(
+            "The peers disagreed on rules or compatibility.".into(),
+        ));
+    }
+    // Measure actual peer round trips over the selected route. Both peers
+    // send probes and echo each other's sequence before starting GGRS.
+    let ping = timed(CONNECT_WAIT, "Peer latency test timed out.", async {
+        let mut samples = [Duration::ZERO; 5];
+        for (index, sample) in samples.iter_mut().enumerate() {
+            let start = Instant::now();
+            for seq in [index, index + 10] {
+                let token = seq.to_string();
+                control.send_text(token.clone()).await?;
+                if messages.recv().await.as_deref() != Some(token.as_bytes()) {
+                    return Err(RoomError::Protocol("Invalid latency exchange.".into()));
+                }
+            }
+            *sample = start.elapsed();
+        }
+        samples.sort_unstable();
+        Ok(samples[3])
+    })
+    .await??;
     timed(
         CONNECT_WAIT,
         "The game input channel did not open.",
@@ -358,8 +529,13 @@ where
         Role::Guest => 0,
     };
     Ok(ConnectedRoom {
+        control,
+        messages,
         connection: Arc::clone(connection),
-        compatibility: manifest.compare(&peer_manifest),
+        compatibility,
+        peer_name,
+        rules,
+        ping,
         peer_manifest,
         route,
         socket: Some(RoomSocket {
@@ -623,8 +799,7 @@ mod tests {
         let use_relay = |role| {
             connect_with_policy(
                 &url,
-                invite.clone(),
-                role,
+                RoomPlan::private(role, invite.clone()),
                 &manifest,
                 std::future::pending(),
                 RTCIceTransportPolicy::Relay,

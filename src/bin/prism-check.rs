@@ -20,8 +20,24 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
-    let help = "Usage:\n  prism-check profiles GAME_FOLDER\n  prism-check inspect GAME_FOLDER [PROFILE]\n  prism-check compare LOCAL.json PEER.json\n  prism-check probe GAME_FOLDER PROFILE PRISM_TH19.dll STAGE_PARENT\n  prism-check stage-probe GAME_FOLDER Stock PRISM_TH19.dll STAGE_PARENT\n  prism-check rules-probe GAME_FOLDER PRISM_TH19.dll STAGE_PARENT RULES.json\n  prism-check rollback-layout GAME_FOLDER\n  prism-check observe PID SECONDS [PACKET_DELAY_TICKS]\n  prism-check stage PID SECONDS";
+    let help = "Usage:\n  prism-check benchmark\n  prism-check versus PID RULES.json\n  prism-check profiles GAME_FOLDER\n  prism-check inspect GAME_FOLDER [PROFILE]\n  prism-check compare LOCAL.json PEER.json\n  prism-check probe GAME_FOLDER PROFILE PRISM_TH19.dll STAGE_PARENT\n  prism-check stage-probe GAME_FOLDER Stock PRISM_TH19.dll STAGE_PARENT\n  prism-check rules-probe GAME_FOLDER PRISM_TH19.dll STAGE_PARENT RULES.json\n  prism-check rollback-layout GAME_FOLDER\n  prism-check observe PID SECONDS [PACKET_DELAY_TICKS]\n  prism-check stage PID SECONDS";
     match args.as_slice() {
+        #[cfg(windows)]
+        [command, pid, path] if command == "versus" => {
+            use prism_th19::versus::{MatchCheck, Rules};
+            let rules: Rules = serde_json::from_reader(std::fs::File::open(path)?)?;
+            rules.encode().ok_or("Invalid match rules")?;
+            let (process, base, _) =
+                prism_netplay::game_process::verified(pid.to_string_lossy().parse()?)?;
+            let result = MatchCheck::inspect(&process, base, rules);
+            println!(
+                "{}",
+                serde_json::json!({"check":result,"active":Rules::read(&process,base),"expected":rules})
+            );
+            if result != MatchCheck::Verified {
+                return Err(result.label().into());
+            }
+        }
         [command, game] if command == "profiles" => {
             for profile in profiles(Path::new(game))? {
                 println!("{}", profile.label());
@@ -107,6 +123,11 @@ fn run(args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
             let _launcher = command.spawn()?;
             stage.persist();
             println!("{}", path.display());
+        }
+        [command] if command == "benchmark" => {
+            for report in prism_netplay::th19_replay::benchmark()? {
+                println!("{}", serde_json::to_string(&report)?);
+            }
         }
         [] => println!("{help}"),
         _ => return Err(help.into()),

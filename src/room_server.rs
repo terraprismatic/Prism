@@ -16,7 +16,7 @@ use webrtc::peer_connection::sdp::sdp_type::RTCSdpType;
 
 use crate::rooms::{IceServer, Invite, Join, MAX_SIGNAL, ROOM_WAIT, Role, Signal};
 
-const MAX_ROOMS: usize = 256;
+use crate::lobby::{Entry, LIMIT as MAX_ROOMS, Listing};
 
 #[derive(Default)]
 pub struct ServerConfig {
@@ -31,6 +31,7 @@ pub struct TurnConfig {
 
 struct Room {
     instance: u128,
+    public: Option<Listing>,
     created: Instant,
     for_guest: Option<mpsc::Receiver<String>>,
     to_host: mpsc::Sender<String>,
@@ -71,15 +72,27 @@ async fn serve_socket(server: Arc<Server>, mut socket: WebSocket) {
     let Ok(Some(Ok(Message::Text(join)))) = join else {
         return;
     };
-    let Ok(Join { role, code }) = serde_json::from_str(&join) else {
+    let Ok(request) = serde_json::from_str(&join) else {
         reject(&mut socket, "Invalid room request.").await;
         return;
     };
+    let Join::Open { role, code, public } = request else {
+        let _ =
+            tokio::time::timeout(Duration::from_secs(5), list_rooms(&server, &mut socket)).await;
+        return;
+    };
+    if public
+        .as_ref()
+        .is_some_and(|l| !l.valid() || !crate::rooms::public_code(&code))
+    {
+        reject(&mut socket, "Invalid public room.").await;
+        return;
+    }
     let Ok(code) = Invite::parse(&code) else {
         reject(&mut socket, "Invalid room code.").await;
         return;
     };
-    let participant = join_room(&server, code.as_str(), role).await;
+    let participant = join_room(&server, code.as_str(), role, public).await;
     let Participant {
         instance,
         send,
@@ -106,13 +119,56 @@ async fn serve_socket(server: Arc<Server>, mut socket: WebSocket) {
     }
 }
 
+async fn list_rooms(server: &Server, socket: &mut WebSocket) {
+    let mut entries: Vec<_> = server
+        .rooms
+        .lock()
+        .await
+        .iter()
+        .filter(|(_, room)| {
+            room.created.elapsed() < ROOM_WAIT
+                && room.for_guest.is_some()
+                && !room.to_host.is_closed()
+        })
+        .filter_map(|(code, room)| {
+            Some(Entry {
+                code: code.clone(),
+                listing: room.public.clone()?,
+            })
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        a.listing
+            .name
+            .cmp(&b.listing.name)
+            .then(a.code.cmp(&b.code))
+    });
+    // Keep every reply under the WebSocket frame cap, even with UTF-8 names.
+    loop {
+        let batch = entries.drain(..entries.len().min(32)).collect();
+        let msg = serde_json::to_string(&Signal::Rooms {
+            entries: batch,
+            more: !entries.is_empty(),
+        })
+        .unwrap();
+        if socket.send(Message::Text(msg.into())).await.is_err() || entries.is_empty() {
+            break;
+        }
+    }
+}
+
 struct Participant {
     instance: u128,
     send: mpsc::Sender<String>,
     receive: mpsc::Receiver<String>,
 }
 
-async fn join_room(server: &Server, code: &str, role: Role) -> Result<Participant, &'static str> {
+async fn join_room(
+    server: &Server,
+    code: &str,
+    role: Role,
+    public: Option<Listing>,
+) -> Result<Participant, &'static str> {
     let mut rooms = server.rooms.lock().await;
     rooms.retain(|_, room| room.created.elapsed() < ROOM_WAIT);
     match role {
@@ -130,6 +186,7 @@ async fn join_room(server: &Server, code: &str, role: Role) -> Result<Participan
                 code.to_owned(),
                 Room {
                     instance,
+                    public,
                     created: Instant::now(),
                     for_guest: Some(for_guest),
                     to_host,
@@ -145,6 +202,9 @@ async fn join_room(server: &Server, code: &str, role: Role) -> Result<Participan
             let room = rooms.get_mut(code).ok_or(
                 "The room is unavailable. Check the code or ask the host to create a new room.",
             )?;
+            if room.public != public {
+                return Err("That room changed or is private. Refresh the list.");
+            }
             let for_guest = room
                 .for_guest
                 .take()

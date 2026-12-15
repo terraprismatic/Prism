@@ -54,3 +54,29 @@ Only private-buffer tests have exercised this transaction so far, including test
 The read-only observer can sample in the middle of an update. Its captures contain process-local pointers and cannot be used as portable saves. The standalone thcrap probe measures changes around the native update call. Its allocation counters cover only the instrumented call sites on the update thread.
 
 For a full game restore, identify the state owned by both sides' update tasks, including dynamic objects, RNG streams and references that survive allocation or free. Verify native stepping from a fixed boundary with recorded input and no duplicate presentation or external effects. Compare independent forward and resimulated runs through hits, respawns and round changes. Verify the initial state and checksums on two separate game processes before enabling online play. Balance profiles need separate in-game tests.
+
+## Rules and roster
+
+In human Versus on v1.10c, the active three-word settings block starts at RVA `0x22bb10`. The separate persisted menu settings start at `0x22be04`. Difficulty is read at `0x22b250`. The decoder rejects out-of-range values and unknown bits. The field meanings were cross-checked against [Junowen's settings definitions](https://github.com/progre/junowen/blob/db097d8898623283d48a820acc121303cd60f8dc/junowen-lib/src/th19/structs/settings.rs), the [TH19 rules screen](https://www.thpatch.net/wiki/Th19/Images/en), and a local Steam match.
+
+* Difficulty indices run from 0 (Easy) through 3 (Lunatic). Time choices in minutes are 0 (off), 3, 5, 7, 10, 15 and 20. Matches require 1-3 wins.
+* Card choices are 0 (off), 1 (random), 2 (own) and 3 (all). Each side has 1-5 lives and barrier 0 (off), 1 (manual), 2 (long) or 3 (short).
+* The full roster requires 19 flags. The observer reads the Versus flags separately from Story. Both launchers agree on the required roster before the connection test. A running game check is opt-in and never changes the Steam process.
+
+To exercise automatic setup offline on a supported **stock standalone v1.10c** installation with thcrap, export rules from the launcher and run the following.
+
+```powershell
+prism-check rules-probe GAME_FOLDER PRISM_TH19.dll STAGE_PARENT .\prism-rules.json
+```
+
+Enter local Human vs Human. This experimental mode stages seven session-only overrides for Versus character selection, including random selection. It leaves achievement counting and the stored unlock flags alone. At the character-select setup boundary, the probe checks the overrides and applies the four active rule words. Look for `versus_setup` and `active_versus_rules` in the staged `prism-probe.jsonl`. A missing report or false verification means the setup has not been established. Normal probes leave the overrides disabled.
+
+The instruction sites have been checked against the standalone executable. The session override still needs a launch test on a locked save. The game can perform its normal saves under the current Windows account, even from a staged directory. This probe is independent of the live connection test and does not support Balance or Steam.
+
+## Frame budget
+
+`prism-check benchmark` generates alternating inputs and uses a separate two-peer trace for each packet delay from four to seven ticks. Each trace checks 1,200 confirmed frames against a forward run. The per-peer timings measure the whole correction tick, including GGRS and replay of the input and movement model. They report waits, peak rewind depth, 99th percentile and worst time in microseconds, and corrections exceeding 1/60 second.
+
+For a paced WebRTC test use `cargo test --test rooms paced_rollback -- --ignored --nocapture`. This runs both peers on the same clock and inserts extra receive latency after the WebRTC hop. It counts actual advances, corrections at or above the target depth and waits across 240 measured ticks per depth. Neither measurement includes native enemy updates, rendering, audio, the large stage observer or an external internet route. Full game FPS remains unverified.
+
+With coarse timer scheduling on the development machine, the seven-frame test initially dropped to 55.94 updates per second with 16 waits per peer. The launcher and benchmark now pair a [Windows timer resolution request](https://learn.microsoft.com/en-us/windows/win32/api/timeapi/nf-timeapi-timebeginperiod) with release at the end of the test. In a subsequent local run both peers corrected all 240 measured ticks at each depth with zero waits and averaged 59.99-60.00 updates per second. These short local runs do not establish WAN or native rendering performance.
