@@ -153,3 +153,68 @@ fn peers_rewind_and_agree_with_late_reordered_and_dropped_input() {
         }
     }
 }
+
+#[test]
+fn delay_uses_peer_latency_and_clamps() {
+    use prism_netplay::rollback::recommended_delay;
+    use std::time::Duration;
+    for (ms, frames) in [
+        (0, 0),
+        (80, 0),
+        (133, 0),
+        (134, 1),
+        (200, 2),
+        (350, 7),
+        (900, 9),
+    ] {
+        assert_eq!(recommended_delay(Duration::from_millis(ms)), frames);
+    }
+}
+
+#[test]
+fn supports_each_delay_and_live_changes_with_different_peer_settings() {
+    for delay in 0..=9 {
+        let link = Arc::new(Mutex::new(Link::default()));
+        let sock = |seat| Socket {
+            seat,
+            link: link.clone(),
+            sent: 0,
+        };
+        let mut host = Rollback::start(Model::default(), Seat::Host, 1, delay, sock(0)).unwrap();
+        let mut guest =
+            Rollback::start(Model::default(), Seat::Guest, 0, 9 - delay, sock(1)).unwrap();
+        assert!(host.set_delay(10).is_err());
+        assert!(Rollback::start(Model::default(), Seat::Host, 1, 10, sock(0)).is_err());
+        let mut next = [0; 2];
+        for tick in 0..360 {
+            if tick == 145 {
+                host.set_delay(9 - delay).unwrap();
+                guest.set_delay(delay).unwrap();
+            }
+            for (id, session) in [&mut host, &mut guest].into_iter().enumerate() {
+                if let Tick::Advanced { frame, .. } = session.tick(input(next[id])[id]).unwrap() {
+                    next[id] = frame as u16;
+                }
+            }
+        }
+        let a = &host.game().confirmed;
+        let b = &guest.game().confirmed;
+        assert!(a.len().min(b.len()) > 290);
+        let mut reference = Model::default();
+        for i in 0..a.len().min(b.len()) as i32 {
+            assert_eq!(a[&i], b[&i], "delay {delay}, frame {i}");
+            if i < 100 {
+                let actions = [delay, 9 - delay].map(|d| (i as u16).checked_sub(d as u16));
+                reference
+                    .step(
+                        i,
+                        std::array::from_fn(|id| {
+                            actions[id].map(|f| input(f)[id]).unwrap_or_default()
+                        }),
+                    )
+                    .unwrap();
+                assert_eq!(a[&i], reference.state, "delay {delay}, frame {i}");
+            }
+        }
+    }
+}

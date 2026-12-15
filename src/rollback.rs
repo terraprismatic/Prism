@@ -9,7 +9,14 @@ use serde::{Deserialize, Serialize};
 
 pub const FPS: usize = 60;
 pub const MAX_PREDICTION: usize = 8;
-pub const DEFAULT_DELAY: u8 = 1;
+pub const MAX_DELAY: u8 = 9;
+
+/// Budget four frames for typical predictions and reserve four for jitter.
+/// This is a startup recommendation. Manual settings always take precedence.
+pub fn recommended_delay(ping: Duration) -> u8 {
+    let ticks = (ping.as_nanos() * FPS as u128).div_ceil(2_000_000_000);
+    ticks.saturating_sub(4).min(MAX_DELAY.into()) as u8
+}
 
 /// Logical held-button state. Adapters map game-specific input flags to it.
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -57,7 +64,7 @@ pub enum RollbackError {
     MissingFrame(Frame),
     #[error("Expected simulation frame {expected}, received {actual}.")]
     FrameOrder { expected: Frame, actual: Frame },
-    #[error("Input delay must be between 0 and 3 frames.")]
+    #[error("Input delay must be between 0 and 9 frames.")]
     InvalidDelay,
     #[error("The opponent disconnected.")]
     Disconnected,
@@ -84,7 +91,9 @@ impl Seat {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Tick {
     Synchronizing,
-    Waiting,
+    Waiting {
+        rewound: u8,
+    },
     Advanced {
         frame: Frame,
         confirmed: Frame,
@@ -122,7 +131,7 @@ pub struct Rollback<S: Simulation, A: Clone + Eq + std::hash::Hash + std::fmt::D
     seat: Seat,
     frame: Frame,
     confirmed: Frame,
-    wait_frames: u32,
+    pace_until: Frame,
     ended: bool,
 }
 
@@ -138,7 +147,7 @@ where
         delay: u8,
         socket: impl NonBlockingSocket<A> + 'static,
     ) -> Result<Self, RollbackError> {
-        if delay > 3 {
+        if delay > MAX_DELAY {
             return Err(RollbackError::InvalidDelay);
         }
         let session = builder()?
@@ -155,9 +164,37 @@ where
             seat,
             frame: 0,
             confirmed: -1,
-            wait_frames: 0,
+            pace_until: 0,
             ended: false,
         })
+    }
+
+    pub fn set_delay(&mut self, delay: u8) -> Result<(), RollbackError> {
+        if delay > MAX_DELAY {
+            return Err(RollbackError::InvalidDelay);
+        }
+        self.session
+            .set_input_delay(self.seat.local(), delay.into())?;
+        Ok(())
+    }
+
+    pub fn ping_ms(&self) -> Option<u128> {
+        self.session
+            .network_stats(1 - self.seat.local())
+            .ok()
+            .map(|stats| stats.ping)
+    }
+
+    /// Spread a clock correction over multiple renders. Never skip a burst
+    /// of local inputs in response to a timing advisory. Packet-only tests
+    /// advance on an external, shared clock and do not use this interval.
+    pub fn tick_interval(&self) -> Duration {
+        let base = Duration::from_secs_f64(1.0 / FPS as f64);
+        if self.frame < self.pace_until {
+            base + base / 16
+        } else {
+            base
+        }
     }
 
     pub fn game(&self) -> &S {
@@ -175,6 +212,7 @@ where
 
     fn advance(&mut self, local: Buttons) -> Result<Tick, RollbackError> {
         self.session.poll_remote_clients();
+        let stats = self.session.network_stats(1 - self.seat.local()).ok();
         for event in self.session.events() {
             match event {
                 GgrsEvent::Disconnected { .. } => return Err(RollbackError::Disconnected),
@@ -190,21 +228,24 @@ where
                         peer: remote_checksum,
                     });
                 }
-                GgrsEvent::WaitRecommendation { skip_frames } => self.wait_frames = skip_frames,
+                GgrsEvent::WaitRecommendation { skip_frames }
+                    if stats.is_some_and(|s| {
+                        s.local_frames_behind < 0 && s.remote_frames_behind > 0
+                    }) =>
+                {
+                    self.pace_until = self.frame.saturating_add(16 * skip_frames.min(3) as Frame);
+                }
                 _ => {}
             }
         }
         if self.session.current_state() == SessionState::Synchronizing {
             return Ok(Tick::Synchronizing);
         }
-        if self.wait_frames > 0 {
-            self.wait_frames -= 1;
-            return Ok(Tick::Waiting);
-        }
+        let before = self.frame;
         self.session.add_local_input(self.seat.local(), local)?;
         let requests = match self.session.advance_frame() {
             Ok(requests) => requests,
-            Err(GgrsError::PredictionThreshold) => return Ok(Tick::Waiting),
+            Err(GgrsError::PredictionThreshold) => return Ok(Tick::Waiting { rewound: 0 }),
             Err(GgrsError::NotSynchronized) => return Ok(Tick::Synchronizing),
             Err(error) => return Err(error.into()),
         };
@@ -215,6 +256,11 @@ where
                 .confirm_through(confirmed)
                 .map_err(RollbackError::Simulation)?;
             self.confirmed = confirmed;
+        }
+        // GGRS can return save/replay requests at the prediction threshold
+        // without actually advancing to a new frame.
+        if self.frame == before {
+            return Ok(Tick::Waiting { rewound });
         }
         Ok(Tick::Advanced {
             frame: self.frame,

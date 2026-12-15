@@ -5,6 +5,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use ggrs::{Frame, Message, NonBlockingSocket};
 use prism_th19::movement::Sample;
@@ -168,8 +169,63 @@ pub struct Report {
     pub movement_mismatches: usize,
     pub peer_rewinds: usize,
     pub deepest_rewind: u8,
+    pub timings: [Timing; 2],
     pub first_input_mismatch: Option<u32>,
     pub first_movement_mismatch: Option<u32>,
+}
+
+/// CPU-side elapsed time per correction, including GGRS and resimulation.
+/// Excludes presentation and the native game update.
+#[derive(Default, Debug, Serialize)]
+pub struct Timing {
+    pub corrections: usize,
+    pub peak_rewind: u8,
+    pub p99_us: u128,
+    pub worst_us: u128,
+    pub over_budget: usize,
+    pub waits: usize,
+    #[serde(skip)]
+    samples: Vec<Duration>,
+}
+
+impl Timing {
+    fn record(&mut self, duration: Duration, rewound: u8) {
+        self.corrections += 1;
+        self.peak_rewind = self.peak_rewind.max(rewound);
+        self.samples.push(duration);
+        self.worst_us = self.worst_us.max(duration.as_micros());
+        self.over_budget +=
+            usize::from(duration.as_nanos() * crate::rollback::FPS as u128 > 1_000_000_000);
+    }
+}
+
+pub fn benchmark() -> Result<Vec<Report>, String> {
+    let mut state = initial();
+    let mut trace = Trace::default();
+    for i in 0..=1200 {
+        state.advance(if i % 2 == 0 {
+            [0x91, 0x42]
+        } else {
+            [0x48, 0xa8]
+        });
+        trace.push(i, state.clone());
+    }
+    (4..=7)
+        .map(|depth| {
+            let result = trace.verify(depth)?;
+            if result.input_mismatches + result.movement_mismatches != 0
+                || result
+                    .timings
+                    .iter()
+                    .any(|t| t.peak_rewind as usize != depth || t.corrections < 1000)
+            {
+                return Err(format!(
+                    "Correction coverage or agreement failed at depth {depth}"
+                ));
+            }
+            Ok(result)
+        })
+        .collect()
 }
 
 /// Store only the observed gameplay subsystems for the bounded observation
@@ -229,6 +285,13 @@ impl Trace {
                 verify_segment(*start, frames, &mut report)?;
             }
         }
+        for timing in &mut report.timings {
+            let mut times = std::mem::take(&mut timing.samples);
+            if !times.is_empty() {
+                times.sort_unstable();
+                timing.p99_us = times[(times.len() * 99).div_ceil(100) - 1].as_micros();
+            }
+        }
         Ok(report)
     }
 }
@@ -249,7 +312,7 @@ fn verify_segment(start: u32, frames: &[Sample], report: &mut Report) -> Result<
         Rollback::start(game, seat, 1 - id, 0, Socket(id, link.clone())).map_err(|e| e.to_string())
     };
     let mut peers = [make_peer(Seat::Host, 0)?, make_peer(Seat::Guest, 1)?];
-    let mut next = [0; 2];
+    let mut next = [0usize; 2];
     for tick in 0..(2 * expected.len() + 128) {
         link.borrow_mut().tick = tick;
         for (id, peer) in peers.iter_mut().enumerate() {
@@ -258,16 +321,25 @@ fn verify_segment(start: u32, frames: &[Sample], report: &mut Report) -> Result<
                 .get(next[id])
                 .map(|s| from_native(s.poll.current[id].buttons()))
                 .unwrap_or_default();
-            if let Tick::Advanced { frame, rewound, .. } =
-                peer.tick(local).map_err(|e| e.to_string())?
-            {
-                next[id] = frame as usize;
-                if rewound > 0
-                    && (frame as usize).saturating_sub(1 + rewound as usize) < expected.len()
-                {
-                    report.peer_rewinds += 1;
-                    report.deepest_rewind = report.deepest_rewind.max(rewound);
+            let start = Instant::now();
+            let result = peer.tick(local).map_err(|e| e.to_string())?;
+            let elapsed = start.elapsed();
+            let previous = next[id];
+            let rewound = match result {
+                Tick::Waiting { rewound } => {
+                    report.timings[id].waits += 1;
+                    rewound
                 }
+                Tick::Advanced { frame, rewound, .. } => {
+                    next[id] = frame as usize;
+                    rewound
+                }
+                Tick::Synchronizing => continue,
+            };
+            if rewound > 0 && previous.saturating_sub(rewound as usize) < expected.len() {
+                report.timings[id].record(elapsed, rewound);
+                report.peer_rewinds += 1;
+                report.deepest_rewind = report.deepest_rewind.max(rewound);
             }
         }
         if peers.iter().all(|p| p.game().confirmed >= expected.len()) {
@@ -297,30 +369,30 @@ fn verify_segment(start: u32, frames: &[Sample], report: &mut Report) -> Result<
     ))
 }
 
+use prism_th19::input::Poll;
+use prism_th19::movement::Movement;
+
+pub fn initial() -> Sample {
+    let player = Movement {
+        position: [0, 40000],
+        velocity: [0, 0],
+        direction: 0,
+        focus: 0,
+        speeds: [512, 256, 362, 181],
+        history: [[0, 40000]; 33],
+    };
+    Sample {
+        poll: Poll {
+            previous: Default::default(),
+            current: Default::default(),
+        },
+        movement: Some([player.clone(), player]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prism_th19::input::Poll;
-    use prism_th19::movement::Movement;
-
-    fn initial() -> Sample {
-        let player = Movement {
-            position: [0, 40000],
-            velocity: [0, 0],
-            direction: 0,
-            focus: 0,
-            speeds: [512, 256, 362, 181],
-            history: [[0, 40000]; 33],
-        };
-        Sample {
-            poll: Poll {
-                previous: Default::default(),
-                current: Default::default(),
-            },
-            movement: Some([player.clone(), player]),
-        }
-    }
-
     #[test]
     fn round_trip_all_actions_and_strip_non_gameplay_bits() {
         assert_eq!(to_native(Buttons::new(Buttons::BOMB | Buttons::UP)), 0x14);
