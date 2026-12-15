@@ -1,33 +1,41 @@
 use std::time::Duration;
 
 use prism_netplay::compatibility::{Fingerprint, Manifest, Mismatch, PatchIdentity};
-use prism_netplay::rollback::{Buttons, Rollback, Seat, Simulation, Tick};
+use prism_netplay::rollback::{Buttons, Rollback, Seat, Tick};
 use prism_netplay::room_server::{ServerConfig, router};
 use prism_netplay::rooms::{ConnectedRoom, Invite, Role, Route, connect};
 
-#[derive(Default)]
-struct TestState(u32);
+use prism_th19::input::Poll;
+use prism_th19::movement::{Movement, Sample};
 
-impl Simulation for TestState {
-    type Snapshot = u32;
-
-    fn capture(&mut self) -> Result<(u32, u128), String> {
-        Ok((self.0, self.0.into()))
+fn start_state() -> Sample {
+    let player = Movement {
+        position: [0, 40000],
+        velocity: [0; 2],
+        direction: 0,
+        focus: 0,
+        speeds: [512, 256, 362, 181],
+        history: [[0, 40000]; 33],
+    };
+    Sample {
+        poll: Poll {
+            previous: Default::default(),
+            current: Default::default(),
+        },
+        movement: Some([player.clone(), player]),
     }
+}
 
-    fn restore(&mut self, state: &u32) -> Result<(), String> {
-        self.0 = *state;
-        Ok(())
+fn action(frame: i32, seat: usize) -> Buttons {
+    if frame >= 96 {
+        return Buttons::default();
     }
-
-    fn step(&mut self, _frame: i32, [left, right]: [Buttons; 2]) -> Result<(), String> {
-        self.0 = self.0.rotate_left(3) ^ (u32::from(left.bits()) << 16) ^ u32::from(right.bits());
-        Ok(())
-    }
-
-    fn confirm_through(&mut self, _frame: i32) -> Result<(), String> {
-        Ok(())
-    }
+    Buttons::new(match (seat, frame % 24 < 12) {
+        (0, true) => Buttons::RIGHT | Buttons::UP | Buttons::SHOT,
+        (0, false) => Buttons::LEFT | Buttons::FOCUS,
+        (_, true) => Buttons::LEFT | Buttons::CHARGE,
+        (_, false) => Buttons::RIGHT | Buttons::DOWN | Buttons::FOCUS,
+    })
 }
 
 fn manifest() -> Manifest {
@@ -83,7 +91,7 @@ async fn exchanges_manifests_over_a_real_peer_link_and_gates_input_on_mismatches
     assert_eq!(host.route, Route::Direct);
     assert_eq!(guest.peer_manifest, stock);
     let mut first = Rollback::start(
-        TestState::default(),
+        start_state(),
         Seat::Host,
         1,
         1,
@@ -91,7 +99,7 @@ async fn exchanges_manifests_over_a_real_peer_link_and_gates_input_on_mismatches
     )
     .unwrap();
     let mut second = Rollback::start(
-        TestState::default(),
+        start_state(),
         Seat::Guest,
         0,
         1,
@@ -99,15 +107,26 @@ async fn exchanges_manifests_over_a_real_peer_link_and_gates_input_on_mismatches
     )
     .unwrap();
     let mut advanced = [0, 0];
+    let mut next = [0, 0];
+    let mut rewinds = 0;
     tokio::time::timeout(Duration::from_secs(8), async {
-        for tick in 0..250 {
-            let left = Buttons::new((tick / 5) & 7);
-            let right = Buttons::new((tick / 7) & 7);
-            if let Tick::Advanced { confirmed, .. } = first.tick(left).unwrap() {
-                advanced[0] = confirmed;
-            }
-            if let Tick::Advanced { confirmed, .. } = second.tick(right).unwrap() {
-                advanced[1] = confirmed;
+        for _ in 0..250 {
+            for (id, peer) in [&mut first, &mut second].into_iter().enumerate() {
+                // Briefly lag one peer so the other must correct predictions
+                // even when the local WebRTC connection has sub-frame latency.
+                if id == 1 && next[1] == 48 && next[0] < 52 {
+                    continue;
+                }
+                if let Tick::Advanced {
+                    confirmed,
+                    frame,
+                    rewound,
+                } = peer.tick(action(next[id], id)).unwrap()
+                {
+                    advanced[id] = confirmed;
+                    next[id] = frame;
+                    rewinds += usize::from(rewound > 0);
+                }
             }
             tokio::time::sleep(Duration::from_millis(4)).await;
             if advanced.into_iter().min().unwrap() > 120 {
@@ -118,6 +137,21 @@ async fn exchanges_manifests_over_a_real_peer_link_and_gates_input_on_mismatches
     .await
     .expect("advance over the WebRTC input channel");
     assert!(advanced.into_iter().min().unwrap() > 120, "{advanced:?}");
+    assert!(rewinds > 0);
+    // One input-delay frame at the start and neutral input after frame 95
+    // leave both peers at the same resting position and button history.
+    let mut reference = start_state();
+    for frame in 0..120 {
+        reference.advance(if frame >= 96 {
+            [0, 0]
+        } else if frame % 24 < 12 {
+            [0x91, 0x42]
+        } else {
+            [0x48, 0xa8]
+        });
+    }
+    assert_eq!(first.game(), &reference);
+    assert_eq!(second.game(), &reference);
     host.close().await;
     guest.close().await;
 

@@ -11,7 +11,7 @@ use prism_th19::movement::Sample;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::rollback::{Buttons, Rollback, Seat, Simulation, Tick};
+use crate::rollback::{Buttons, MAX_PREDICTION, Rollback, Seat, Simulation, Tick};
 
 const NATIVE_BUTTONS: [u16; 8] = [
     Buttons::SHOT,
@@ -68,6 +68,30 @@ fn checksum(state: &Sample) -> u128 {
     u128::from_le_bytes(hash.finalize()[..16].try_into().unwrap())
 }
 
+/// Input and ordinary movement only. This can be driven by the room socket
+/// without requiring access to a reference recording.
+impl Simulation for Sample {
+    type Snapshot = Sample;
+
+    fn capture(&mut self) -> Result<(Sample, u128), String> {
+        Ok((self.clone(), checksum(self)))
+    }
+
+    fn restore(&mut self, snapshot: &Sample) -> Result<(), String> {
+        self.clone_from(snapshot);
+        Ok(())
+    }
+
+    fn step(&mut self, _frame: Frame, inputs: [Buttons; 2]) -> Result<(), String> {
+        self.advance(inputs.map(to_native));
+        Ok(())
+    }
+
+    fn confirm_through(&mut self, _frame: Frame) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 struct Replay<'a> {
     state: Sample,
     expected: &'a [Sample],
@@ -79,16 +103,15 @@ impl Simulation for Replay<'_> {
     type Snapshot = Sample;
 
     fn capture(&mut self) -> Result<(Sample, u128), String> {
-        Ok((self.state.clone(), checksum(&self.state)))
+        self.state.capture()
     }
 
     fn restore(&mut self, snapshot: &Sample) -> Result<(), String> {
-        self.state.clone_from(snapshot);
-        Ok(())
+        self.state.restore(snapshot)
     }
 
     fn step(&mut self, frame: Frame, inputs: [Buttons; 2]) -> Result<(), String> {
-        self.state.advance(inputs.map(to_native));
+        self.state.step(frame, inputs)?;
         // A correction replaces the provisional result for this frame.
         if let Some(reference) = self.expected.get(frame as usize) {
             self.results[frame as usize] = (
@@ -108,6 +131,7 @@ impl Simulation for Replay<'_> {
 #[derive(Default)]
 struct Link {
     tick: usize,
+    delay: usize,
     queue: [VecDeque<(usize, Message)>; 2],
 }
 
@@ -116,7 +140,7 @@ struct Socket(usize, Rc<RefCell<Link>>);
 impl NonBlockingSocket<usize> for Socket {
     fn send_to(&mut self, message: &Message, address: &usize) {
         let mut link = self.1.borrow_mut();
-        let delivery = link.tick + 3;
+        let delivery = link.tick + link.delay;
         link.queue[*address].push_back((delivery, message.clone()));
     }
 
@@ -134,11 +158,13 @@ impl NonBlockingSocket<usize> for Socket {
 
 #[derive(Default, Debug, Serialize)]
 pub struct Report {
+    pub packet_delay_ticks: usize,
     pub segments: usize,
     pub excluded_samples: usize,
     pub confirmed_frames: usize,
     pub input_mismatches: usize,
     pub movement_frames: usize,
+    pub input_only_frames: usize,
     pub movement_mismatches: usize,
     pub peer_rewinds: usize,
     pub deepest_rewind: u8,
@@ -185,8 +211,14 @@ impl Trace {
         self.interrupted = false;
     }
 
-    pub fn verify(&self) -> Result<Report, String> {
+    pub fn verify(&self, delay: usize) -> Result<Report, String> {
+        if !(1..=MAX_PREDICTION).contains(&delay) {
+            return Err(format!(
+                "Packet delay must be 1 through {MAX_PREDICTION} ticks"
+            ));
+        }
         let mut report = Report {
+            packet_delay_ticks: delay,
             excluded_samples: self.excluded,
             ..Report::default()
         };
@@ -203,7 +235,10 @@ impl Trace {
 
 fn verify_segment(start: u32, frames: &[Sample], report: &mut Report) -> Result<(), String> {
     let expected = &frames[1..];
-    let link = Rc::new(RefCell::new(Link::default()));
+    let link = Rc::new(RefCell::new(Link {
+        delay: report.packet_delay_ticks,
+        ..Link::default()
+    }));
     let make_peer = |seat, id| {
         let game = Replay {
             state: frames[0].clone(),
@@ -250,6 +285,8 @@ fn verify_segment(start: u32, frames: &[Sample], report: &mut Report) -> Result<
                         report.movement_mismatches += 1;
                         report.first_movement_mismatch.get_or_insert(frame);
                     }
+                } else {
+                    report.input_only_frames += 1;
                 }
             }
             return Ok(());
@@ -300,14 +337,16 @@ mod tests {
             sample.advance([if frame % 20 < 10 { 0x99 } else { 0x40 }, (frame / 5) % 256]);
             trace.push(frame, sample.clone());
         }
-        let report = trace.verify().unwrap();
-        assert_eq!(report.segments, 2);
-        assert_eq!(report.confirmed_frames, 379);
-        assert_eq!(report.movement_frames, 379);
-        assert_eq!(report.input_mismatches, 0);
-        assert_eq!(report.movement_mismatches, 0);
-        assert!(report.peer_rewinds > 20);
-        assert!(report.deepest_rewind >= 2);
+        for delay in [1, 3, MAX_PREDICTION] {
+            let report = trace.verify(delay).unwrap();
+            assert_eq!(report.segments, 2);
+            assert_eq!(report.confirmed_frames, 379);
+            assert_eq!(report.movement_frames, 379);
+            assert_eq!(report.input_mismatches, 0);
+            assert_eq!(report.movement_mismatches, 0);
+            assert!(report.peer_rewinds > 20);
+            assert_eq!(report.deepest_rewind as usize, delay);
+        }
     }
 
     #[test]
@@ -325,7 +364,7 @@ mod tests {
             }
             trace.push(frame, reference);
         }
-        let report = trace.verify().unwrap();
+        let report = trace.verify(3).unwrap();
         assert_eq!(report.first_input_mismatch, Some(70));
         assert_eq!(report.first_movement_mismatch, Some(64));
         assert_eq!(report.input_mismatches, 1);

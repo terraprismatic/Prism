@@ -82,7 +82,10 @@ fn image_base(pid: u32) -> io::Result<usize> {
     Ok(entry.modBaseAddr as usize)
 }
 
-pub fn observe(pid: u32, seconds: u64) -> Result<(), Box<dyn std::error::Error>> {
+pub fn observe(pid: u32, seconds: u64, delay: usize) -> Result<(), Box<dyn std::error::Error>> {
+    if !(1..=prism_netplay::rollback::MAX_PREDICTION).contains(&delay) {
+        return Err("Packet delay must be 1 through 8 ticks".into());
+    }
     if !(1..=120).contains(&seconds) {
         return Err("Observe duration must be 1–120 seconds".into());
     }
@@ -131,6 +134,7 @@ pub fn observe(pid: u32, seconds: u64) -> Result<(), Box<dyn std::error::Error>>
     let mut last_inputs = None;
     let mut input_matches = 0u64;
     let mut input_mismatches = 0u64;
+    let mut last_movement = None;
     let mut trace = prism_netplay::th19_replay::Trace::default();
     while Instant::now() < until {
         if let Some(address) = word(&process, base + layout::ROUND_ROOT)
@@ -151,6 +155,14 @@ pub fn observe(pid: u32, seconds: u64) -> Result<(), Box<dyn std::error::Error>>
         }
         if let Some(round) = Round::human_versus(&process, base) {
             if let Some(sample) = journal.sample(&process, base, round) {
+                let movement = sample.movement.is_some();
+                if last_movement != Some(movement) {
+                    println!(
+                        "{}",
+                        json!({"event":"movement_coverage","frame":round.frame,"ordinary_movement":movement})
+                    );
+                    last_movement = Some(movement);
+                }
                 if let Some((player, offset)) = sample.poll.first_difference() {
                     input_mismatches += 1;
                     if input_mismatches <= 5 {
@@ -209,7 +221,7 @@ pub fn observe(pid: u32, seconds: u64) -> Result<(), Box<dyn std::error::Error>>
         }
         std::thread::sleep(Duration::from_millis(4));
     }
-    let replay = trace.verify()?;
+    let replay = trace.verify(delay)?;
     println!(
         "{}",
         json!({ "event": "observation_complete", "unique_frames": frames, "skipped_frame_numbers": missed,

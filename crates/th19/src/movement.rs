@@ -20,7 +20,12 @@ impl Movement {
         }
         let int = |at: usize| i32::from_le_bytes(player[at..at + 4].try_into().unwrap());
         let pair = |at| [int(at), int(at + 4)];
-        if int(0x14) & 0xc0 != 0 || int(0x211c) != 1.0f32.to_bits() as i32 || pair(0x2120) != [0, 0]
+        // Only player state 1 dispatches ordinary movement. During hits,
+        // entrances and respawns the game advances a different state machine.
+        if int(0x10) != 1
+            || int(0x14) & 0xc0 != 0
+            || int(0x211c) != 1.0f32.to_bits() as i32
+            || pair(0x2120) != [0, 0]
         {
             return None;
         }
@@ -88,6 +93,16 @@ impl Sample {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hit_and_respawn_states_are_not_free_movement() {
+        let mut data = [0; crate::layout::PLAYER_PREFIX_LEN];
+        data[0x211c..0x2120].copy_from_slice(&1.0f32.to_le_bytes());
+        for state in 0..=6 {
+            data[0x10] = state;
+            assert_eq!(Movement::decode(&data).is_some(), state == 1);
+        }
+    }
 
     #[test]
     fn diagonal_focus_clamps_position_and_updates_history_only_on_motion() {
