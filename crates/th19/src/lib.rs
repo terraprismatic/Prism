@@ -24,7 +24,7 @@ mod probe {
 
     use serde_json::json;
 
-    static REPORT: OnceLock<PathBuf> = OnceLock::new();
+    pub(crate) static REPORT: OnceLock<PathBuf> = OnceLock::new();
     static INPUT_COUNT: AtomicU32 = AtomicU32::new(0);
     static FIRST_INPUT: OnceLock<Instant> = OnceLock::new();
 

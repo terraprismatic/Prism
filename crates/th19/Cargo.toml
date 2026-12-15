@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.91"
 license = "MIT"
 
+[features]
+offline-lab = []
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 

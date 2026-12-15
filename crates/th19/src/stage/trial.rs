@@ -32,6 +32,20 @@ impl Allocations {
         self.live.remove(&address.addr());
     }
 
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    pub(crate) fn size(&self, address: usize) -> Option<usize> {
+        self.live.get(&address).map(|v| v.1)
+    }
+
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    pub(crate) fn summary(&self) -> (usize, usize, u64) {
+        (
+            self.live.len(),
+            self.live.values().map(|v| v.1).sum(),
+            self.sequence,
+        )
+    }
+
     pub(crate) fn sequence(&self) -> u64 {
         self.sequence
     }

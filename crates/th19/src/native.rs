@@ -44,6 +44,9 @@ use crate::stage::{
     trial::{self, Allocations},
 };
 
+#[cfg(feature = "offline-lab")]
+mod lab;
+
 const MAX_FRAME_REPORTS: u32 = 120;
 static CALLS: OnceLock<NativeCalls> = OnceLock::new();
 static DRAWS: AtomicU32 = AtomicU32::new(0);
@@ -237,6 +240,11 @@ fn observe_update(base: usize, app: usize, step: impl FnOnce() -> i32) -> i32 {
     if SAMPLES.load(Ordering::Relaxed) >= MAX_FRAME_REPORTS {
         return step();
     }
+    #[cfg(feature = "offline-lab")]
+    {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(||report(json!({"event":"update_started","app_matches":crate::observe::word(&LocalMemory,base+layout::APP_ROOT)==Some(app as u32)})));
+    }
     let pre_round = Round::human_versus(&LocalMemory, base);
     if ACTIVITY.with(|a| a.get().is_none()) {
         try_restore(base, pre_round, SAMPLES.load(Ordering::Relaxed) + 1);
@@ -268,6 +276,23 @@ fn observe_update(base: usize, app: usize, step: impl FnOnce() -> i32) -> i32 {
     let micros = started.elapsed().as_micros() as u64;
     let activity = ACTIVITY.with(|slot| slot.take()).unwrap_or_default();
     let sample = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(feature = "offline-lab")]
+    if sample == 1
+        && let Some(registry) = TRACKED.get()
+        && let Ok(registry) = registry.lock()
+    {
+        let owners: Vec<_> = tasks
+            .iter()
+            .map(|&(priority, callback, argument)| {
+                json!([
+                    priority,
+                    callback.wrapping_sub(base),
+                    registry.size(argument)
+                ])
+            })
+            .collect();
+        report(json!({"event":"owners","tasks":owners,"summary":registry.summary()}));
+    }
     if sample == 1 {
         let actual = Rules::read(&LocalMemory, base);
         let full = versus::roster_enabled(&LocalMemory, base);
