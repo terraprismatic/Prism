@@ -16,6 +16,7 @@ try {
         'target/i686-pc-windows-msvc/release/prism_th19.dll',
         'deploy/turnserver.conf.example',
         'README.md',
+        'docs',
         'LICENSE'
     ) -DestinationPath $prismPackage -Force
     Write-Output $prismPackage

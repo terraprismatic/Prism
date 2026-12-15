@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod restore;
+pub(crate) mod trial;
 pub use restore::{Audit, Changes, StageImage};
 
 use crate::layout;
@@ -326,6 +327,21 @@ impl History {
             .ok_or("stage checkpoint unavailable")
     }
 
+    pub fn stable_entities(&self) -> bool {
+        let Ok(first) = self.checkpoint(MAX_REWIND) else {
+            return false;
+        };
+        self.frames.iter().all(|frame| {
+            frame.regions.len() == first.regions.len()
+                && first.regions.iter().all(|(addr, r)| {
+                    frame
+                        .regions
+                        .get(addr)
+                        .is_some_and(|other| other.kind == r.kind)
+                })
+        })
+    }
+
     /// Keep the window alive for auditing after the timed capture loop.
     pub fn window(&self) -> Result<Window> {
         self.checkpoint(MAX_REWIND)?;
@@ -343,6 +359,8 @@ impl Window {
         let current = self.0.last().ok_or("empty stage history")?;
         let oldest = &self.0[0];
         let mut image = StageImage::new(current);
+        let trial_bytes = image.trial(&self.0)?;
+        image.verify(current)?;
         let start = Instant::now();
         let restored = image.restore(oldest)?;
         let micros = start.elapsed().as_micros();
@@ -350,14 +368,47 @@ impl Window {
         let mut births = 0;
         let mut deaths = 0;
         let mut replayed = 0;
+        // Run multiple simulation updates without a draw. Only confirmed
+        // button words enter this branch after the restored starting frame.
+        let mut simulation = image.simulation();
+        let mut input_steps = 0;
+        let mut movement_steps = 0;
+        let mut first_input_mismatch = None;
+        let mut first_movement_mismatch = None;
         for stage in &self.0[1..] {
+            if let Some(sim) = &mut simulation {
+                sim.advance(stage.round.inputs);
+            }
             let changes = image.restore(stage)?;
             births += changes.created;
             deaths += changes.removed;
             image.verify(stage)?;
+            if let Some(sim) = &mut simulation {
+                let expected = image
+                    .simulation()
+                    .ok_or("stage projection lost during catch-up")?;
+                input_steps += 1;
+                if sim.poll != expected.poll {
+                    first_input_mismatch.get_or_insert(stage.frame());
+                }
+                // Never reseed from a later frame after an unsupported transition.
+                if sim.movement.is_some() && expected.movement.is_some() {
+                    movement_steps += 1;
+                    if sim.movement != expected.movement {
+                        first_movement_mismatch.get_or_insert(stage.frame());
+                    }
+                } else {
+                    sim.movement = None;
+                }
+            }
             replayed += 1;
         }
         Ok(Audit {
+            trial_bytes,
+            input_steps,
+            movement_steps,
+            first_input_mismatch,
+            first_movement_mismatch,
             start_frame: oldest.frame(),
             end_frame: current.frame(),
             restored_bytes: restored.bytes,

@@ -1,5 +1,63 @@
 use super::*;
 
+#[test]
+fn in_process_trial_checks_ownership_and_puts_back_present_bytes() {
+    let mut allocations = trial::Allocations::default();
+    let mut backing: Vec<_> = (0..5).map(|_| vec![8u8; PAGE + 3]).collect();
+    let mut addresses = Vec::new();
+    for bytes in &mut backing {
+        let p = bytes.as_mut_ptr();
+        // SAFETY: The buffers remain live and stationary until the trial returns.
+        unsafe { allocations.register(p, bytes.len()) };
+        addresses.push(p.addr());
+    }
+    let generation = allocations.sequence();
+    let mut history = History::default();
+    for frame in 0..=8 {
+        let mut stage = fixture(frame);
+        for (i, &address) in addresses.iter().enumerate() {
+            // Use real host pointers for this test even on a 64-bit test runner.
+            let kind = [
+                Kind::Manager(0, 28),
+                Kind::Manager(1, 28),
+                Kind::Manager(0, 35),
+                Kind::Manager(1, 35),
+                Kind::Enemy(0, 1),
+            ][i];
+            stage.regions.insert(
+                address,
+                Region {
+                    kind,
+                    len: PAGE + 3,
+                    pages: vec![
+                        Arc::from(vec![frame as u8; PAGE]),
+                        Arc::from(vec![frame as u8; 3]),
+                    ],
+                },
+            );
+        }
+        history.push(stage);
+    }
+    // SAFETY: The single-threaded test owns every allocation exclusively.
+    let frames: Vec<_> = history.frames.iter().collect();
+    let run =
+        |registry: &trial::Allocations| unsafe { trial::round_trip(&frames, registry, generation) };
+    let result = run(&allocations).unwrap();
+    assert_eq!(result.pages, 10);
+    assert_eq!(result.bytes, 5 * (PAGE + 3));
+    assert!(backing.iter().flatten().all(|&byte| byte == 8));
+    backing[3][4] = 6;
+    assert_eq!(run(&allocations), Err("stage changed before restore"));
+    assert_eq!(backing[3][4], 6);
+    backing[3][4] = 8;
+    let p = backing[1].as_mut_ptr();
+    allocations.remove(p);
+    assert_eq!(run(&allocations), Err("allocation not tracked"));
+    // SAFETY: Simulate a new allocation at the same address.
+    unsafe { allocations.register(p, PAGE + 3) };
+    assert_eq!(run(&allocations), Err("allocation changed during window"));
+}
+
 fn fixture(frame: u32) -> Stage {
     Stage::empty(Round {
         frame,
@@ -7,6 +65,57 @@ fn fixture(frame: u32) -> Stage {
         inputs: [0; 2],
         address: 0x10000,
     })
+}
+
+#[test]
+fn catch_up_recomputes_from_the_rewound_frame_and_flags_corrupt_history() {
+    use crate::input::Poll;
+    let mut poll = Poll {
+        current: Default::default(),
+        previous: Default::default(),
+    };
+    let mut history = History::default();
+    for frame in 0..=8 {
+        let mut stage = fixture(frame);
+        stage.round.inputs = [
+            if frame >= 2 { 0x10 } else { 0 },
+            if frame == 4 { 1 } else { 0 },
+        ];
+        poll.advance(stage.round.inputs);
+        for (i, (name, block)) in [
+            ("p1_input", &poll.current[0]),
+            ("p2_input", &poll.current[1]),
+            ("p1_previous", &poll.previous[0]),
+            ("p2_previous", &poll.previous[1]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bytes: Vec<_> = block.words().iter().flat_map(|w| w.to_le_bytes()).collect();
+            stage
+                .insert(
+                    history.latest(),
+                    0x30000 + i * PAGE,
+                    Kind::Core(name),
+                    &bytes,
+                )
+                .unwrap();
+        }
+        stage
+            .insert(
+                history.latest(),
+                0x40000,
+                Kind::Core("game_speed"),
+                &0f32.to_le_bytes(),
+            )
+            .unwrap();
+        history.push(stage);
+    }
+    let mut window = history.window().unwrap();
+    let report = window.audit().unwrap();
+    assert_eq!((report.input_steps, report.first_input_mismatch), (8, None));
+    window.0[4].round.inputs[1] = 0;
+    assert_eq!(window.audit().unwrap().first_input_mismatch, Some(4));
 }
 
 #[test]

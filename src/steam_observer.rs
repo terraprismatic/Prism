@@ -141,6 +141,7 @@ pub fn stage(pid: u32, seconds: u64) -> Result<(), Box<dyn std::error::Error>> {
     let mut enemies = [0; 2];
     let mut windows = 0;
     let mut trials = Vec::new();
+    let mut stable = None;
     let mut max_activity = 0;
     let mut elapsed = 0;
     while Instant::now() < until {
@@ -169,6 +170,9 @@ pub fn stage(pid: u32, seconds: u64) -> Result<(), Box<dyn std::error::Error>> {
         frames += 1;
         if let Ok(old) = history.checkpoint(8) {
             windows += 1;
+            if stable.is_none() && history.stable_entities() {
+                stable = Some(history.window()?);
+            }
             let activity = state.enemies[0].abs_diff(old.enemies[0])
                 + state.enemies[1].abs_diff(old.enemies[1])
                 + state.bullets.iter().sum::<usize>();
@@ -186,12 +190,19 @@ pub fn stage(pid: u32, seconds: u64) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
-    for window in trials {
+    let mut diverged = false;
+    for window in trials.into_iter().chain(stable) {
         let audit = window.audit()?;
+        diverged |= audit.first_input_mismatch.is_some()
+            || audit.first_movement_mismatch.is_some()
+            || audit.input_steps != 8;
         println!(
             "{}",
             json!({"event":"stage_restore_verified","from":audit.end_frame,"to":audit.start_frame,
             "restored_bytes":audit.restored_bytes,"restore_us":audit.restore_us,
+            "private_trial_bytes":audit.trial_bytes,
+            "catch_up":{"input_steps":audit.input_steps,"movement_steps":audit.movement_steps,
+                "first_input_mismatch":audit.first_input_mismatch,"first_movement_mismatch":audit.first_movement_mismatch},
             "verified_forward_frames":audit.replayed,"enemy_births":audit.created,"enemy_removals":audit.removed})
         );
     }
@@ -202,6 +213,9 @@ pub fn stage(pid: u32, seconds: u64) -> Result<(), Box<dyn std::error::Error>> {
     );
     if windows == 0 {
         return Err("No uninterrupted eight-frame stage window was captured".into());
+    }
+    if diverged {
+        return Err("Stage bytes restored but input or movement catch-up diverged".into());
     }
     Ok(())
 }

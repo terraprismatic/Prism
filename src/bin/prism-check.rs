@@ -20,7 +20,7 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
-    let help = "Usage:\n  prism-check profiles GAME_FOLDER\n  prism-check inspect GAME_FOLDER [PROFILE]\n  prism-check compare LOCAL.json PEER.json\n  prism-check probe GAME_FOLDER PROFILE PRISM_TH19.dll STAGE_PARENT\n  prism-check rollback-layout GAME_FOLDER\n  prism-check observe PID SECONDS [PACKET_DELAY_TICKS]\n  prism-check stage PID SECONDS";
+    let help = "Usage:\n  prism-check profiles GAME_FOLDER\n  prism-check inspect GAME_FOLDER [PROFILE]\n  prism-check compare LOCAL.json PEER.json\n  prism-check probe GAME_FOLDER PROFILE PRISM_TH19.dll STAGE_PARENT\n  prism-check stage-probe GAME_FOLDER Stock PRISM_TH19.dll STAGE_PARENT\n  prism-check rollback-layout GAME_FOLDER\n  prism-check observe PID SECONDS [PACKET_DELAY_TICKS]\n  prism-check stage PID SECONDS";
     match args.as_slice() {
         [command, game] if command == "profiles" => {
             for profile in profiles(Path::new(game))? {
@@ -71,7 +71,16 @@ fn run(args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or(3);
             steam_observer::observe(pid, seconds, delay)?;
         }
-        [command, game, profile, module, parent] if command == "probe" => {
+        [command, game, profile, module, parent]
+            if command == "probe" || command == "stage-probe" =>
+        {
+            let restore_trial = command == "stage-probe";
+            if restore_trial && profile != "Stock" {
+                return Err(
+                    "The experimental restore probe supports only the stock standalone layout"
+                        .into(),
+                );
+            }
             let install = Installation::scan(Path::new(game), arg_profile(Some(profile))?)?;
             if !identify(install.manifest.executable).is_some_and(|build| build.probe_available) {
                 return Err(format!(
@@ -83,6 +92,11 @@ fn run(args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
             let stage = install.stage(Path::new(parent), Some(Path::new(module)))?;
             let path = stage.path().canonicalize()?;
             let mut command = stage.command();
+            if restore_trial {
+                command.env("PRISM_STAGE_TRIAL", "1");
+            } else {
+                command.env_remove("PRISM_STAGE_TRIAL");
+            }
             let _launcher = command.spawn()?;
             stage.persist();
             println!("{}", path.display());

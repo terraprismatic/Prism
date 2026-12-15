@@ -1,7 +1,10 @@
 use super::*;
+use crate::input::{InputBlock, Poll};
+use crate::movement::{Movement, Sample};
 
 #[derive(Debug)]
 pub struct Audit {
+    pub trial_bytes: Option<usize>,
     pub start_frame: u32,
     pub end_frame: u32,
     pub restored_bytes: usize,
@@ -9,6 +12,10 @@ pub struct Audit {
     pub created: usize,
     pub removed: usize,
     pub replayed: usize,
+    pub input_steps: usize,
+    pub movement_steps: usize,
+    pub first_input_mismatch: Option<u32>,
+    pub first_movement_mismatch: Option<u32>,
 }
 
 #[derive(Default)]
@@ -53,6 +60,44 @@ impl Region {
 }
 
 impl StageImage {
+    /// Seed the input/movement simulation directly from restored bytes.
+    pub fn simulation(&self) -> Option<Sample> {
+        let bytes = |kind| {
+            let (&address, _) = self.source.regions.iter().find(|(_, r)| r.kind == kind)?;
+            self.data.get(&address).map(Vec::as_slice)
+        };
+        let input = |name| InputBlock::decode(bytes(Kind::Core(name))?);
+        let poll = Poll {
+            current: [input("p1_input")?, input("p2_input")?],
+            previous: [input("p1_previous")?, input("p2_previous")?],
+        };
+        let movement = if bytes(Kind::Core("game_speed"))? == 1.0f32.to_le_bytes() {
+            Movement::decode(bytes(Kind::Manager(0, 28))?)
+                .zip(Movement::decode(bytes(Kind::Manager(1, 28))?))
+                .map(|(p1, p2)| [p1, p2])
+        } else {
+            None
+        };
+        Some(Sample { poll, movement })
+    }
+
+    pub(super) fn trial(&mut self, frames: &[Stage]) -> Result<Option<usize>> {
+        let mut registry = trial::Allocations::default();
+        for (&address, bytes) in &mut self.data {
+            // SAFETY: No image buffers can be moved, freed or accessed through
+            // other handles while this function holds exclusive access.
+            unsafe { registry.bind(address, bytes.as_mut_ptr(), bytes.len()) };
+        }
+        let refs: Vec<_> = frames.iter().collect();
+        // SAFETY: The registry points only into this private copy. The
+        // captured game's addresses serve exclusively as lookup keys.
+        let outcome = unsafe { trial::round_trip(&refs, &registry, registry.sequence()) };
+        match outcome {
+            Ok(stats) => Ok(Some(stats.bytes)),
+            Err("object changed identity" | "incomplete or changing population") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
     pub fn new(stage: &Stage) -> Self {
         let data = stage
             .regions

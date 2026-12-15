@@ -1,9 +1,10 @@
 //! Native update/draw call wrappers for the standalone v1.10c probe.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use serde_json::{Map, Value, json};
@@ -11,11 +12,23 @@ use serde_json::{Map, Value, json};
 use crate::layout;
 use crate::observe::{GameMemory, Round, capture, match_task, update_tasks};
 use crate::probe::report;
+use crate::stage::{
+    History,
+    trial::{self, Allocations},
+};
 
 const MAX_FRAME_REPORTS: u32 = 120;
 static CALLS: OnceLock<NativeCalls> = OnceLock::new();
 static DRAWS: AtomicU32 = AtomicU32::new(0);
 static SAMPLES: AtomicU32 = AtomicU32::new(0);
+static TRACKED: OnceLock<Mutex<Allocations>> = OnceLock::new();
+
+#[derive(Default)]
+struct Trial {
+    history: History,
+    generations: VecDeque<u64>,
+    finished: bool,
+}
 
 type Update = unsafe extern "thiscall" fn(*mut c_void) -> i32;
 type Draw = unsafe extern "C" fn() -> i32;
@@ -41,6 +54,63 @@ struct Activity {
 
 thread_local! {
     static ACTIVITY: Cell<Option<Activity>> = const { Cell::new(None) };
+    static TRIAL:RefCell<Trial> = RefCell::new(Trial::default());
+}
+
+fn try_restore(base: usize, round: Option<Round>, sample: u32) {
+    let Some(registry) = TRACKED.get() else {
+        return;
+    };
+    TRIAL.with(|slot| {
+        let Ok(mut state) = slot.try_borrow_mut() else {
+            return;
+        };
+        if state.finished {
+            return;
+        }
+        let Some(round) = round else {
+            state.history.clear();
+            state.generations.clear();
+            return;
+        };
+        let result = (|| {
+            let generation = registry
+                .lock()
+                .map_err(|_| "registry unavailable")?
+                .sequence();
+            state.history.capture(&LocalMemory, base, round)?;
+            state.generations.push_back(generation);
+            if state.generations.len() > 9 {
+                state.generations.pop_front();
+            }
+            let first = state.history.checkpoint(8)?;
+            let allocations = registry.lock().map_err(|_| "registry unavailable")?;
+            // SAFETY: Opt-in standalone offline probe at the start of the
+            // game's serial update, before any player or enemy task runs.
+            // Hooked frees cannot proceed until we release this lock.
+            let frames: Vec<_> = (0..=8)
+                .rev()
+                .map(|n| state.history.checkpoint(n))
+                .collect::<Result<_, _>>()?;
+            let outcome =
+                unsafe { trial::round_trip(&frames, &allocations, state.generations[0]) }?;
+            Ok::<_, &'static str>((first.frame(), outcome))
+        })();
+        match result {
+            Ok((earlier, stats)) => {
+                state.finished = true;
+                state.history = History::default();
+                report(
+                    json!({"event":"native_stage_round_trip","from":round.frame,"to":earlier,
+                    "allocations":stats.allocations,"pages":stats.pages,"bytes":stats.bytes}),
+                );
+            }
+            Err(reason) if sample.is_multiple_of(30) => {
+                report(json!({"event":"native_stage_skipped","sample":sample,"reason":reason}));
+            }
+            _ => {}
+        }
+    });
 }
 
 fn count(update: impl FnOnce(&mut Activity)) {
@@ -80,6 +150,9 @@ pub(crate) fn initialize() -> bool {
             free: std::mem::transmute::<usize, Free>(base + layout::FREE.target),
         }
     };
+    if std::env::var_os("PRISM_STAGE_TRIAL").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        TRACKED.get_or_init(|| Mutex::new(Allocations::default()));
+    }
     CALLS.set(native).is_ok()
 }
 
@@ -129,7 +202,11 @@ fn observe_update(base: usize, app: usize, step: impl FnOnce() -> i32) -> i32 {
     if SAMPLES.load(Ordering::Relaxed) >= MAX_FRAME_REPORTS {
         return step();
     }
-    let Some(pre_round) = Round::human_versus(&LocalMemory, base) else {
+    let pre_round = Round::human_versus(&LocalMemory, base);
+    if ACTIVITY.with(|a| a.get().is_none()) {
+        try_restore(base, pre_round, SAMPLES.load(Ordering::Relaxed) + 1);
+    }
+    let Some(pre_round) = pre_round else {
         return step();
     };
     let Some(tasks) = update_tasks(&LocalMemory, app) else {
@@ -225,6 +302,13 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
     // SAFETY: This forwards the original allocation call's size argument.
     let address = unsafe { (native.allocate)(size) };
     if !address.is_null() {
+        if let Some(registry) = TRACKED.get()
+            && let Ok(mut registry) = registry.lock()
+        {
+            // SAFETY: This is the original game's fresh allocation. Its free
+            // passes the same registry before returning storage to the heap.
+            unsafe { registry.register(address.cast(), size) };
+        }
         count(|activity| {
             activity.allocations += 1;
             activity.allocated_bytes = activity.allocated_bytes.saturating_add(size);
@@ -237,6 +321,11 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
 pub unsafe extern "C" fn prism_free(address: *mut c_void) {
     let Some(native) = CALLS.get() else { return };
     if !address.is_null() {
+        if let Some(registry) = TRACKED.get()
+            && let Ok(mut registry) = registry.lock()
+        {
+            registry.remove(address.cast());
+        }
         count(|activity| activity.frees += 1)
     }
     // SAFETY: This forwards the original caller's pointer to its normal free.
