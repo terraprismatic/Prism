@@ -10,6 +10,33 @@ use std::time::Instant;
 use serde_json::{Map, Value, json};
 
 use crate::layout;
+use crate::versus::{self, Rules};
+
+static MATCH_RULES: OnceLock<Rules> = OnceLock::new();
+
+pub(crate) fn configure_versus() {
+    let (Some(native), Some(rules)) = (CALLS.get(), MATCH_RULES.get()) else {
+        return;
+    };
+    let base = native.base;
+    let read = |offset| crate::observe::word(&LocalMemory, base + offset);
+    if read(layout::MODE) != Some(2) || read(layout::MATCHUP) != Some(0) {
+        return;
+    }
+    let Some(words) = rules.encode() else { return };
+    if !versus::roster_enabled(&LocalMemory, base) {
+        report(json!({"event":"versus_setup_failed","reason":"incomplete roster override"}));
+        return;
+    }
+    for (offset, value) in versus::RULE_WORDS.into_iter().zip(words) {
+        // SAFETY: The standalone v1.10c setup breakpoint runs on the menu
+        // thread immediately after copying these aligned active globals.
+        // Offsets are fixed here. Menu preferences and score data are separate.
+        unsafe { ((base + offset) as *mut u32).write_volatile(value) };
+    }
+    report(json!({"event":"versus_setup","rules":rules,
+        "verified":Rules::read(&LocalMemory,base).as_ref()==Some(rules)}));
+}
 use crate::observe::{GameMemory, Round, capture, match_task, update_tasks};
 use crate::probe::report;
 use crate::stage::{
@@ -150,6 +177,14 @@ pub(crate) fn initialize() -> bool {
             free: std::mem::transmute::<usize, Free>(base + layout::FREE.target),
         }
     };
+    if let Ok(config) = std::env::var("PRISM_MATCH_RULES") {
+        let Ok(rules) = serde_json::from_str::<Rules>(&config) else {
+            return false;
+        };
+        if rules.encode().is_none() || MATCH_RULES.set(rules).is_err() {
+            return false;
+        }
+    }
     if std::env::var_os("PRISM_STAGE_TRIAL").as_deref() == Some(std::ffi::OsStr::new("1")) {
         TRACKED.get_or_init(|| Mutex::new(Allocations::default()));
     }
@@ -234,6 +269,12 @@ fn observe_update(base: usize, app: usize, step: impl FnOnce() -> i32) -> i32 {
     let activity = ACTIVITY.with(|slot| slot.take()).unwrap_or_default();
     let sample = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
     if sample == 1 {
+        let actual = Rules::read(&LocalMemory, base);
+        let full = versus::roster_enabled(&LocalMemory, base);
+        report(
+            json!({"event":"active_versus_rules","rules":actual,"roster_override":full,
+            "matches_requested":MATCH_RULES.get().map(|r| full && actual.as_ref()==Some(r))}),
+        );
         let callbacks: Vec<_> = tasks.into_iter().map(|(priority, callback, _)| {
             json!({ "priority": priority, "rva": callback.checked_sub(base).filter(|rva| *rva < 0x180000) })
         }).collect();

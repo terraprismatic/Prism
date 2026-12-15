@@ -129,6 +129,17 @@ pub fn verify_image(image: &[u8]) -> Result<(), String> {
     if code_at(INPUT_POLL, INPUT_POLL_BYTES.len()) != Some(&INPUT_POLL_BYTES) {
         return Err("Unexpected input-poll instructions".to_owned());
     }
+    for site in crate::versus::ROSTER {
+        if code_at(site.rva, site.original.len()) != Some(site.original) {
+            return Err(format!(
+                "Unexpected Versus roster instruction at {:x}",
+                site.rva
+            ));
+        }
+    }
+    if code_at(crate::versus::SETUP, 6) != Some(&crate::versus::SETUP_BYTES) {
+        return Err("Unexpected Versus setup instructions".into());
+    }
     Ok(())
 }
 
@@ -150,7 +161,7 @@ mod tests {
 
     #[test]
     fn verifies_calls_and_rejects_a_different_target_or_call() {
-        let mut image = vec![0; 0xe0000];
+        let mut image = vec![0; 0x160000];
         image[..2].copy_from_slice(b"MZ");
         image[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
         image[0x40..0x44].copy_from_slice(b"PE\0\0");
@@ -158,7 +169,7 @@ mod tests {
         image[0x46..0x48].copy_from_slice(&1u16.to_le_bytes());
         image[0x54..0x56].copy_from_slice(&0x20u16.to_le_bytes());
         image[0x58..0x5a].copy_from_slice(&0x10bu16.to_le_bytes());
-        image[0x88..0x8c].copy_from_slice(&0xe0000u32.to_le_bytes());
+        image[0x88..0x8c].copy_from_slice(&0x160000u32.to_le_bytes());
         image[0x9c..0xa0].copy_from_slice(&0x20000000u32.to_le_bytes());
         for call in CALLS {
             image[call.rva..call.rva + 5].copy_from_slice(&call.instruction);
@@ -166,7 +177,15 @@ mod tests {
                 .copy_from_slice(call.target_prefix);
         }
         image[INPUT_POLL..INPUT_POLL + INPUT_POLL_BYTES.len()].copy_from_slice(&INPUT_POLL_BYTES);
+        use crate::versus::{ROSTER, SETUP, SETUP_BYTES};
+        for site in ROSTER {
+            image[site.rva..site.rva + site.original.len()].copy_from_slice(site.original);
+        }
+        image[SETUP..SETUP + 6].copy_from_slice(&SETUP_BYTES);
         verify_image(&image).unwrap();
+        image[ROSTER[0].rva] ^= 1;
+        assert!(verify_image(&image).is_err());
+        image[ROSTER[0].rva] ^= 1;
         image[UPDATE.target] ^= 1;
         assert!(verify_image(&image).unwrap_err().contains("callee"));
         image[UPDATE.target] ^= 1;

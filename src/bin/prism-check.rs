@@ -20,7 +20,7 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
-    let help = "Usage:\n  prism-check profiles GAME_FOLDER\n  prism-check inspect GAME_FOLDER [PROFILE]\n  prism-check compare LOCAL.json PEER.json\n  prism-check probe GAME_FOLDER PROFILE PRISM_TH19.dll STAGE_PARENT\n  prism-check stage-probe GAME_FOLDER Stock PRISM_TH19.dll STAGE_PARENT\n  prism-check rollback-layout GAME_FOLDER\n  prism-check observe PID SECONDS [PACKET_DELAY_TICKS]\n  prism-check stage PID SECONDS";
+    let help = "Usage:\n  prism-check profiles GAME_FOLDER\n  prism-check inspect GAME_FOLDER [PROFILE]\n  prism-check compare LOCAL.json PEER.json\n  prism-check probe GAME_FOLDER PROFILE PRISM_TH19.dll STAGE_PARENT\n  prism-check stage-probe GAME_FOLDER Stock PRISM_TH19.dll STAGE_PARENT\n  prism-check rules-probe GAME_FOLDER PRISM_TH19.dll STAGE_PARENT RULES.json\n  prism-check rollback-layout GAME_FOLDER\n  prism-check observe PID SECONDS [PACKET_DELAY_TICKS]\n  prism-check stage PID SECONDS";
     match args.as_slice() {
         [command, game] if command == "profiles" => {
             for profile in profiles(Path::new(game))? {
@@ -41,6 +41,13 @@ fn run(args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
                 local.build_label(),
                 local.balance_label()
             );
+        }
+        [command, game, module, parent, config] if command == "rules-probe" => {
+            let rules = serde_json::from_reader(std::fs::File::open(config)?)?;
+            let install = Installation::scan(Path::new(game), Profile::Stock)?;
+            let stage = install.stage_versus(Path::new(parent), Path::new(module), rules)?;
+            let _launcher = stage.command().spawn()?;
+            println!("{}", stage.persist().display());
         }
         [command, game] if command == "rollback-layout" => {
             let exe = Path::new(game).join("th19.exe");

@@ -228,6 +228,7 @@ fn observe_game(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let until = Instant::now() + Duration::from_secs(seconds);
     let mut last_mode = None;
+    let mut last_rules = None;
     let mut last_flags = None;
     let mut last_round = None;
     let mut frames = 0u64;
@@ -257,6 +258,19 @@ fn observe_game(
             last_mode = mode;
         }
         if let Some(round) = Round::human_versus(&process, base) {
+            use prism_th19::versus::{self, Rules};
+            let rules = Rules::read(&process, base);
+            if last_rules != Some((round.address, rules)) {
+                let roster = versus::saved_roster(&process, base);
+                println!(
+                    "{}",
+                    json!({"event":"active_versus_rules","rules":rules,"saved_characters":roster.map(u32::count_ones),
+                    "full_roster":roster==Some(versus::FULL_ROSTER) || versus::roster_enabled(&process,base)})
+                );
+                last_rules = Some((round.address, rules));
+                trace.interrupt();
+                journal.interrupt();
+            }
             if let Some(sample) = journal.sample(&process, base, round) {
                 let movement = sample.movement.is_some();
                 if last_movement != Some(movement) {

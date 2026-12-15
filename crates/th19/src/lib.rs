@@ -5,6 +5,7 @@ pub mod layout;
 pub mod movement;
 pub mod observe;
 pub mod stage;
+pub mod versus;
 
 mod checkpoint;
 
@@ -55,6 +56,15 @@ mod probe {
     #[unsafe(no_mangle)]
     pub extern "C" fn prism_mod_post_init(_parameter: *mut c_void) {
         report(json!({ "event": "patches_loaded" }));
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn BP_prism_versus_setup(
+        _registers: *mut c_void,
+        _breakpoint: *mut c_void,
+    ) -> usize {
+        crate::native::configure_versus();
+        1
     }
 
     #[unsafe(no_mangle)]

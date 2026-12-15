@@ -2,7 +2,10 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use prism_th19::layout;
+use prism_th19::{
+    layout,
+    versus::{self, Rules},
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -263,6 +266,30 @@ impl Installation {
     /// Stage the inspected files in a fresh directory. Every gameplay file is
     /// verified again after copying to catch concurrent updates to the source.
     pub fn stage(&self, parent: &Path, probe: Option<&Path>) -> Result<StagedGame, InstallError> {
+        self.stage_with_rules(parent, probe, None)
+    }
+
+    pub fn stage_versus(
+        &self,
+        parent: &Path,
+        probe: &Path,
+        rules: Rules,
+    ) -> Result<StagedGame, InstallError> {
+        if rules.encode().is_none() || self.profile != Profile::Stock {
+            return Err(invalid(
+                &self.root,
+                "Versus setup requires valid rules and a stock standalone probe",
+            ));
+        }
+        self.stage_with_rules(parent, Some(probe), Some(rules))
+    }
+
+    fn stage_with_rules(
+        &self,
+        parent: &Path,
+        probe: Option<&Path>,
+        rules: Option<Rules>,
+    ) -> Result<StagedGame, InstallError> {
         if probe.is_some()
             && !identify(self.manifest.executable).is_some_and(|build| build.probe_available)
         {
@@ -358,19 +385,30 @@ impl Installation {
                         )
                     })
                     .collect();
-                write_json(
-                    &probe_dir.join("th19.v1.10c.js"),
-                    &json!({
-                        "binhacks": binhacks,
-                        "breakpoints": {
-                            "prism_input_tick": {
-                                "addr": format!("Rx{:X}", layout::INPUT_POLL),
-                                "cavesize": layout::INPUT_POLL_BYTES.len(),
-                                "expected": hex::encode(layout::INPUT_POLL_BYTES),
-                            }
+                let mut patch = json!({
+                    "binhacks": binhacks,
+                    "breakpoints": {
+                        "prism_input_tick": {
+                            "addr": format!("Rx{:X}", layout::INPUT_POLL),
+                            "cavesize": layout::INPUT_POLL_BYTES.len(),
+                            "expected": hex::encode(layout::INPUT_POLL_BYTES),
                         }
-                    }),
-                )?;
+                    }
+                });
+                if rules.is_some() {
+                    for site in versus::ROSTER {
+                        patch["binhacks"][format!("prism_roster_{:x}", site.rva)] = json!({
+                            "addr":format!("Rx{:X}",site.rva),
+                            "expected":hex::encode(site.original),"code":hex::encode(site.enabled)
+                        });
+                    }
+                    patch["breakpoints"]["prism_versus_setup"] = json!({
+                        "addr":format!("Rx{:X}",versus::SETUP),
+                        "cavesize":versus::SETUP_BYTES.len(),
+                        "expected":hex::encode(versus::SETUP_BYTES)
+                    });
+                }
+                write_json(&probe_dir.join("th19.v1.10c.js"), &patch)?;
                 let patches = staged_config["patches"]
                     .as_array_mut()
                     .expect("validated patch array");
@@ -391,6 +429,7 @@ impl Installation {
             uses_loader,
             config_name,
             probe: probe.is_some(),
+            rules,
         })
     }
 }
@@ -400,6 +439,7 @@ pub struct StagedGame {
     uses_loader: bool,
     config_name: String,
     probe: bool,
+    rules: Option<Rules>,
 }
 
 impl StagedGame {
@@ -416,6 +456,15 @@ impl StagedGame {
                 .current_dir(&thcrap)
                 .arg(format!("{}.js", self.config_name))
                 .arg("th19");
+            command
+                .env_remove("PRISM_MATCH_RULES")
+                .env_remove("PRISM_STAGE_TRIAL");
+            if let Some(rules) = self.rules {
+                command.env(
+                    "PRISM_MATCH_RULES",
+                    serde_json::to_string(&rules).expect("serializable rules"),
+                );
+            }
             if self.probe {
                 command.env("PRISM_TH19_PROBE_REPORT", path.join("prism-probe.jsonl"));
             }

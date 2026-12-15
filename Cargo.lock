@@ -3111,6 +3111,7 @@ dependencies = [
 name = "prism-th19"
 version = "0.1.0"
 dependencies = [
+ "serde",
  "serde_json",
 ]
 

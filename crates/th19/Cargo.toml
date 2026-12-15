@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.91"
 license = "MIT"
 
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
 [lib]
 name = "prism_th19"
 crate-type = ["cdylib", "rlib"]
