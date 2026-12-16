@@ -1,6 +1,6 @@
 # Touhou 19 rollback verification
 
-## What the Steam test proves
+## What the read-only Steam test proves
 
 Prism reads a local human Versus match on v1.10c. It validates the executable and mapped calls, captures consecutive states and tests two distinct properties.
 
@@ -47,13 +47,62 @@ On stock Steam v1.10c a ten-second development run captured 591 frames, with 575
 
 At the beginning of an update the DLL looks back eight frames. It requires both players, both enemy managers and a stable set of enemies. Their game allocations must have been observed with matching sizes and must predate the window. The probe checks changed pages against the current snapshot, temporarily installs earlier bytes, reads them back, restores the present and checks again before the game continues. It never advances gameplay with a partial restore installed. A failed present-state check aborts the staged game. Untracked or changing allocations skip the experiment. Look for `native_stage_round_trip` or `native_stage_skipped` in the probe log.
 
-Only private-buffer tests have exercised this transaction so far, including tests on x86 and with stage data sampled from Steam. The allocation hooks cover specific game call sites. Exclusive ownership during the update and the standalone runtime behavior still need confirmation in a running standalone game.
+The transaction passed in a separate Steam development module on stock v1.10c. It rewound six live allocations from frame 9 to frame 1 and verified the present again. The standalone thcrap path still needs a launch test.
+
+## Native offline replay lab
+
+The optional 32-bit module runs inside a disposable local Human vs Human match. It accepts the stock Steam v1.10c digest and checks the original call instructions for each presentation loop. The normal preview excludes the loader entry points and replay code. Keep this experiment separate from online sessions and other mods.
+
+```powershell
+cargo test --locked -p prism-th19 --target i686-pc-windows-msvc --features offline-lab
+cargo build --locked --release -p prism-th19 --target i686-pc-windows-msvc --features offline-lab
+```
+
+For a local development test use [th19loader at db097d8](https://github.com/progre/junowen/tree/db097d8898623283d48a820acc121303cd60f8dc/th19loader) in a clean installation. Keep existing mod files intact. With the game closed place the loader's `d3d9.dll` next to `th19.exe`, the lab build of `prism_th19.dll` at `modules/th19_prism.dll`, and one of these ASCII lines in `modules/prism-lab.txt`. Launch through Steam in a small window, choose local Human vs Human, and play. The game can still write its normal preferences and progress. After closing it, archive `modules/prism-lab.jsonl` and remove only those development files.
+
+| Marker | Selection |
+| --- | --- |
+| `offline-versus` | Limited undo and put-back transaction above. This mode keeps playing. |
+| `offline-replay` | Stable allocations and at least one enemy on each side |
+| `offline-spawns` | At least one verified enemy birth |
+| `offline-fire` | Fire held for at least one replayed tick |
+| `offline-projectiles` | A live projectile in either bullet pool at the rewind point |
+| `offline-depths` | Require fire in the first four ticks and repeat the window at depths 4, 5, 6, 7 and 8 |
+| `offline-rng` | Require the secondary random stream to advance in the first four ticks and repeat at depths 4 through 8 |
+
+**Replay modes exit the game after one attempt**, successful or otherwise. Audio and presentation side effects outside the checkpoint are still possible. A skipped window is retried during play. Look for `replay_begin`, two different sets of X coordinates in `prediction`, one `replayed` entry per corrected tick with empty `differences`, `corrected`, then a successful `replay_end`. A missing or failed completion is inconclusive or a failure.
+
+Run `./scripts/verify-replay.ps1 -Log path/to/prism-lab.jsonl` on a single session to check continuity, prediction divergence, corrected coordinates, per-task RNG changes, tick results and final completion. The script rejects incomplete logs and differences in RNG progress between passes of the same frame.
+
+Starting at round frame 420, Prism verifies consecutive pre-update checkpoints, task order and ownership. It rewinds eight frames, runs a deliberately wrong prediction (P1 right and P2 left), then rewinds that altered state. It checks the restored bytes and runs the native update tasks again. Only the recorded held-button words and verified enemy allocation order enter the corrected updates. The game never polls physical input or draws during catch-up. The input model advances both sets of timers, and a second stage timer increment normally performed by a draw task is reproduced at normal game speed.
+
+Each tick compares the captured simulation state with the original run. The check includes linked stage objects, both players, RNG, enemy and item state, projectile pools, animation IDs and update lists. `draw_words` counts differences in renderer scratch data such as vertex transforms, background draw counters and the temporary draw list. The strict comparison still includes animation update links, free-list links and simulated positions. All captured bytes, including renderer data, must match immediately after each rewind. The animation pool coverage is bounded. Windows with links outside the supported slots, missing owners, deallocations, unexpected allocation order or unsupported transitions are rejected.
+
+The spawn test retains the original storage representation before the game constructs each enemy. During replay the original allocation must still be live, detached and match its serial and size. The game constructs it again in allocation order. This approach does not yet handle deaths or different spawn sequences on the predicted and corrected branches.
+
+### Results from local Steam tests
+
+In one firing window from frame 456, every native correction below returned both players to their original X positions and passed the per-tick simulation comparisons. P1 held fire through frame 462 and released it on 463. The two players started with one enemy per side. Each row measures one correction on the same computer, without the original capture, per-tick verification, file I/O, drawing or network overhead.
+
+| Replayed ticks | Compare and rewind (ms) | Native updates (ms) |
+| ---: | ---: | ---: |
+| 4 | 4.664 | 0.572 |
+| 5 | 4.732 | 0.719 |
+| 6 | 4.893 | 0.854 |
+| 7 | 4.621 | 1.019 |
+| 8 | 4.827 | 1.182 |
+
+Earlier lab runs passed an eight-tick correction across two enemy spawns and another with one projectile, three initial enemies, one new enemy and P1 firing. These are short samples. Invalid allocator histories, missing animation slots and prediction-induced allocation changes occurred during testing. The replay lab closes the session on the first unsafe change after rewind. A passing window does not certify a full round or sustained 60 FPS.
+
+An RNG run starting at frame 1887 with ten enemies passed all five depths. Task 42 advanced the second stream on frame 1891 with the same result in every pass. A different stage had previously diverged in task 22 on the second pass. The test now includes the mutable background data and its separate animation array. A pass involving only task 42 does not validate task 22.
+
+Two more runs failed on frames 691 and 1142. The renderer wraps local angles for some child sprites during drawing. Skipping that work left different rotation words at sprite offset `+0x44` on the first corrected tick. The simulation check treats this as a failure.
 
 ## Remaining native work
 
 The read-only observer can sample in the middle of an update. Its captures contain process-local pointers and cannot be used as portable saves. The standalone thcrap probe measures changes around the native update call. Its allocation counters cover only the instrumented call sites on the update thread.
 
-For a full game restore, identify the state owned by both sides' update tasks, including dynamic objects, RNG streams and references that survive allocation or free. Verify native stepping from a fixed boundary with recorded input and no duplicate presentation or external effects. Compare independent forward and resimulated runs through hits, respawns and round changes. Verify the initial state and checksums on two separate game processes before enabling online play. Balance profiles need separate in-game tests.
+The next steps are to handle frees and different allocation sequences, cover animation slots outside the current bounds, and isolate audio and presentation effects before resuming play. The test must also reproduce changes to all four RNG words under repeated corrections. Compare independent forward and resimulated runs through hits, respawns and round changes. Verify the initial state and checksums on two separate game processes before enabling online play. Balance profiles need separate in-game tests.
 
 ## Rules and roster
 

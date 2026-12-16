@@ -192,3 +192,18 @@ fn rejects_out_of_range_and_cyclic_bullet_links() {
     pool[0x64..0x68].copy_from_slice(&1u32.to_le_bytes());
     assert!(bullet_count(&pool, base).is_err());
 }
+
+#[test]
+fn page_comparison_covers_every_byte_and_handles_short_pages() {
+    let source = vec![0x55; PAGE + 1];
+    let a = &source[1..];
+    let mut b = a.to_vec();
+    assert!(same_page(a, &b));
+    for i in 0..PAGE {
+        b[i] ^= 1;
+        assert!(!same_page(a, &b), "offset {i}");
+        b[i] ^= 1;
+    }
+    assert!(same_page(&a[..PAGE - 1], &b[..PAGE - 1]));
+    assert!(!same_page(a, &b[..PAGE - 1]));
+}

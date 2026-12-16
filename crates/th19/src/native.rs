@@ -48,13 +48,10 @@ use crate::stage::{
 mod lab;
 
 #[cfg(feature = "offline-lab")]
-pub(crate) fn require_spawns() -> bool {
-    lab::SPAWNS.load(Ordering::Acquire) || require_bullets()
-}
-
-#[cfg(feature = "offline-lab")]
-pub(crate) fn require_bullets() -> bool {
-    lab::BULLETS.load(Ordering::Acquire)
+fn track_births() -> bool {
+    lab::MODE
+        .get()
+        .is_some_and(|mode| *mode != crate::stage::replay::Mode::Stable)
 }
 
 const MAX_FRAME_REPORTS: u32 = 120;
@@ -248,9 +245,9 @@ pub unsafe extern "thiscall" fn prism_run_update(app: *mut c_void) -> i32 {
 
 fn observe_update(base: usize, app: usize, step: impl FnOnce() -> i32) -> i32 {
     #[cfg(feature = "offline-lab")]
-    if lab::REPLAY.load(Ordering::Acquire) {
+    if let Some(&mode) = lab::MODE.get() {
         if let Some(registry) = TRACKED.get() {
-            crate::stage::replay::observe(&LocalMemory, base, registry);
+            crate::stage::replay::observe(&LocalMemory, base, registry, mode);
         }
         return step();
     }
@@ -383,7 +380,7 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
         return std::ptr::null_mut();
     };
     #[cfg(feature = "offline-lab")]
-    if require_spawns()
+    if track_births()
         && let Some(registry) = TRACKED.get()
         && let Some(address) = crate::stage::replay::spawns::take(size, registry)
     {
@@ -399,7 +396,7 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
             // passes the same registry before returning storage to the heap.
             unsafe { registry.register(address.cast(), size) };
             #[cfg(feature = "offline-lab")]
-            if require_spawns() {
+            if track_births() {
                 // SAFETY: The game's allocator has just returned this buffer.
                 unsafe {
                     crate::stage::replay::spawns::record(address.cast(), size, registry.sequence());

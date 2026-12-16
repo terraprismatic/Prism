@@ -39,6 +39,41 @@ const MANAGERS: [(usize, u32, usize, usize, usize); 10] = [
 
 type Result<T> = std::result::Result<T, &'static str>;
 
+// The x86 CRT's general byte comparison is expensive across the two
+// 2,000-slot pools. Check full pages 64 bytes at a time, without hashes.
+fn same_page(a: &[u8], b: &[u8]) -> bool {
+    #[cfg(all(
+        feature = "offline-lab",
+        windows,
+        target_arch = "x86",
+        target_feature = "sse2"
+    ))]
+    if a.len() == PAGE && b.len() == PAGE {
+        use std::arch::x86::*;
+        // SAFETY: SSE2 is a target feature. Both slices have a full page
+        // and the final unaligned load spans bytes 4080 through 4095.
+        unsafe {
+            for i in (0..PAGE).step_by(64) {
+                let equal = |n| {
+                    _mm_cmpeq_epi8(
+                        _mm_loadu_si128(a.as_ptr().add(i + n).cast()),
+                        _mm_loadu_si128(b.as_ptr().add(i + n).cast()),
+                    )
+                };
+                let both = _mm_and_si128(
+                    _mm_and_si128(equal(0), equal(16)),
+                    _mm_and_si128(equal(32), equal(48)),
+                );
+                if _mm_movemask_epi8(both) != 0xffff {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    a == b
+}
+
 fn u32_at(bytes: &[u8], offset: usize) -> usize {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize
 }
@@ -130,7 +165,7 @@ impl Stage {
             .enumerate()
             .map(|(i, page)| {
                 if let Some(old) = previous
-                    && old.pages[i].as_ref() == page
+                    && same_page(&old.pages[i], page)
                 {
                     return old.pages[i].clone();
                 }

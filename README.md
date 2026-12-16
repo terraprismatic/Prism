@@ -2,6 +2,8 @@
 
 Prism is a Windows development preview. It connects two players, negotiates Versus rules and runs an input and movement test over WebRTC. **Online TH19 matches are still in development.** The launcher does not drive the game or restore live rounds.
 
+A [separate offline development module](docs/rollback.md#native-offline-replay-lab) can now undo a wrong prediction and run TH19's own simulation again in a local Steam v1.10c match. It closes the game after the test and is excluded from the preview.
+
 ## Try a room
 
 1. Use the launcher and room server from the same release. This preview uses protocol 2. Run `prism-room-server.exe` for a local test with two launchers on `ws://127.0.0.1:7341/v1/signal`. Remote players need the same hosted `wss://` endpoint.

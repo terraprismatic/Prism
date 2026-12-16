@@ -7,11 +7,14 @@ use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::sync::Mutex;
 use trial::Allocations;
+mod animations;
 pub(crate) mod spawns;
 
 // The two sides occur in game dispatch order. The existing stage capture
 // already checks sizes, owners and roots for entries in MANAGERS.
-const EXTRA: [(u32, usize, usize); 9] = [
+const EXTRA: [(u32, usize, usize); 11] = [
+    (14, 0xcc980, animations::LEN),
+    (42, 0xcca30, animations::LEN),
     (15, layout::GAME_TASK_CALLBACK, layout::GAME_TASK_LEN),
     (19, 0x116400, layout::ROUND_LEN),
     (21, 0x150130, 0x2e4),
@@ -22,9 +25,9 @@ const EXTRA: [(u32, usize, usize); 9] = [
     (36, 0x1305e0, 0x68),
     (41, 0x112a00, 0x530),
 ];
-const ORDER: [u32; 32] = [
-    15, 19, 21, 22, 25, 25, 26, 26, 27, 27, 28, 28, 29, 29, 30, 30, 32, 32, 34, 35, 35, 36, 36, 37,
-    37, 38, 38, 39, 39, 40, 40, 41,
+const ORDER: [u32; 34] = [
+    14, 15, 19, 21, 22, 25, 25, 26, 26, 27, 27, 28, 28, 29, 29, 30, 30, 32, 32, 34, 35, 35, 36, 36,
+    37, 37, 38, 38, 39, 39, 40, 40, 41, 42,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,7 +52,7 @@ fn schedule(memory: &impl GameMemory, base: usize, registry: &Allocations) -> Re
         let entry = word(memory, node).ok_or("unreadable task")? as usize;
         node = word(memory, node + 4).ok_or("unreadable next task")? as usize;
         let priority = word(memory, entry).ok_or("missing priority")?;
-        if !(15..=41).contains(&priority) {
+        if !(14..=42).contains(&priority) {
             continue;
         }
         if ORDER.get(tasks.len()) != Some(&priority)
@@ -67,7 +70,8 @@ fn schedule(memory: &impl GameMemory, base: usize, registry: &Allocations) -> Re
         let owner = word(memory, entry + 0x24).ok_or("missing task argument")? as usize;
         if word(memory, entry + 8) != Some(callback as u32)
             || registry.size(owner) != Some(len)
-            || tasks.iter().any(|t: &Task| t.owner == owner)
+            || (priority == 42 && tasks.first().is_none_or(|t: &Task| t.owner != owner))
+            || (priority != 42 && tasks.iter().any(|t: &Task| t.owner == owner))
         {
             return Err("unrecognized callback or allocation");
         }
@@ -94,7 +98,22 @@ struct Run {
 
 thread_local! {static RUN:RefCell<Run>=RefCell::default();}
 
-pub(crate) fn observe(memory: &impl GameMemory, base: usize, registry: &Mutex<Allocations>) {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Mode {
+    Stable,
+    Spawn,
+    Projectiles,
+    Fire,
+    Depths,
+    Rng,
+}
+
+pub(crate) fn observe(
+    memory: &impl GameMemory,
+    base: usize,
+    registry: &Mutex<Allocations>,
+    mode: Mode,
+) {
     RUN.with(|cell| {
         let Ok(mut run) = cell.try_borrow_mut() else {
             return;
@@ -103,7 +122,7 @@ pub(crate) fn observe(memory: &impl GameMemory, base: usize, registry: &Mutex<Al
             run.history.clear();
             return;
         };
-        if let Err(reason) = run.sample(memory, base, registry, round) {
+        if let Err(reason) = run.sample(memory, base, registry, round, mode) {
             run.history.clear();
             if round.frame.is_multiple_of(30) {
                 report(json!({"event":"replay_skipped","frame":round.frame,"reason":reason}));
@@ -119,10 +138,11 @@ impl Run {
         base: usize,
         registry: &Mutex<Allocations>,
         round: Round,
+        mode: Mode,
     ) -> Result<()> {
         let live = registry.lock().map_err(|_| "registry unavailable")?;
         let tasks = schedule(memory, base, &live)?;
-        let spawning = crate::native::require_spawns();
+        let spawning = mode != Mode::Stable;
         if (!spawning && self.generation != live.sequence())
             || self.tasks != tasks
             || self.history.latest().is_some_and(|s| {
@@ -136,6 +156,22 @@ impl Run {
         let capture_start = Instant::now();
         let mut stage = capture_stage(memory, base, round, prior, &mut self.history.scratch)?;
         for (index, t) in self.tasks.iter().enumerate() {
+            if t.priority == 14 {
+                if word(memory, base + 0x1d19bc) != Some(t.owner as u32) {
+                    return Err("unknown animation owner");
+                }
+                animations::capture(
+                    &mut stage,
+                    prior,
+                    memory,
+                    t.owner,
+                    &mut self.history.scratch,
+                )?;
+                continue;
+            }
+            if t.priority == 42 {
+                continue;
+            }
             if let Some(r) = stage.regions.get(&t.owner) {
                 if r.len != t.len {
                     return Err("task length changed");
@@ -148,6 +184,50 @@ impl Run {
             }
             let side = usize::from(index > 0 && ORDER[index - 1] == t.priority);
             stage.insert(prior, t.owner, Kind::Manager(side, t.priority), data)?;
+        }
+        let scenery = self
+            .tasks
+            .iter()
+            .find(|t| t.priority == 22)
+            .ok_or("no background task")?
+            .owner;
+        animations::background(
+            &mut stage,
+            prior,
+            memory,
+            scenery,
+            &live,
+            &mut self.history.scratch,
+        )?;
+        let root = self
+            .tasks
+            .iter()
+            .find(|t| t.priority == 34)
+            .ok_or("no world task")?
+            .owner;
+        // Priority 34 updates three linked object lists. The list heads live
+        // in the task allocation but their payloads are separate allocations.
+        for (head, node_offset, len, name) in [
+            (0x3c, 0x50, 0x78, "world_1"),
+            (0x64, 0x94, 0x6ec, "world_2"),
+            (0x8c, 0x40, 0xa0, "world_3"),
+        ] {
+            let mut link = word(&stage, root + head).ok_or("missing world list")? as usize;
+            let mut count = 0;
+            while link != 0 {
+                let address = link.checked_sub(node_offset).ok_or("bad world link")?;
+                let data = &mut self.history.scratch[..len];
+                if count == MAX_ENEMIES
+                    || live.size(address) != Some(len)
+                    || !memory.read(address, data)
+                    || u32_at(data, node_offset) != address
+                {
+                    return Err(name);
+                }
+                stage.insert(prior, address, Kind::Core(name), data)?;
+                link = u32_at(data, node_offset + 4);
+                count += 1;
+            }
         }
         for (&address, r) in &stage.regions {
             if matches!(
@@ -178,15 +258,39 @@ impl Run {
         }
         let spawn_count: usize = self.births.iter().skip(1).map(Vec::len).sum();
         if self.history.frames.len() != MAX_REWIND + 1
-            || (spawning && !crate::native::require_bullets() && spawn_count == 0)
+            || (mode == Mode::Spawn && spawn_count == 0)
             || spawn_count > 64
         {
             return Ok(());
         }
         let from = self.history.checkpoint(MAX_REWIND)?;
         let present = self.history.checkpoint(0)?;
+        if mode == Mode::Rng {
+            let initial = Round::rng(from, base).ok_or("missing initial RNG")?;
+            if !self
+                .history
+                .frames
+                .iter()
+                .skip(1)
+                .take(4)
+                .any(|f| Round::rng(f, base).is_some_and(|now| now[2] != initial[2]))
+            {
+                return Ok(());
+            }
+        }
+        if matches!(mode, Mode::Fire | Mode::Depths)
+            && !self
+                .history
+                .frames
+                .iter()
+                .skip(1)
+                .take(if mode == Mode::Depths { 4 } else { MAX_REWIND })
+                .any(|s| s.round.inputs.iter().any(|w| w & 1 != 0))
+        {
+            return Ok(());
+        }
         if (!spawning && from.enemies.contains(&0))
-            || (crate::native::require_bullets() && from.bullets == [0, 0])
+            || (mode == Mode::Projectiles && from.bullets == [0, 0])
         {
             return Ok(());
         }
@@ -198,12 +302,12 @@ impl Run {
         {
             return Err("unsupported game speed");
         }
-        let mut poll = capture(from, base, from.round, self.tasks[0].owner)
+        let mut poll = capture(from, base, from.round, self.tasks[1].owner)
             .and_then(|s| s.poll())
             .ok_or("invalid initial poll")?;
         for next in self.history.frames.iter().skip(1) {
             poll.advance(next.round.inputs);
-            if capture(next, base, next.round, self.tasks[0].owner)
+            if capture(next, base, next.round, self.tasks[1].owner)
                 .and_then(|s| s.poll())
                 .as_ref()
                 != Some(&poll)
@@ -215,13 +319,38 @@ impl Run {
             return Err("current bytes changed");
         }
         report(
-            json!({"event":"replay_begin","spawns":spawn_count,"frame":round.frame,"from":from.frame(),"bytes":from.bytes,"enemies":from.enemies,"bullets":from.bullets,"inputs":self.history.frames.iter().map(|f|f.round.inputs).collect::<Vec<_>>()}),
+            json!({"event":"replay_begin","mode":format!("{mode:?}"),"spawns":spawn_count,"frame":round.frame,"from":from.frame(),"bytes":from.bytes,"enemies":from.enemies,"bullets":from.bullets,"inputs":self.history.frames.iter().map(|f|f.round.inputs).collect::<Vec<_>>()}),
         );
         // SAFETY: Only version-checked globals and exact live allocations
         // captured at a serial update boundary can be written here.
         unsafe { install(from, present) };
         drop(live);
-        let result = self.replay(memory, base, registry);
+        let depths: &[usize] = if matches!(mode, Mode::Depths | Mode::Rng) {
+            &[4, 5, 6, 7, 8]
+        } else {
+            &[MAX_REWIND]
+        };
+        let result = depths.iter().enumerate().try_for_each(|(index, &depth)| {
+            if index > 0 {
+                let live = registry.lock().map_err(|_| "registry unavailable")?;
+                if live.sequence() != self.generation
+                    || schedule(memory, base, &live)? != self.tasks
+                {
+                    return Err("stage changed between passes");
+                }
+                check_prediction(
+                    memory,
+                    base,
+                    &self.history.frames[depths[index - 1]],
+                    self.tasks[0].owner,
+                )?;
+                // SAFETY: Each pass starts from the same verified checkpoint.
+                unsafe {
+                    restore_current(memory, from, &mut vec![])?;
+                }
+            }
+            self.replay(memory, base, registry, depth)
+        });
         report(json!({"event":"replay_end","result":result}));
         // This explicit lab mode cannot return a partially corrected stage
         // or duplicated presentation events to a playable game.
@@ -233,16 +362,17 @@ impl Run {
         memory: &impl GameMemory,
         base: usize,
         registry: &Mutex<Allocations>,
+        depth: usize,
     ) -> Result<()> {
         let first = self.history.checkpoint(MAX_REWIND)?;
         let mut buffer = Vec::new();
         if differences(memory, first, &mut buffer)? != (vec![], 0) {
             return Err("restore mismatch");
         }
-        let poll = capture(first, base, first.round, self.tasks[0].owner)
+        let poll = capture(first, base, first.round, self.tasks[1].owner)
             .and_then(|s| s.poll())
             .ok_or("invalid restored poll")?;
-        let present = self.history.checkpoint(0)?;
+        let present = self.history.checkpoint(MAX_REWIND - depth)?;
         let players = [layout::P1_ROOT, layout::P2_ROOT]
             .map(|offset| word(first, base + offset).unwrap() as usize);
         let positions = |data: &dyn Fn(usize) -> Option<u32>| {
@@ -250,12 +380,14 @@ impl Run {
         };
         let expected = positions(&|addr| word(present, addr));
         let mut predicted = poll.clone();
-        for births in self.births.iter().skip(1) {
+        for births in self.births.iter().skip(1).take(depth) {
             predicted.advance([0x80, 0x40]);
             self.tick(base, registry, &predicted, births)?;
         }
         let actual = positions(&|addr| word(memory, addr));
-        report(json!({"event":"prediction","predicted_x":actual,"expected_x":expected}));
+        report(
+            json!({"event":"prediction","depth":depth,"predicted_x":actual,"expected_x":expected}),
+        );
         if actual.contains(&None) || actual == expected {
             return Err("no movement correction exercised");
         }
@@ -265,24 +397,13 @@ impl Run {
         if live.sequence() != self.generation || schedule(memory, base, &live)? != self.tasks {
             return Err("prediction changed ownership");
         }
-        let capture_start = Instant::now();
-        let mut wrong = first.clone();
-        for (&addr, r) in &mut wrong.regions {
-            if !memory.read(addr, &mut buffer[..r.len]) {
-                return Err("prediction unreadable");
-            }
-            for (page, data) in r.pages.iter_mut().zip(buffer[..r.len].chunks(PAGE)) {
-                if page.as_ref() != data {
-                    *page = Arc::from(data);
-                }
-            }
-        }
-        let capture_us = capture_start.elapsed().as_micros() as u64;
+        // Even when no tracked allocator calls occurred, a prediction can
+        // unlink an enemy or stage object. Never write through those stale
+        // references or use a predicted branch that left the captured pool.
+        check_prediction(memory, base, present, self.tasks[0].owner)?;
         let start = Instant::now();
         // SAFETY: All original allocations and task identities are still live.
-        unsafe {
-            install(first, &wrong);
-        }
+        let restored_bytes = unsafe { restore_current(memory, first, &mut buffer)? };
         let restore_us = start.elapsed().as_micros() as u64;
         drop(live);
         if differences(memory, first, &mut buffer)? != (vec![], 0) {
@@ -290,22 +411,29 @@ impl Run {
         }
         let mut poll = poll;
         let mut total = 0;
-        for (next, births) in self.history.frames.iter().zip(&self.births).skip(1) {
+        for (next, births) in self
+            .history
+            .frames
+            .iter()
+            .zip(&self.births)
+            .skip(1)
+            .take(depth)
+        {
             let start = Instant::now();
             poll.advance(next.round.inputs);
-            self.tick(base, registry, &poll, births)?;
+            let rng_trace = self.tick(base, registry, &poll, births)?;
             let micros = start.elapsed().as_micros() as u64;
             total += micros;
             let (diff, draw) = differences(memory, next, &mut buffer)?;
             report(
-                json!({"event":"replayed","frame":next.frame(),"us":micros,"differences":diff,"sprite_words":draw}),
+                json!({"event":"replayed","frame":next.frame(),"us":micros,"differences":diff,"draw_words":draw,"rng_updates":rng_trace}),
             );
             if !diff.is_empty() {
                 return Err("state diverged");
             }
         }
         report(
-            json!({"event":"corrected","ticks":MAX_REWIND,"predicted_capture_us":capture_us,"restore_us":restore_us,"simulation_us":total,"corrected_x":positions(&|addr|word(memory,addr))}),
+            json!({"event":"corrected","ticks":depth,"restored_bytes":restored_bytes,"restore_us":restore_us,"simulation_us":total,"corrected_x":positions(&|addr|word(memory,addr))}),
         );
         Ok(())
     }
@@ -315,13 +443,24 @@ impl Run {
         registry: &Mutex<Allocations>,
         poll: &Poll,
         births: &[u64],
-    ) -> Result<()> {
+    ) -> Result<Vec<(u32, usize, [u32; 4])>> {
         spawns::begin(births)?;
+        // Log the exact task where a random stream advances. A later pass
+        // can consume a different number of values with identical inputs.
+        // Never substitute recorded RNG words into a replayed tick.
+        let rng = || {
+            layout::RNG_WORDS.map(|rva| {
+                // SAFETY: Aligned, image-relative globals of the verified build.
+                unsafe { ((base + rva) as *const u32).read_volatile() }
+            })
+        };
+        let mut previous = rng();
+        let mut rng_trace = Vec::new();
         // SAFETY: Fixed per-player buffers in the checked v1.10c module.
         unsafe {
             apply_input(base, poll);
         }
-        for task in &self.tasks {
+        for (index, task) in self.tasks.iter().enumerate() {
             if task.priority == 21 {
                 // Poll advances the gameplay clocks for both sides. The
                 // last instructions of 0x150130 advance a separate timer.
@@ -340,6 +479,11 @@ impl Run {
                     std::mem::transmute::<usize, unsafe extern "C" fn(usize) -> i32>(task.callback);
                 callback(task.owner)
             };
+            let current = rng();
+            if current != previous {
+                rng_trace.push((task.priority, index, current));
+                previous = current;
+            }
             if result != 1 {
                 report(json!({"event":"task_result","priority":task.priority,"code":result}));
                 return Err("task requested a control flow change");
@@ -370,8 +514,84 @@ impl Run {
                 .add(2)
                 .write((f32::from_bits(clock.add(2).read()) + 1.).to_bits());
         }
-        spawns::finish()
+        spawns::finish()?;
+        Ok(rng_trace)
     }
+}
+
+fn check_prediction(
+    memory: &impl GameMemory,
+    base: usize,
+    expected: &Stage,
+    animation: usize,
+) -> Result<()> {
+    let current = Round::human_versus(memory, base).ok_or("prediction left local Versus")?;
+    if current.address != expected.round.address || current.frame != expected.frame() {
+        return Err("prediction crossed a round boundary");
+    }
+    animations::validate(memory, animation)?;
+    for (&address, region) in &expected.regions {
+        // Check intrusive list membership, generation and owner, including
+        // all list heads even for empty lists. Input-dependent unlinking
+        // cannot be recovered from an allocation size check alone.
+        let links: &[usize] = match region.kind {
+            Kind::Enemy(..) => &[
+                ENEMY_NODE,
+                ENEMY_NODE + 4,
+                ENEMY_NODE + 8,
+                0x6858,
+                0x68dc,
+                0x68e0,
+            ],
+            Kind::Manager(_, 22) => &[0x35e8, 0x35ec, 0x35f0],
+            Kind::Manager(_, 35) => &[0x4b50],
+            Kind::Manager(_, 34) => &[0x3c, 0x64, 0x8c],
+            Kind::Core("world_1") => &[0x50, 0x54, 0x58],
+            Kind::Core("world_2") => &[0x94, 0x98, 0x9c],
+            Kind::Core("world_3") => &[0x40, 0x44, 0x48],
+            Kind::Core("app_root" | "round_root") => &[0],
+            _ => continue,
+        };
+        for &offset in links {
+            let expected = word(expected, address + offset).ok_or("missing captured link")?;
+            if word(memory, address + offset) != Some(expected) {
+                return Err("prediction changed object identity");
+            }
+        }
+    }
+    Ok(())
+}
+
+// No second heap image is needed to discard a bad prediction. Compare every
+// page, including pages shared on the entire confirmed timeline. Read whole
+// regions into reusable scratch space so the comparison never operates on
+// potentially uninitialized native padding through a Rust reference.
+unsafe fn restore_current(
+    memory: &impl GameMemory,
+    old: &Stage,
+    buffer: &mut Vec<u8>,
+) -> Result<usize> {
+    let mut bytes = 0;
+    for (&address, r) in &old.regions {
+        if buffer.len() < r.len {
+            buffer.resize(r.len, 0);
+        }
+        if !memory.read(address, &mut buffer[..r.len]) {
+            return Err("lost object while rewinding");
+        }
+        for (i, (page, now)) in r.pages.iter().zip(buffer[..r.len].chunks(PAGE)).enumerate() {
+            if same_page(page, now) {
+                continue;
+            }
+            let dest = (address + i * PAGE) as *mut u8;
+            // SAFETY: The caller holds the registry and checked all extents.
+            unsafe {
+                std::ptr::copy_nonoverlapping(page.as_ptr(), dest, page.len());
+            }
+            bytes += page.len();
+        }
+    }
+    Ok(bytes)
 }
 
 unsafe fn install(old: &Stage, present: &Stage) {
@@ -409,10 +629,32 @@ unsafe fn apply_input(base: usize, poll: &Poll) {
 }
 
 // Draw functions 0x146080 and 0x0f49xx copy world coordinates into
-// the embedded sprite at +0x50 or +0x18. Only the four rendered vertices,
-// sprite origin and tint can differ. Never exclude physics at +0x68c or +0x650.
+// embedded sprites. Report the rendered vertices, transform matrix, origin,
+// rotation and tint separately. Never exclude physics at +0x68c or +0x650.
 fn render_word(kind: Kind, offset: usize) -> bool {
-    let sprite = match kind {
+    // The background draw pass clears these three counters at 0xec7ff
+    // and counts rendered/culled geometry and sprite draws at 0xebc1f,
+    // 0xebe0e and 0xebde7. Keep the adjacent stage flags at +0x360c strict.
+    if matches!(kind, Kind::Manager(0, 22)) && matches!(offset, 0x3600 | 0x3604 | 0x3608) {
+        return true;
+    }
+    // The renderer builds a temporary sorted draw list at +0x51c
+    // (0xcc65b). The update list at +0x50c and pool links stay strict.
+    if matches!(kind, Kind::Core("sprite_low" | "sprite_high"))
+        && (0x51c..0x52c).contains(&(offset % 0x64c))
+    {
+        return true;
+    }
+    matches!(
+        sprite_offset(kind, offset),
+        Some(0x584..0x5f4 | 0x614..0x620 | 0x624..0x634)
+    )
+}
+fn sprite_offset(kind: Kind, offset: usize) -> Option<usize> {
+    match kind {
+        Kind::Core("sprite_low" | "sprite_high") => Some(offset % 0x64c),
+        Kind::Core("background_sprites") => Some(offset % 0x634),
+        Kind::Core("world_2") => offset.checked_sub(0xb0),
         Kind::Manager(_, 28) => offset.checked_sub(0x50),
         Kind::Manager(_, 37) if (0x60..0x60 + 2000 * 0x1088).contains(&offset) => {
             ((offset - 0x60) % 0x1088).checked_sub(0x18)
@@ -422,8 +664,7 @@ fn render_word(kind: Kind, offset: usize) -> bool {
             slot.checked_sub(if slot >= 0x648 { 0x648 } else { 0x14 })
         }
         _ => None,
-    };
-    matches!(sprite, Some(0x584..0x5b4 | 0x614..0x620 | 0x624))
+    }
 }
 
 fn differences(
@@ -444,12 +685,16 @@ fn differences(
         let mut changes = vec![];
         let mut count = 0;
         for (i, (a, b)) in data.chunks(PAGE).zip(&region.pages).enumerate() {
-            if a == b.as_ref() {
+            if same_page(a, b) {
                 continue;
             }
             for (j, (a, b)) in a.chunks(4).zip(b.chunks(4)).enumerate() {
                 if a != b {
-                    if render_word(region.kind, i * PAGE + j * 4) {
+                    let offset = i * PAGE + j * 4;
+                    // Only the renderer's two dirty bytes reset at draw time.
+                    if render_word(region.kind, offset)
+                        || (sprite_offset(region.kind, offset) == Some(0x4b8) && a[2..] == b[2..])
+                    {
                         rendered += 1;
                         continue;
                     }
@@ -474,6 +719,16 @@ mod tests {
     use super::*;
     #[test]
     fn render_filter_does_not_hide_physics_or_pool_links() {
+        let background = Kind::Manager(0, 22);
+        assert!(render_word(background, 0x3608));
+        assert!(!render_word(background, 0x360c));
+        assert!(!render_word(background, 0x35fc));
+        let anim = Kind::Core("sprite_high");
+        assert!(render_word(anim, 0x68adc));
+        assert!(render_word(anim, 0x6d560));
+        for offset in [0x3c, 0x4d8, 0x508, 0x50c, 0x634, 0x644, 0x648] {
+            assert!(!render_word(anim, 0x64c + offset));
+        }
         let player = Kind::Manager(0, 28);
         assert!(render_word(player, 0x5d8));
         assert!(render_word(player, 0x668));
@@ -521,5 +776,17 @@ mod tests {
         // SAFETY: The vector owns the only destination and has not moved.
         unsafe { install(&initial, &wrong) };
         assert!(data.iter().all(|&x| x == 0));
+        data[0x698] = 52;
+        data[PAGE + 11] = 66;
+        // SAFETY: The same vector still owns the destination. The simulated
+        // memory reader exactly matches the divergent state of the vector.
+        let mut buffer = vec![];
+        let copied = unsafe { restore_current(&wrong, &initial, &mut buffer) }.unwrap();
+        assert_eq!(copied, PAGE + 12);
+        assert!(data.iter().all(|&x| x == 0));
+        assert_eq!(
+            unsafe { restore_current(&initial, &initial, &mut buffer) },
+            Ok(0)
+        );
     }
 }

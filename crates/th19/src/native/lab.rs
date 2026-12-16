@@ -8,9 +8,7 @@ const STEAM: [u8; 28] = [
     0xa2, 0xbb, 0xb4, 0xff, 0x6c, 0x7e, 0xe5, 0xbd, 0x11, 0x26, 0xb5, 0x36, 0x41, 0x67, 0x62, 0xf2,
     0xbe, 0xa3, 0xb8, 0x3e, 0xbf, 0x35, 0x1f, 0x24, 0xcb, 0x66, 0xaf, 0x64,
 ];
-pub(super) static SPAWNS: AtomicBool = AtomicBool::new(false);
-pub(super) static BULLETS: AtomicBool = AtomicBool::new(false);
-pub(super) static REPLAY: AtomicBool = AtomicBool::new(false);
+pub(super) static MODE: OnceLock<crate::stage::replay::Mode> = OnceLock::new();
 static VERIFIED: AtomicBool = AtomicBool::new(false);
 
 #[unsafe(no_mangle)]
@@ -29,6 +27,37 @@ unsafe extern "system" {
     fn FlushInstructionCache(process: *mut c_void, address: *const c_void, len: usize) -> i32;
 }
 
+// The background uses the game's separate array-new and array-delete
+// calls. Track only this allocation, keeping the original allocator pair.
+const BG_ALLOCATE: usize = 0x7a4d0;
+const BG_FREE: usize = 0x7a4db;
+unsafe extern "C" fn allocate_background(len: usize) -> *mut c_void {
+    let native = CALLS.get().expect("initialized native module");
+    // SAFETY: The versioned call in the background constructor is verified below.
+    let ptr = unsafe { std::mem::transmute::<usize, Allocate>(native.base + BG_ALLOCATE)(len) };
+    if !ptr.is_null()
+        && let Some(live) = TRACKED.get()
+        && let Ok(mut live) = live.lock()
+    {
+        // SAFETY: Only the matching destructor releases the returned array.
+        unsafe {
+            live.register(ptr.cast(), len);
+        }
+    }
+    ptr
+}
+unsafe extern "C" fn free_background(ptr: *mut c_void) {
+    let native = CALLS.get().expect("initialized native module");
+    if !ptr.is_null()
+        && let Some(live) = TRACKED.get()
+        && let Ok(mut live) = live.lock()
+    {
+        live.remove(ptr.cast());
+    }
+    // SAFETY: Forward the original background destructor call unchanged.
+    unsafe { std::mem::transmute::<usize, Free>(native.base + BG_FREE)(ptr) }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
     if !VERIFIED.swap(false, Ordering::AcqRel) {
@@ -40,21 +69,24 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
     let Ok(mode) = std::fs::read_to_string(folder.join("modules/prism-lab.txt")) else {
         return false;
     };
-    match mode.trim() {
-        "offline-versus" => (),
-        "offline-replay" => REPLAY.store(true, Ordering::Release),
-        "offline-spawns" => {
-            SPAWNS.store(true, Ordering::Release);
-            REPLAY.store(true, Ordering::Release);
-        }
-        "offline-projectiles" => {
-            BULLETS.store(true, Ordering::Release);
-            REPLAY.store(true, Ordering::Release);
-        }
+    use crate::stage::replay::Mode;
+    let selected = match mode.trim() {
+        "offline-versus" => None,
+        "offline-replay" => Some(Mode::Stable),
+        "offline-spawns" => Some(Mode::Spawn),
+        "offline-projectiles" => Some(Mode::Projectiles),
+        "offline-fire" => Some(Mode::Fire),
+        "offline-depths" => Some(Mode::Depths),
+        "offline-rng" => Some(Mode::Rng),
         _ => return false,
-    }
+    };
     if CALLS.get().is_some() {
         return true;
+    }
+    if let Some(mode) = selected
+        && MODE.set(mode).is_err()
+    {
+        return false;
     }
     let _ = crate::probe::REPORT.set(folder.join("modules/prism-lab.jsonl"));
     if !initialize() {
@@ -81,9 +113,62 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
             sites.push((site, callback));
         }
     }
+    if selected.is_some() {
+        for (rva, target, name, callback) in [
+            (
+                0xd7464,
+                BG_ALLOCATE,
+                "stage_data_allocate",
+                allocate_background as *const (),
+            ),
+            (
+                0xd74c9,
+                BG_FREE,
+                "stage_data_release",
+                free_background as *const (),
+            ),
+            (
+                0xed061,
+                BG_FREE,
+                "stage_data_free",
+                free_background as *const (),
+            ),
+            (
+                0xec135,
+                BG_ALLOCATE,
+                "background_allocate",
+                allocate_background as *const (),
+            ),
+            (
+                0xecf93,
+                BG_FREE,
+                "background_free",
+                free_background as *const (),
+            ),
+        ] {
+            let mut instruction = [0xe8, 0, 0, 0, 0];
+            instruction[1..].copy_from_slice(&((target as i32 - rva as i32 - 5).to_le_bytes()));
+            sites.push((
+                layout::CallSite {
+                    name,
+                    rva,
+                    instruction,
+                    target,
+                    target_prefix: &[0x8b, 0xff, 0x55, 0x8b, 0xec],
+                },
+                callback,
+            ));
+        }
+    }
     for &(site, _) in &sites {
         let mut bytes = [0; 5];
-        if !LocalMemory.read(native.base + site.rva, &mut bytes) || bytes != site.instruction {
+        let mut prefix = [0u8; 6];
+        let prefix = &mut prefix[..site.target_prefix.len()];
+        if !LocalMemory.read(native.base + site.rva, &mut bytes)
+            || bytes != site.instruction
+            || !LocalMemory.read(native.base + site.target, prefix)
+            || prefix != site.target_prefix
+        {
             report(json!({"event":"unsupported_call","site":site.name}));
             return false;
         }
