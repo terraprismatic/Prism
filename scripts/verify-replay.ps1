@@ -13,6 +13,15 @@ if ($start.event -ne 'replay_begin' -or $start.frame -ne $start.from + 8 -or $st
 }
 $depths = @(8)
 switch ($start.mode) {
+    'Retire' {
+        if ($start.spawns -ne 0 -or $start.removals.Count -ne 8 -or
+            ($start.removals[0..3] | Measure-Object -Sum).Sum -le 0) { throw 'Missing early enemy removal' }
+        $depths = @(4,5,6,7,8)
+    }
+    'Remote' {
+        if ($start.spawns -ne 0 -or ($start.inputs[0][0] -band 192) -notin 64,128) { throw 'Missing remote motion' }
+        $depths = @(4,5,6,7,8)
+    }
     'Dual' {
         if ($start.spawns -ne 0 -or 0 -in $start.enemies) { throw 'Unexpected enemy population in dual test' }
         foreach ($pair in $start.inputs) {
@@ -48,6 +57,25 @@ $rows = foreach ($depth in $depths) {
         $prediction.expected_x[1] -eq $prediction.predicted_x[1])) {
         throw "Both players must move and fire during the wrong prediction at depth $depth"
     }
+    if ($start.mode -in 'Remote','Retire') {
+        $remote = [int]($start.mode -eq 'Retire')
+        $local = 1 - $remote
+        $held = if ($remote -eq 0) { $start.inputs[0][0] } else { 64 }
+        if ($prediction.predicted_words.Count -ne $depth -or
+            $prediction.expected_x[$remote] -eq $prediction.predicted_x[$remote] -or
+            $prediction.expected_x[$local] -ne $prediction.predicted_x[$local]) {
+            throw "Expected only the remote X coordinate to change at depth $depth"
+        }
+        $removed = 0
+        for ($j=0; $j -lt $depth; $j++) {
+            $words = $prediction.predicted_words[$j]
+            if ($words.Count -ne 2 -or $words[$remote] -ne $held -or $words[$local] -ne $start.inputs[$j+1][$local]) {
+                throw "Wrong remote prediction or changed local inputs at step $j"
+            }
+            if ($start.mode -eq 'Retire') { $removed += $start.removals[$j] }
+        }
+        if ($prediction.removed -ne $removed) { throw "Wrong predicted removal count at depth $depth" }
+    }
     $micros = 0
     $draw = 0
     $wraps = 0
@@ -57,6 +85,9 @@ $rows = foreach ($depth in $depths) {
         $tick = $events[$i++]
         $frame = $start.from + $step
         if ($tick.event -ne 'replayed' -or $tick.frame -ne $frame) { throw "Missing tick $frame at depth $depth" }
+        if ($start.mode -eq 'Retire' -and $tick.removed -ne $start.removals[$step-1]) {
+            throw "Wrong enemy removal count at frame $frame"
+        }
         $trace = ConvertTo-Json -InputObject $tick.rng_updates -Compress -Depth 5
         if ($traces.ContainsKey($frame) -and $traces[$frame] -ne $trace) {
             throw "RNG updates diverged at frame $frame, depth $depth. Earlier $($traces[$frame]) vs $trace"

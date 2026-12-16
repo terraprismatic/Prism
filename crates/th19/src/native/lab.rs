@@ -77,6 +77,8 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         "offline-projectiles" => Some(Mode::Projectiles),
         "offline-fire" => Some(Mode::Fire),
         "offline-depths" => Some(Mode::Depths),
+        "offline-retire" => Some(Mode::Retire),
+        "offline-remote" => Some(Mode::Remote),
         "offline-dual" => Some(Mode::Dual),
         "offline-angles" => Some(Mode::Angles),
         "offline-rng" => Some(Mode::Rng),
@@ -116,6 +118,20 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         }
     }
     if selected.is_some() {
+        // Priority 35 inlines the release rather than calling the usual
+        // wrapper. Observe the destructor's optional child release too.
+        for (rva, name) in [
+            (0x10b375, "enemy_free"),
+            (0x10ab40, "enemy_child_free"),
+            (0x10b47a, "enemy_manager_free"),
+        ] {
+            let mut site = layout::FREE;
+            site.rva = rva;
+            site.name = name;
+            site.instruction[1..]
+                .copy_from_slice(&((site.target as i32 - rva as i32 - 5).to_le_bytes()));
+            sites.push((site, prism_free as *const ()));
+        }
         let alloc = |rva, name| (rva, BG_ALLOCATE, name, allocate_background as *const ());
         let free = |rva, name| (rva, BG_FREE, name, free_background as *const ());
         let effects = [

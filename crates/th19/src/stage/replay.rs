@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::sync::Mutex;
 use trial::Allocations;
 mod animations;
+pub(crate) mod retire;
 pub(crate) mod spawns;
 
 // The two sides occur in game dispatch order. The existing stage capture
@@ -111,6 +112,8 @@ pub(crate) enum Mode {
     Rng,
     Angles,
     Dual,
+    Retire,
+    Remote,
 }
 
 pub(crate) fn observe(
@@ -124,6 +127,9 @@ pub(crate) fn observe(
             return;
         };
         let Some(round) = Round::human_versus(memory, base).filter(|r| r.frame >= 420) else {
+            if mode == Mode::Retire {
+                crate::native::discard_retired(registry);
+            }
             run.history.clear();
             return;
         };
@@ -135,6 +141,9 @@ pub(crate) fn observe(
             std::process::exit(2);
         }
         if let Err(reason) = run.sample(memory, base, registry, round, mode) {
+            if mode == Mode::Retire {
+                crate::native::discard_retired(registry);
+            }
             run.history.clear();
             if round.frame.is_multiple_of(30) {
                 report(json!({"event":"replay_skipped","frame":round.frame,"reason":reason}));
@@ -170,6 +179,7 @@ pub(crate) fn before_draw(memory: &impl GameMemory, base: usize) {
 }
 
 struct TickTrace {
+    removed: usize,
     rng: Vec<(u32, usize, [u32; 4])>,
     rotations: usize,
 }
@@ -288,8 +298,19 @@ impl Run {
             );
         }
         let births = if let Some(previous) = prior {
-            spawns::transition(previous, &stage, self.generation, &live)?
+            if mode == Mode::Retire {
+                if live.sequence() != self.generation {
+                    return Err("unrelated allocation during retirement window");
+                }
+                retire::capture(Some(previous), &stage, &live)?;
+                Vec::new()
+            } else {
+                spawns::transition(previous, &stage, self.generation, &live)?
+            }
         } else {
+            if mode == Mode::Retire {
+                retire::capture(None, &stage, &live)?;
+            }
             self.births.clear();
             self.first_wrap = None;
             Vec::new()
@@ -303,13 +324,43 @@ impl Run {
         let spawn_count: usize = self.births.iter().skip(1).map(Vec::len).sum();
         if self.history.frames.len() != MAX_REWIND + 1
             || (mode == Mode::Spawn && spawn_count == 0)
-            || (matches!(mode, Mode::Angles | Mode::Dual) && spawn_count != 0)
+            || (matches!(mode, Mode::Angles | Mode::Dual | Mode::Remote) && spawn_count != 0)
             || spawn_count > 64
         {
             return Ok(());
         }
         let from = self.history.checkpoint(MAX_REWIND)?;
         let present = self.history.checkpoint(0)?;
+        let mut removals = Vec::new();
+        if mode == Mode::Retire {
+            for (a, b) in self
+                .history
+                .frames
+                .iter()
+                .zip(self.history.frames.iter().skip(1))
+            {
+                removals.push(retire::removed(a, b)?.len());
+            }
+            if !removals[..4].iter().any(|&n| n != 0) {
+                return Ok(());
+            }
+        }
+        if mode == Mode::Remote {
+            // P1 is remote. Require a real release/reversal so repeating
+            // the last known direction produces a measurable correction.
+            let dir = from.round.inputs[0] & 0xc0;
+            if !matches!(dir, 0x40 | 0x80)
+                || !self
+                    .history
+                    .frames
+                    .iter()
+                    .skip(1)
+                    .take(4)
+                    .any(|s| s.round.inputs[0] & 0xc0 != dir)
+            {
+                return Ok(());
+            }
+        }
         if mode == Mode::Angles {
             if self.first_wrap.is_some_and(|frame| frame <= from.frame()) {
                 self.first_wrap = None;
@@ -381,19 +432,34 @@ impl Run {
         if differences(memory, present, &mut vec![])? != (vec![], 0) {
             return Err("current bytes changed");
         }
+        if mode == Mode::Retire {
+            retire::start(from, present, &live)?;
+        }
         report(
-            json!({"event":"replay_begin","mode":format!("{mode:?}"),"spawns":spawn_count,"frame":round.frame,"from":from.frame(),"sprite_groups":animations::block_count(from),"effect_bytes":from.regions.values().filter(|r|r.kind==Kind::Core("background_effect")).map(|r|r.len).collect::<Vec<_>>(),"bytes":from.bytes,"enemies":from.enemies,"bullets":from.bullets,"inputs":self.history.frames.iter().map(|f|f.round.inputs).collect::<Vec<_>>()}),
+            json!({"removals":removals,"event":"replay_begin","mode":format!("{mode:?}"),"spawns":spawn_count,"frame":round.frame,"from":from.frame(),"sprite_groups":animations::block_count(from),"effect_bytes":from.regions.values().filter(|r|r.kind==Kind::Core("background_effect")).map(|r|r.len).collect::<Vec<_>>(),"bytes":from.bytes,"enemies":from.enemies,"bullets":from.bullets,"inputs":self.history.frames.iter().map(|f|f.round.inputs).collect::<Vec<_>>()}),
         );
         // SAFETY: Only version-checked globals and exact live allocations
         // captured at a serial update boundary can be written here.
-        unsafe { install(from, present) };
+        if mode == Mode::Retire {
+            // Missing enemies have verified, retained game storage. Their
+            // bytes are absent from present, so scan all current pages.
+            // A failure after the first write must never return to gameplay.
+            if let Err(reason) = unsafe { restore_current(memory, from, &mut vec![]) } {
+                report(json!({"event":"replay_end","result":{"Err":reason}}));
+                std::process::exit(1);
+            }
+        } else {
+            unsafe { install(from, present) };
+        }
         drop(live);
-        let depths: &[usize] =
-            if matches!(mode, Mode::Depths | Mode::Rng | Mode::Angles | Mode::Dual) {
-                &[4, 5, 6, 7, 8]
-            } else {
-                &[MAX_REWIND]
-            };
+        let depths: &[usize] = if matches!(
+            mode,
+            Mode::Depths | Mode::Rng | Mode::Angles | Mode::Dual | Mode::Retire | Mode::Remote
+        ) {
+            &[4, 5, 6, 7, 8]
+        } else {
+            &[MAX_REWIND]
+        };
         let result = depths.iter().enumerate().try_for_each(|(index, &depth)| {
             if index > 0 {
                 let live = registry.lock().map_err(|_| "registry unavailable")?;
@@ -450,15 +516,32 @@ impl Run {
         } else {
             [0x80, 0x40]
         };
-        for births in self.births.iter().skip(1).take(depth) {
-            predicted.advance(wrong);
-            self.tick(base, registry, &predicted, births)?;
+        let mut predicted_removals = 0;
+        let mut predicted_words = Vec::with_capacity(depth);
+        for (index, births) in self.births.iter().skip(1).take(depth).enumerate() {
+            let inputs = self.history.frames[index + 1].round.inputs;
+            let words = match mode {
+                Mode::Remote => [first.round.inputs[0], inputs[1]],
+                Mode::Retire => [inputs[0], 0x40],
+                _ => wrong,
+            };
+            predicted_words.push(words);
+            predicted.advance(words);
+            predicted_removals += self
+                .step(base, registry, &predicted, births, index, mode)?
+                .removed;
         }
         let actual = positions(&|addr| word(memory, addr));
         let held = [layout::P1_INPUT, layout::P2_INPUT].map(|rva| word(memory, base + rva));
         report(
-            json!({"event":"prediction","depth":depth,"predicted_x":actual,"expected_x":expected,"predicted_inputs":held}),
+            json!({"event":"prediction","predicted_words":predicted_words,"removed":predicted_removals,"depth":depth,"predicted_x":actual,"expected_x":expected,"predicted_inputs":held}),
         );
+        if matches!(mode, Mode::Remote | Mode::Retire) {
+            let remote = usize::from(mode == Mode::Retire);
+            if actual[remote] == expected[remote] || actual[1 - remote] != expected[1 - remote] {
+                return Err("one-sided correction did not isolate the remote player");
+            }
+        }
         if mode == Mode::Dual
             && (held != wrong.map(Some) || (0..2).any(|i| actual[i] == expected[i]))
         {
@@ -488,23 +571,24 @@ impl Run {
         let mut poll = poll;
         let mut total = 0;
         let mut rotations = 0;
-        for (next, births) in self
+        for (index, (next, births)) in self
             .history
             .frames
             .iter()
             .zip(&self.births)
             .skip(1)
             .take(depth)
+            .enumerate()
         {
             let start = Instant::now();
             poll.advance(next.round.inputs);
-            let trace = self.tick(base, registry, &poll, births)?;
+            let trace = self.step(base, registry, &poll, births, index, mode)?;
             let micros = start.elapsed().as_micros() as u64;
             total += micros;
             rotations += trace.rotations;
             let (diff, draw) = differences(memory, next, &mut buffer)?;
             report(
-                json!({"event":"replayed","frame":next.frame(),"us":micros,"differences":diff,"draw_words":draw,"rng_updates":trace.rng,"rotations":trace.rotations}),
+                json!({"event":"replayed","removed":trace.removed,"frame":next.frame(),"us":micros,"differences":diff,"draw_words":draw,"rng_updates":trace.rng,"rotations":trace.rotations}),
             );
             if !diff.is_empty() {
                 return Err("state diverged");
@@ -518,6 +602,30 @@ impl Run {
         );
         Ok(())
     }
+    fn step(
+        &self,
+        base: usize,
+        registry: &Mutex<Allocations>,
+        poll: &Poll,
+        births: &[u64],
+        index: usize,
+        mode: Mode,
+    ) -> Result<TickTrace> {
+        if mode != Mode::Retire {
+            return self.tick(base, registry, poll, births);
+        }
+        let before = &self.history.frames[index];
+        let after = &self.history.frames[index + 1];
+        {
+            let live = registry.lock().map_err(|_| "registry unavailable")?;
+            retire::begin(before, &live)?;
+        }
+        let mut trace = self.tick(base, registry, poll, births)?;
+        let live = registry.lock().map_err(|_| "registry unavailable")?;
+        trace.removed = retire::finish(before, after, &live)?;
+        Ok(trace)
+    }
+
     fn tick(
         &self,
         base: usize,
@@ -613,6 +721,7 @@ impl Run {
             },
         )?;
         Ok(TickTrace {
+            removed: 0,
             rng: rng_trace,
             rotations,
         })

@@ -422,10 +422,40 @@ pub unsafe extern "C" fn prism_free(address: *mut c_void) {
         if let Some(registry) = TRACKED.get()
             && let Ok(mut registry) = registry.lock()
         {
+            #[cfg(feature = "offline-lab")]
+            if lab::MODE.get() == Some(&crate::stage::replay::Mode::Retire) {
+                match crate::stage::replay::retire::defer(address.addr(), &registry) {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(reason) => {
+                        report(json!({"event":"replay_end","result":{"Err":reason}}));
+                        std::process::exit(1);
+                    }
+                }
+            }
             registry.remove(address.cast());
         }
         count(|activity| activity.frees += 1)
     }
     // SAFETY: This forwards the original caller's pointer to its normal free.
     unsafe { (native.free)(address) }
+}
+
+#[cfg(feature = "offline-lab")]
+pub(crate) fn discard_retired(registry: &Mutex<Allocations>) {
+    let Ok(mut live) = registry.lock() else {
+        std::process::abort()
+    };
+    let Ok(addresses) = crate::stage::replay::retire::discard(&mut live) else {
+        std::process::abort()
+    };
+    drop(live);
+    let Some(native) = CALLS.get() else {
+        std::process::abort()
+    };
+    for address in addresses {
+        // SAFETY: The registry exposed this allocation's provenance on
+        // registration. Its original free was deferred exactly once.
+        unsafe { (native.free)(std::ptr::with_exposed_provenance_mut(address)) };
+    }
 }
