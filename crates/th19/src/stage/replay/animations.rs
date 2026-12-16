@@ -7,8 +7,50 @@ const STRIDE: usize = 0x64c;
 const POOL: usize = 0x754;
 const FREE: usize = 0x64c076c;
 const COUNT: usize = 65536;
-const EDGE: usize = 1024;
+const BLOCK: usize = 256;
+const MAX_BLOCKS: usize = 32;
+const RESERVE: usize = 128;
+const ACTIVE: [usize; 4] = [0x714, 0x71c, 0x734, 0x73c];
 
+fn block_address(manager: usize, index: usize) -> usize {
+    manager + POOL + index / BLOCK * BLOCK * STRIDE
+}
+
+fn index_of(manager: usize, node: usize, link: usize) -> Result<usize> {
+    let offset = node
+        .checked_sub(manager + POOL + link)
+        .ok_or("animation address underflow")?;
+    if !offset.is_multiple_of(STRIDE) || offset / STRIDE >= COUNT {
+        return Err("invalid animation node");
+    }
+    Ok(offset / STRIDE)
+}
+
+fn mark(seen: &mut [u64; COUNT / 64], index: usize) -> Result<()> {
+    let mask = 1u64 << (index % 64);
+    let entry = &mut seen[index / 64];
+    if *entry & mask != 0 {
+        return Err("duplicate animation node");
+    }
+    *entry |= mask;
+    Ok(())
+}
+
+fn blocks(stage: &Stage) -> impl Iterator<Item = usize> + '_ {
+    stage
+        .regions
+        .iter()
+        .filter_map(|(&addr, r)| (r.kind == Kind::Core("sprites")).then_some(addr))
+}
+
+pub(super) fn block_count(stage: &Stage) -> usize {
+    blocks(stage).count()
+}
+
+// Follow the live lists anywhere in the pool. Capture whole aligned groups of
+// slots, including inactive neighbors that can be allocated during prediction.
+// Keep prior groups until a new window starts. If the set grows, same_roots
+// rejects the transition before any native rewind can occur.
 pub(super) fn capture(
     stage: &mut Stage,
     prior: Option<&Stage>,
@@ -16,52 +58,175 @@ pub(super) fn capture(
     manager: usize,
     buffer: &mut [u8],
 ) -> Result<()> {
+    manager.checked_add(LEN).ok_or("animation base overflow")?;
+    let mut copy = |stage: &mut Stage, address, len, name| {
+        let data = buffer.get_mut(..len).ok_or("short animation scratch")?;
+        if !memory.read(address, data) {
+            return Err("animation allocation unreadable");
+        }
+        stage.insert(prior, address, Kind::Core(name), data)
+    };
     for (offset, len, name) in [
         (0x714, 0x40, "sprite_lists"),
-        (POOL, EDGE * STRIDE, "sprite_low"),
-        (POOL + (COUNT - EDGE) * STRIDE, EDGE * STRIDE, "sprite_high"),
         (FREE, 0x14, "sprite_free"),
         (0x8200f7c, 4, "sprite_serial"),
     ] {
-        let data = &mut buffer[..len];
-        if !memory.read(manager + offset, data) {
-            return Err("animation allocation unreadable");
-        }
-        stage.insert(prior, manager + offset, Kind::Core(name), data)?;
+        copy(stage, manager + offset, len, name)?;
     }
-    validate(stage, manager)
+    let mut count = 0;
+    let mut ensure = |stage: &mut Stage, address| {
+        if let Some(r) = stage.regions.get(&address) {
+            return if r.kind == Kind::Core("sprites") {
+                Ok(())
+            } else {
+                Err("overlapping animation group")
+            };
+        }
+        if count >= MAX_BLOCKS {
+            return Err("animation checkpoint budget exceeded");
+        }
+        copy(stage, address, BLOCK * STRIDE, "sprites")?;
+        count += 1;
+        Ok(())
+    };
+    if let Some(last) = prior {
+        for address in blocks(last) {
+            let relative = address
+                .checked_sub(manager + POOL)
+                .ok_or("animation owner changed")?;
+            if !relative.is_multiple_of(BLOCK * STRIDE) || relative >= COUNT * STRIDE {
+                return Err("animation owner changed");
+            }
+            ensure(stage, address)?;
+        }
+    }
+    walk(stage, manager, |s, addr| ensure(s, addr))
 }
 
-pub(super) fn validate(stage: &impl GameMemory, manager: usize) -> Result<()> {
-    for list in [0x714, 0x71c, 0x734, 0x73c, FREE + 4] {
-        let mut node = word(stage, manager + list).ok_or("missing animation list")? as usize;
-        let mut remaining = if list == FREE + 4 { 128 } else { 2 * EDGE };
+fn walk<M: GameMemory>(
+    memory: &mut M,
+    manager: usize,
+    mut ensure: impl FnMut(&mut M, usize) -> Result<()>,
+) -> Result<()> {
+    let mut seen = [0u64; COUNT / 64];
+    for list in ACTIVE.into_iter().chain([FREE + 4]) {
+        let mut node = word(memory, manager + list).ok_or("missing animation list")? as usize;
+        let free = list == FREE + 4;
+        let link = if free { 0x634 } else { 0x50c };
+        let mut remaining = if free { RESERVE } else { BLOCK * MAX_BLOCKS };
         while node != 0 && remaining > 0 {
-            let relative = node
-                .checked_sub(manager + POOL)
-                .ok_or("animation address underflow")?;
-            let index = relative / STRIDE;
-            if index >= COUNT || (EDGE..COUNT - EDGE).contains(&index) {
-                return Err("animation outside captured pool");
-            }
-            let slot = word(stage, node).ok_or("animation outside captured pool")? as usize;
-            let offset = slot
-                .checked_sub(manager + POOL)
-                .ok_or("bad animation address")?;
-            if !offset.is_multiple_of(STRIDE)
-                || offset / STRIDE >= COUNT
-                || node != slot + if list == FREE + 4 { 0x634 } else { 0x50c }
-            {
+            let index = index_of(manager, node, link)?;
+            mark(&mut seen, index)?;
+            ensure(memory, block_address(manager, index))?;
+            if word(memory, node) != Some((node - link) as u32) {
                 return Err("inconsistent animation link");
             }
-            node = word(stage, node + 4).ok_or("missing animation link")? as usize;
+            node = word(memory, node + 4).ok_or("missing animation link")? as usize;
             remaining -= 1;
         }
-        if (list == FREE + 4 && remaining > 0) || (list != FREE + 4 && node != 0) {
+        if (free && remaining > 0) || (!free && node != 0) {
             return Err("invalid animation population");
         }
     }
     Ok(())
+}
+
+fn covered(stage: &Stage, address: usize) -> Result<()> {
+    match stage.regions.get(&address) {
+        Some(r) if r.kind == Kind::Core("sprites") && r.len == BLOCK * STRIDE => Ok(()),
+        _ => Err("prediction left captured animation groups"),
+    }
+}
+
+pub(super) fn validate(memory: &impl GameMemory, manager: usize, stage: &Stage) -> Result<()> {
+    // The reader remains read-only. The mutable argument lets capture fill
+    // its snapshot incrementally while using the same list checks.
+    struct Reader<'a, T>(&'a T);
+    impl<T: GameMemory> GameMemory for Reader<'_, T> {
+        fn read(&self, address: usize, data: &mut [u8]) -> bool {
+            self.0.read(address, data)
+        }
+    }
+    walk(&mut Reader(memory), manager, |_, addr| covered(stage, addr))
+}
+
+// v1.10c 0x4a70 uses repeated single-precision operations. Taking a
+// remainder changes the low bits. The loop exits after at most 34 turns.
+fn local_angle(mut angle: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    if angle > PI {
+        for _ in 0..34 {
+            angle -= TAU;
+            if angle <= PI {
+                break;
+            }
+        }
+    } else if angle < -PI {
+        for _ in 0..34 {
+            angle += TAU;
+            if angle >= -PI {
+                break;
+            }
+        }
+    }
+    angle
+}
+
+// The dispatch at 0xc50f0 checks visibility, layer state and both alpha
+// bytes. Only the child transform paths 0xc7460, 0xc8210 and 0xc8780
+// write local angles back. Do not dereference the parent pointer.
+fn wraps_child(slot: &[u8]) -> bool {
+    let flags = u32_at(slot, 0x4bc);
+    slot[0x4b4] != 0
+        && slot[0x4b5] != 0
+        && u32_at(slot, 0x578) == 0
+        && (slot[0x4af] != 0 || slot[0x4b3] != 0)
+        && u32_at(slot, 0x564) != 0
+        && flags & 0x100 == 0
+        && match slot[0x4b7] {
+            1 | 3 | 4 | 6 => true,
+            5 | 7 => flags & 0x400000 == 0,
+            _ => false,
+        }
+}
+
+// Use the update lists, never last frame's scratch draw list. Addresses
+// passed to the callback are derived from checked pool indices only.
+pub(super) fn rotations(
+    memory: &impl GameMemory,
+    manager: usize,
+    checkpoint: &Stage,
+    mut apply: impl FnMut(usize, u32),
+) -> Result<usize> {
+    let pool = manager.checked_add(POOL).ok_or("animation base overflow")?;
+    let mut seen = [0u64; COUNT / 64];
+    let mut slot = [0u8; 0x57c];
+    let mut writes = 0;
+    for list in ACTIVE {
+        let mut node = word(memory, manager + list).ok_or("missing active list")? as usize;
+        while node != 0 {
+            let index = index_of(manager, node, 0x50c)?;
+            mark(&mut seen, index)?;
+            covered(checkpoint, block_address(manager, index))?;
+            let address = pool + index * STRIDE;
+            if !memory.read(address, &mut slot) || u32_at(&slot, 0x50c) != address {
+                return Err("invalid or duplicate active sprite");
+            }
+            node = u32_at(&slot, 0x510);
+            if !wraps_child(&slot) {
+                continue;
+            }
+            for axis in [0x3c, 0x40, 0x44] {
+                let value = u32_at(&slot, axis) as u32;
+                let wrapped = local_angle(f32::from_bits(value)).to_bits();
+                if value != wrapped {
+                    apply(address + axis, wrapped);
+                    writes += 1;
+                }
+            }
+        }
+    }
+    Ok(writes)
 }
 
 // 0xec10d allocates one embedded animation per stage quad. The
@@ -107,6 +272,81 @@ pub(super) fn background(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn child_angles_match_live_failed_words_bit_for_bit() {
+        for (before, expected) in [
+            (0xc200ce38, 0xbf4913b0),
+            (0x4280ce38, 0x3fc913f8),
+            (0xc22c00a8, 0x3f7b4df0),
+            (0x42ac00a8, 0xbffb4df8),
+            (0x42afedf8, 0x39410000),
+            (0xc22fedf8, 0xb8c20000),
+            (0xc2185e18, 0xbec919a0),
+            (0x42985e18, 0x3f491a30),
+            (0xc21c4b68, 0xbfaff078),
+            (0x429c4b68, 0x402ff07a),
+        ] {
+            assert_eq!(local_angle(f32::from_bits(before)).to_bits(), expected);
+        }
+        for angle in [0., -0., std::f32::consts::PI, -std::f32::consts::PI] {
+            assert_eq!(local_angle(angle).to_bits(), angle.to_bits());
+        }
+        assert!(local_angle(300.) > std::f32::consts::PI);
+    }
+
+    #[test]
+    fn only_visible_linked_children_change_and_cycles_fail() {
+        let manager: usize = 0x10000;
+        let address = manager + POOL + (COUNT - BLOCK) * STRIDE;
+        let mut data = vec![0u8; BLOCK * STRIDE];
+        data[0x50c..0x510].copy_from_slice(&address.to_le_bytes());
+        data[0x564] = 1;
+        data[0x4af] = 255;
+        data[0x4b4] = 1;
+        data[0x4b5] = 1;
+        data[0x4b7] = 5;
+        data[0x44..0x48].copy_from_slice(&0xc2185e18u32.to_le_bytes());
+        assert!(wraps_child(&data));
+        for (offset, value) in [
+            (0x4af, 0),
+            (0x4b4, 0),
+            (0x4b5, 0),
+            (0x4b7, 0),
+            (0x4bd, 1),
+            (0x4be, 0x40),
+            (0x564, 0),
+            (0x578, 1),
+        ] {
+            let mut excluded = data.clone();
+            excluded[offset] = value;
+            assert!(!wraps_child(&excluded));
+        }
+        for cycle in [true, false] {
+            let mut stage = Stage::empty(Round {
+                frame: 1,
+                address: 1,
+                inputs: [0; 2],
+                flags: layout::ROUND_ACTIVE,
+            });
+            let mut heads = [0; 0x40];
+            let node = address + 0x50c;
+            heads[0x28..0x2c].copy_from_slice(&node.to_le_bytes());
+            data[0x510..0x514].copy_from_slice(&(if cycle { node } else { 0 }).to_le_bytes());
+            stage
+                .insert(None, manager + 0x714, Kind::Core("sprite_lists"), &heads)
+                .unwrap();
+            stage
+                .insert(None, address, Kind::Core("sprites"), &data)
+                .unwrap();
+            let mut changed = Vec::new();
+            let result = rotations(&stage, manager, &stage, |addr, value| {
+                changed.push((addr, value))
+            });
+            assert_eq!(changed, vec![(address + 0x44, 0xbec919a0)]);
+            assert_eq!(result.is_err(), cycle);
+        }
+    }
+
     #[test]
     fn background_animation_capture_requires_exact_array_extent() {
         let count = 2;
@@ -155,6 +395,81 @@ mod tests {
         background(&mut stage, None, &memory, 0x1000, &live, &mut scratch).unwrap();
         assert_eq!(word(&stage, addr.addr() + size - 4), Some(0x52525252));
     }
+    #[test]
+    fn active_and_free_slots_can_cross_the_old_cutoff() {
+        let manager = 0x10000;
+        let pool = manager + POOL;
+        let mut scratch = vec![0; BLOCK * STRIDE];
+        let round = Round {
+            frame: 1,
+            address: 1,
+            inputs: [0; 2],
+            flags: layout::ROUND_ACTIVE,
+        };
+        // Simulate an old menu sprite in the middle of the pool plus the
+        // two neighboring groups straddling the observed high-end cutoff.
+        let mut memory = Stage::empty(round);
+        let mut heads = [0; 0x40];
+        let put = |data: &mut [u8], index: usize, value: usize| {
+            data[index..index + 4].copy_from_slice(&value.to_le_bytes())
+        };
+        let first = COUNT - 1024;
+        let middle = COUNT / 2;
+        put(&mut heads, 0, pool + middle * STRIDE + 0x50c);
+        memory
+            .insert(None, manager + 0x714, Kind::Core("sprite_lists"), &heads)
+            .unwrap();
+        let mut free = [0; 0x14];
+        put(&mut free, 4, pool + (first - 1) * STRIDE + 0x634);
+        memory
+            .insert(None, manager + FREE, Kind::Core("sprite_free"), &free)
+            .unwrap();
+        memory
+            .insert(
+                None,
+                manager + 0x8200f7c,
+                Kind::Core("sprite_serial"),
+                &[0; 4],
+            )
+            .unwrap();
+        for group in [middle, first - BLOCK, first] {
+            let mut bytes = vec![0u8; BLOCK * STRIDE];
+            if group == middle {
+                put(&mut bytes, 0x50c, pool + middle * STRIDE);
+                put(&mut bytes, 0x510, pool + (first + RESERVE) * STRIDE + 0x50c);
+            } else {
+                if group == first {
+                    put(
+                        &mut bytes,
+                        RESERVE * STRIDE + 0x50c,
+                        pool + (first + RESERVE) * STRIDE,
+                    );
+                }
+                for i in first - 1..first - 1 + RESERVE {
+                    if (group..group + BLOCK).contains(&i) {
+                        let offset = (i - group) * STRIDE + 0x634;
+                        put(&mut bytes, offset, pool + i * STRIDE);
+                        put(&mut bytes, offset + 4, pool + (i + 1) * STRIDE + 0x634);
+                    }
+                }
+            }
+            memory
+                .insert(None, pool + group * STRIDE, Kind::Core("sprites"), &bytes)
+                .unwrap();
+        }
+        let mut stage = Stage::empty(round);
+        capture(&mut stage, None, &memory, manager, &mut scratch).unwrap();
+        assert_eq!(block_count(&stage), 3);
+        validate(&memory, manager, &stage).unwrap();
+        let mut next = Stage::empty(round);
+        capture(&mut next, Some(&stage), &memory, manager, &mut scratch).unwrap();
+        assert!(stage.same_roots(&next));
+        assert_eq!(next.fresh_bytes, 0);
+        stage.regions.remove(&(pool + middle * STRIDE));
+        assert!(!stage.same_roots(&next));
+        assert!(validate(&memory, manager, &stage).is_err());
+    }
+
     struct Pool {
         manager: usize,
         corrupt: bool,
@@ -170,7 +485,7 @@ mod tests {
                 POOL => {
                     put(0x50c, pool);
                     if self.corrupt {
-                        put(0x510, pool + STRIDE * EDGE + 0x50c);
+                        put(0x510, pool + STRIDE * COUNT + 0x50c);
                     }
                     for i in 1..=128 {
                         let node = STRIDE * i + 0x634;
@@ -186,7 +501,7 @@ mod tests {
     }
     #[test]
     fn reject_links_that_leave_the_captured_slots() {
-        let mut scratch = vec![0; EDGE * STRIDE];
+        let mut scratch = vec![0; BLOCK * STRIDE];
         for corrupt in [false, true] {
             let mem = Pool {
                 manager: 0x10000,

@@ -77,6 +77,8 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         "offline-projectiles" => Some(Mode::Projectiles),
         "offline-fire" => Some(Mode::Fire),
         "offline-depths" => Some(Mode::Depths),
+        "offline-dual" => Some(Mode::Dual),
+        "offline-angles" => Some(Mode::Angles),
         "offline-rng" => Some(Mode::Rng),
         _ => return false,
     };

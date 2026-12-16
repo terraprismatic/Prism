@@ -201,7 +201,7 @@ pub(crate) fn initialize() -> bool {
     CALLS.set(native).is_ok()
 }
 
-struct LocalMemory;
+pub(crate) struct LocalMemory;
 
 impl GameMemory for LocalMemory {
     fn read(&self, address: usize, bytes: &mut [u8]) -> bool {
@@ -368,6 +368,10 @@ fn observe_update(base: usize, app: usize, step: impl FnOnce() -> i32) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn prism_run_draw() -> i32 {
     let Some(native) = CALLS.get() else { return 0 };
+    #[cfg(feature = "offline-lab")]
+    if lab::MODE.get() == Some(&crate::stage::replay::Mode::Angles) {
+        crate::stage::replay::before_draw(&LocalMemory, native.base);
+    }
     DRAWS.fetch_add(1, Ordering::Relaxed);
     count(|activity| activity.draws += 1);
     // SAFETY: The original cdecl call has no arguments.

@@ -94,6 +94,8 @@ struct Run {
     generation: u64,
     tasks: Vec<Task>,
     births: VecDeque<Vec<u64>>,
+    first_wrap: Option<u32>,
+    searched: u32,
 }
 
 thread_local! {static RUN:RefCell<Run>=RefCell::default();}
@@ -106,6 +108,8 @@ pub(crate) enum Mode {
     Fire,
     Depths,
     Rng,
+    Angles,
+    Dual,
 }
 
 pub(crate) fn observe(
@@ -122,6 +126,13 @@ pub(crate) fn observe(
             run.history.clear();
             return;
         };
+        // Bound the wait even when every candidate checkpoint is rejected.
+        // Count live gameplay ticks across rounds, never menus or pauses.
+        run.searched += 1;
+        if run.searched > 1800 {
+            report(json!({"event":"replay_end","result":{"Err":"no eligible replay window in 1800 gameplay updates"}}));
+            std::process::exit(2);
+        }
         if let Err(reason) = run.sample(memory, base, registry, round, mode) {
             run.history.clear();
             if round.frame.is_multiple_of(30) {
@@ -129,6 +140,30 @@ pub(crate) fn observe(
             }
         }
     })
+}
+
+// Select a source window using the live, pre-draw state. No original
+// angles or sprite addresses are saved here or fed to the simulation.
+pub(crate) fn before_draw(memory: &impl GameMemory, base: usize) {
+    RUN.with_borrow_mut(|run| {
+        let Some(last) = run.history.latest() else {
+            return;
+        };
+        if run.first_wrap.is_some() {
+            return;
+        }
+        let manager = run.tasks[0].owner;
+        if word(memory, base + 0x1d19bc) == Some(manager as u32)
+            && animations::rotations(memory, manager, last, |_, _| {}).is_ok_and(|n| n > 0)
+        {
+            run.first_wrap = last.frame().checked_add(1);
+        }
+    })
+}
+
+struct TickTrace {
+    rng: Vec<(u32, usize, [u32; 4])>,
+    rotations: usize,
 }
 
 impl Run {
@@ -241,13 +276,14 @@ impl Run {
         let capture_us = capture_start.elapsed().as_micros() as u64;
         if round.frame.is_multiple_of(240) {
             report(
-                json!({"event":"replay_search","frame":round.frame,"capture_us":capture_us,"retained_frames":self.history.frames.len(),"enemies":stage.enemies,"bullets":stage.bullets}),
+                json!({"event":"replay_search","frame":round.frame,"sprite_groups":animations::block_count(&stage),"capture_us":capture_us,"inputs":round.inputs,"searched":self.searched,"first_wrap":self.first_wrap,"retained_frames":self.history.frames.len(),"enemies":stage.enemies,"bullets":stage.bullets}),
             );
         }
         let births = if let Some(previous) = prior {
             spawns::transition(previous, &stage, self.generation, &live)?
         } else {
             self.births.clear();
+            self.first_wrap = None;
             Vec::new()
         };
         self.generation = live.sequence();
@@ -259,12 +295,31 @@ impl Run {
         let spawn_count: usize = self.births.iter().skip(1).map(Vec::len).sum();
         if self.history.frames.len() != MAX_REWIND + 1
             || (mode == Mode::Spawn && spawn_count == 0)
+            || (matches!(mode, Mode::Angles | Mode::Dual) && spawn_count != 0)
             || spawn_count > 64
         {
             return Ok(());
         }
         let from = self.history.checkpoint(MAX_REWIND)?;
         let present = self.history.checkpoint(0)?;
+        if mode == Mode::Angles {
+            if self.first_wrap.is_some_and(|frame| frame <= from.frame()) {
+                self.first_wrap = None;
+            }
+            if self.first_wrap.is_none_or(|frame| frame > from.frame() + 4) {
+                return Ok(());
+            }
+        }
+        if mode == Mode::Dual
+            && (from.enemies.contains(&0)
+                || self
+                    .history
+                    .frames
+                    .iter()
+                    .any(|stage| stage.round.inputs != [0, 0]))
+        {
+            return Ok(());
+        }
         if mode == Mode::Rng {
             let initial = Round::rng(from, base).ok_or("missing initial RNG")?;
             if !self
@@ -319,17 +374,18 @@ impl Run {
             return Err("current bytes changed");
         }
         report(
-            json!({"event":"replay_begin","mode":format!("{mode:?}"),"spawns":spawn_count,"frame":round.frame,"from":from.frame(),"bytes":from.bytes,"enemies":from.enemies,"bullets":from.bullets,"inputs":self.history.frames.iter().map(|f|f.round.inputs).collect::<Vec<_>>()}),
+            json!({"event":"replay_begin","mode":format!("{mode:?}"),"spawns":spawn_count,"frame":round.frame,"from":from.frame(),"sprite_groups":animations::block_count(from),"bytes":from.bytes,"enemies":from.enemies,"bullets":from.bullets,"inputs":self.history.frames.iter().map(|f|f.round.inputs).collect::<Vec<_>>()}),
         );
         // SAFETY: Only version-checked globals and exact live allocations
         // captured at a serial update boundary can be written here.
         unsafe { install(from, present) };
         drop(live);
-        let depths: &[usize] = if matches!(mode, Mode::Depths | Mode::Rng) {
-            &[4, 5, 6, 7, 8]
-        } else {
-            &[MAX_REWIND]
-        };
+        let depths: &[usize] =
+            if matches!(mode, Mode::Depths | Mode::Rng | Mode::Angles | Mode::Dual) {
+                &[4, 5, 6, 7, 8]
+            } else {
+                &[MAX_REWIND]
+            };
         let result = depths.iter().enumerate().try_for_each(|(index, &depth)| {
             if index > 0 {
                 let live = registry.lock().map_err(|_| "registry unavailable")?;
@@ -349,7 +405,7 @@ impl Run {
                     restore_current(memory, from, &mut vec![])?;
                 }
             }
-            self.replay(memory, base, registry, depth)
+            self.replay(memory, base, registry, depth, mode)
         });
         report(json!({"event":"replay_end","result":result}));
         // This explicit lab mode cannot return a partially corrected stage
@@ -363,6 +419,7 @@ impl Run {
         base: usize,
         registry: &Mutex<Allocations>,
         depth: usize,
+        mode: Mode,
     ) -> Result<()> {
         let first = self.history.checkpoint(MAX_REWIND)?;
         let mut buffer = Vec::new();
@@ -380,14 +437,25 @@ impl Run {
         };
         let expected = positions(&|addr| word(present, addr));
         let mut predicted = poll.clone();
+        let wrong = if mode == Mode::Dual {
+            [0x81, 0x41]
+        } else {
+            [0x80, 0x40]
+        };
         for births in self.births.iter().skip(1).take(depth) {
-            predicted.advance([0x80, 0x40]);
+            predicted.advance(wrong);
             self.tick(base, registry, &predicted, births)?;
         }
         let actual = positions(&|addr| word(memory, addr));
+        let held = [layout::P1_INPUT, layout::P2_INPUT].map(|rva| word(memory, base + rva));
         report(
-            json!({"event":"prediction","depth":depth,"predicted_x":actual,"expected_x":expected}),
+            json!({"event":"prediction","depth":depth,"predicted_x":actual,"expected_x":expected,"predicted_inputs":held}),
         );
+        if mode == Mode::Dual
+            && (held != wrong.map(Some) || (0..2).any(|i| actual[i] == expected[i]))
+        {
+            return Err("dual prediction did not change both players");
+        }
         if actual.contains(&None) || actual == expected {
             return Err("no movement correction exercised");
         }
@@ -411,6 +479,7 @@ impl Run {
         }
         let mut poll = poll;
         let mut total = 0;
+        let mut rotations = 0;
         for (next, births) in self
             .history
             .frames
@@ -421,16 +490,20 @@ impl Run {
         {
             let start = Instant::now();
             poll.advance(next.round.inputs);
-            let rng_trace = self.tick(base, registry, &poll, births)?;
+            let trace = self.tick(base, registry, &poll, births)?;
             let micros = start.elapsed().as_micros() as u64;
             total += micros;
+            rotations += trace.rotations;
             let (diff, draw) = differences(memory, next, &mut buffer)?;
             report(
-                json!({"event":"replayed","frame":next.frame(),"us":micros,"differences":diff,"draw_words":draw,"rng_updates":rng_trace}),
+                json!({"event":"replayed","frame":next.frame(),"us":micros,"differences":diff,"draw_words":draw,"rng_updates":trace.rng,"rotations":trace.rotations}),
             );
             if !diff.is_empty() {
                 return Err("state diverged");
             }
+        }
+        if self.first_wrap.is_some() && rotations == 0 {
+            return Err("missing child rotation update");
         }
         report(
             json!({"event":"corrected","ticks":depth,"restored_bytes":restored_bytes,"restore_us":restore_us,"simulation_us":total,"corrected_x":positions(&|addr|word(memory,addr))}),
@@ -443,7 +516,7 @@ impl Run {
         registry: &Mutex<Allocations>,
         poll: &Poll,
         births: &[u64],
-    ) -> Result<Vec<(u32, usize, [u32; 4])>> {
+    ) -> Result<TickTrace> {
         spawns::begin(births)?;
         // Log the exact task where a random stream advances. A later pass
         // can consume a different number of values with identical inputs.
@@ -515,7 +588,25 @@ impl Run {
                 .write((f32::from_bits(clock.add(2).read()) + 1.).to_bits());
         }
         spawns::finish()?;
-        Ok(rng_trace)
+        let live = registry.lock().map_err(|_| "registry unavailable")?;
+        let manager = self.tasks[0].owner;
+        if live.sequence() != self.generation || live.size(manager) != Some(animations::LEN) {
+            return Err("animation owner changed");
+        }
+        let rotations = animations::rotations(
+            &crate::native::LocalMemory,
+            manager,
+            self.history.checkpoint(MAX_REWIND)?,
+            |address, value| {
+                // SAFETY: The registered animation manager remains locked and
+                // rotations only visits checked axes of linked pool slots.
+                unsafe { (address as *mut u32).write(value) };
+            },
+        )?;
+        Ok(TickTrace {
+            rng: rng_trace,
+            rotations,
+        })
     }
 }
 
@@ -529,7 +620,7 @@ fn check_prediction(
     if current.address != expected.round.address || current.frame != expected.frame() {
         return Err("prediction crossed a round boundary");
     }
-    animations::validate(memory, animation)?;
+    animations::validate(memory, animation, expected)?;
     for (&address, region) in &expected.regions {
         // Check intrusive list membership, generation and owner, including
         // all list heads even for empty lists. Input-dependent unlinking
@@ -640,9 +731,7 @@ fn render_word(kind: Kind, offset: usize) -> bool {
     }
     // The renderer builds a temporary sorted draw list at +0x51c
     // (0xcc65b). The update list at +0x50c and pool links stay strict.
-    if matches!(kind, Kind::Core("sprite_low" | "sprite_high"))
-        && (0x51c..0x52c).contains(&(offset % 0x64c))
-    {
+    if matches!(kind, Kind::Core("sprites")) && (0x51c..0x52c).contains(&(offset % 0x64c)) {
         return true;
     }
     matches!(
@@ -652,7 +741,7 @@ fn render_word(kind: Kind, offset: usize) -> bool {
 }
 fn sprite_offset(kind: Kind, offset: usize) -> Option<usize> {
     match kind {
-        Kind::Core("sprite_low" | "sprite_high") => Some(offset % 0x64c),
+        Kind::Core("sprites") => Some(offset % 0x64c),
         Kind::Core("background_sprites") => Some(offset % 0x634),
         Kind::Core("world_2") => offset.checked_sub(0xb0),
         Kind::Manager(_, 28) => offset.checked_sub(0x50),
@@ -723,10 +812,10 @@ mod tests {
         assert!(render_word(background, 0x3608));
         assert!(!render_word(background, 0x360c));
         assert!(!render_word(background, 0x35fc));
-        let anim = Kind::Core("sprite_high");
+        let anim = Kind::Core("sprites");
         assert!(render_word(anim, 0x68adc));
         assert!(render_word(anim, 0x6d560));
-        for offset in [0x3c, 0x4d8, 0x508, 0x50c, 0x634, 0x644, 0x648] {
+        for offset in [0x3c, 0x40, 0x44, 0x4d8, 0x508, 0x50c, 0x634, 0x644, 0x648] {
             assert!(!render_word(anim, 0x64c + offset));
         }
         let player = Kind::Manager(0, 28);
