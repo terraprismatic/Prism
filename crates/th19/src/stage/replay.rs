@@ -96,6 +96,7 @@ struct Run {
     births: VecDeque<Vec<u64>>,
     first_wrap: Option<u32>,
     searched: u32,
+    rotation_scratch: RefCell<Vec<u8>>,
 }
 
 thread_local! {static RUN:RefCell<Run>=RefCell::default();}
@@ -154,7 +155,14 @@ pub(crate) fn before_draw(memory: &impl GameMemory, base: usize) {
         }
         let manager = run.tasks[0].owner;
         if word(memory, base + 0x1d19bc) == Some(manager as u32)
-            && animations::rotations(memory, manager, last, |_, _| {}).is_ok_and(|n| n > 0)
+            && animations::rotations(
+                memory,
+                manager,
+                last,
+                &mut run.rotation_scratch.borrow_mut(),
+                |_, _| {},
+            )
+            .is_ok_and(|n| n > 0)
         {
             run.first_wrap = last.frame().checked_add(1);
         }
@@ -374,7 +382,7 @@ impl Run {
             return Err("current bytes changed");
         }
         report(
-            json!({"event":"replay_begin","mode":format!("{mode:?}"),"spawns":spawn_count,"frame":round.frame,"from":from.frame(),"sprite_groups":animations::block_count(from),"bytes":from.bytes,"enemies":from.enemies,"bullets":from.bullets,"inputs":self.history.frames.iter().map(|f|f.round.inputs).collect::<Vec<_>>()}),
+            json!({"event":"replay_begin","mode":format!("{mode:?}"),"spawns":spawn_count,"frame":round.frame,"from":from.frame(),"sprite_groups":animations::block_count(from),"effect_bytes":from.regions.values().filter(|r|r.kind==Kind::Core("background_effect")).map(|r|r.len).collect::<Vec<_>>(),"bytes":from.bytes,"enemies":from.enemies,"bullets":from.bullets,"inputs":self.history.frames.iter().map(|f|f.round.inputs).collect::<Vec<_>>()}),
         );
         // SAFETY: Only version-checked globals and exact live allocations
         // captured at a serial update boundary can be written here.
@@ -597,6 +605,7 @@ impl Run {
             &crate::native::LocalMemory,
             manager,
             self.history.checkpoint(MAX_REWIND)?,
+            &mut self.rotation_scratch.borrow_mut(),
             |address, value| {
                 // SAFETY: The registered animation manager remains locked and
                 // rotations only visits checked axes of linked pool slots.
@@ -625,6 +634,15 @@ fn check_prediction(
         // Check intrusive list membership, generation and owner, including
         // all list heads even for empty lists. Input-dependent unlinking
         // cannot be recovered from an allocation size check alone.
+        match region.kind {
+            Kind::Manager(_, 22) => {
+                animations::verify_effect_owners(memory, expected, address + 0x3c4, 8)?
+            }
+            Kind::Core("background_sprites") => {
+                animations::verify_effect_owners(memory, expected, address, region.len / 0x634)?
+            }
+            _ => {}
+        }
         let links: &[usize] = match region.kind {
             Kind::Enemy(..) => &[
                 ENEMY_NODE,

@@ -196,28 +196,50 @@ pub(super) fn rotations(
     memory: &impl GameMemory,
     manager: usize,
     checkpoint: &Stage,
+    scratch: &mut Vec<u8>,
     mut apply: impl FnMut(usize, u32),
 ) -> Result<usize> {
     let pool = manager.checked_add(POOL).ok_or("animation base overflow")?;
     let mut seen = [0u64; COUNT / 64];
-    let mut slot = [0u8; 0x57c];
+    // Read each referenced group once per tick. Windows validates the
+    // source range on each read. Reuse storage, never cached native bytes.
+    let mut offsets = [usize::MAX; COUNT / BLOCK];
+    let mut filled = 0;
     let mut writes = 0;
     for list in ACTIVE {
         let mut node = word(memory, manager + list).ok_or("missing active list")? as usize;
         while node != 0 {
             let index = index_of(manager, node, 0x50c)?;
             mark(&mut seen, index)?;
-            covered(checkpoint, block_address(manager, index))?;
-            let address = pool + index * STRIDE;
-            if !memory.read(address, &mut slot) || u32_at(&slot, 0x50c) != address {
-                return Err("invalid or duplicate active sprite");
+            let start = &mut offsets[index / BLOCK];
+            if *start == usize::MAX {
+                let address = block_address(manager, index);
+                covered(checkpoint, address)?;
+                let end = filled + BLOCK * STRIDE;
+                if end > MAX_BLOCKS * BLOCK * STRIDE {
+                    return Err("animation read budget exceeded");
+                }
+                if scratch.len() < end {
+                    scratch.resize(end, 0);
+                }
+                if !memory.read(address, &mut scratch[filled..end]) {
+                    return Err("unreadable active sprite group");
+                }
+                *start = filled;
+                filled = end;
             }
-            node = u32_at(&slot, 0x510);
-            if !wraps_child(&slot) {
+            let at = *start + (index % BLOCK) * STRIDE;
+            let slot = &scratch[at..at + STRIDE];
+            let address = pool + index * STRIDE;
+            if u32_at(slot, 0x50c) != address {
+                return Err("invalid active sprite");
+            }
+            node = u32_at(slot, 0x510);
+            if !wraps_child(slot) {
                 continue;
             }
             for axis in [0x3c, 0x40, 0x44] {
-                let value = u32_at(&slot, axis) as u32;
+                let value = u32_at(slot, axis) as u32;
                 let wrapped = local_angle(f32::from_bits(value)).to_bits();
                 if value != wrapped {
                     apply(address + axis, wrapped);
@@ -227,6 +249,57 @@ pub(super) fn rotations(
         }
     }
     Ok(writes)
+}
+
+// The update table at 0x196450 selects a native effect by +0x5f8.
+// Its mutable timer and particle history are a separate allocation at
+// +0x570. For example callback 7 checks (+0x408 % 4) before using RNG.
+const EFFECT_LENGTHS: [usize; 8] = [0, 0x1f10, 0x193c, 0x31c, 0x4b0, 0x108, 0xa24, 0x418];
+
+fn effects(
+    stage: &mut Stage,
+    prior: Option<&Stage>,
+    memory: &impl GameMemory,
+    sprites: impl Iterator<Item = usize>,
+    live: &Allocations,
+    scratch: &mut [u8],
+) -> Result<()> {
+    for sprite in sprites {
+        let ptr = word(stage, sprite + 0x570).ok_or("missing effect pointer")? as usize;
+        if ptr == 0 {
+            continue;
+        }
+        let callback = word(stage, sprite + 0x5f8).ok_or("missing effect callback")? as usize;
+        let size = word(stage, sprite + 0x574).ok_or("missing effect length")? as usize;
+        if size == 0 || EFFECT_LENGTHS.get(callback) != Some(&size) || live.size(ptr) != Some(size)
+        {
+            return Err("unverified background effect");
+        }
+        let bytes = scratch.get_mut(..size).ok_or("short effect scratch")?;
+        if !memory.read(ptr, bytes) {
+            return Err("unreadable background effect");
+        }
+        stage.insert(prior, ptr, Kind::Core("background_effect"), bytes)?;
+    }
+    Ok(())
+}
+
+pub(super) fn verify_effect_owners(
+    memory: &impl GameMemory,
+    expected: &Stage,
+    address: usize,
+    count: usize,
+) -> Result<()> {
+    for i in 0..count {
+        for field in [0x570, 0x574, 0x5f8] {
+            let at = address + i * 0x634 + field;
+            let original = word(expected, at).ok_or("missing original animation")?;
+            if word(memory, at) != Some(original) {
+                return Err("prediction changed background effect");
+            }
+        }
+    }
+    Ok(())
 }
 
 // 0xec10d allocates one embedded animation per stage quad. The
@@ -266,7 +339,10 @@ pub(super) fn background(
     if !memory.read(address, bytes) {
         return Err("unreadable background array");
     }
-    stage.insert(prior, address, Kind::Core("background_sprites"), bytes)
+    stage.insert(prior, address, Kind::Core("background_sprites"), bytes)?;
+    let quads = (0..count).map(|i| address + i * 0x634);
+    let overlay = (0..8).map(|i| owner + 0x3c4 + i * 0x634);
+    effects(stage, prior, memory, quads.chain(overlay), live, scratch)
 }
 
 #[cfg(test)]
@@ -339,7 +415,7 @@ mod tests {
                 .insert(None, address, Kind::Core("sprites"), &data)
                 .unwrap();
             let mut changed = Vec::new();
-            let result = rotations(&stage, manager, &stage, |addr, value| {
+            let result = rotations(&stage, manager, &stage, &mut Vec::new(), |addr, value| {
                 changed.push((addr, value))
             });
             assert_eq!(changed, vec![(address + 0x44, 0xbec919a0)]);
@@ -348,11 +424,61 @@ mod tests {
     }
 
     #[test]
+    fn background_effect_timer_requires_matching_owner_callback_and_live_size() {
+        let round = Round {
+            frame: 1,
+            address: 1,
+            inputs: [0; 2],
+            flags: layout::ROUND_ACTIVE,
+        };
+        let mut scratch = vec![0u8; 0x418];
+        let mut particles = vec![0u8; 0x418];
+        particles[0x408] = 3;
+        let ptr = particles.as_mut_ptr();
+        let mut live = Allocations::default();
+        // SAFETY: particles remains allocated throughout the test.
+        unsafe {
+            live.register(ptr, particles.len());
+        }
+        let mut memory = Stage::empty(round);
+        memory
+            .insert(None, ptr.addr(), Kind::Core("source"), &particles)
+            .unwrap();
+        let sprite = |callback: u32, len: u32| {
+            let mut stage = Stage::empty(round);
+            let mut data = vec![0; 0x634];
+            data[0x570..0x574].copy_from_slice(&ptr.addr().to_le_bytes());
+            data[0x574..0x578].copy_from_slice(&len.to_le_bytes());
+            data[0x5f8..0x5fc].copy_from_slice(&callback.to_le_bytes());
+            stage
+                .insert(None, 0x10000, Kind::Core("background_sprites"), &data)
+                .unwrap();
+            stage
+        };
+        let mut original = sprite(7, 0x418);
+        let load = |stage: &mut Stage, registry: &Allocations, temp: &mut [u8]| {
+            effects(stage, None, &memory, [0x10000].into_iter(), registry, temp)
+        };
+        load(&mut original, &live, &mut scratch).unwrap();
+        assert_eq!(word(&original, ptr.addr() + 0x408), Some(3));
+        verify_effect_owners(&original, &original, 0x10000, 1).unwrap();
+        for mut bad in [sprite(8, 0x418), sprite(6, 0x418), sprite(7, 0x414)] {
+            assert!(load(&mut bad, &live, &mut scratch).is_err());
+            assert!(verify_effect_owners(&bad, &original, 0x10000, 1).is_err());
+        }
+        live.remove(ptr);
+        assert!(load(&mut sprite(7, 0x418), &live, &mut scratch).is_err());
+    }
+
+    #[test]
     fn background_animation_capture_requires_exact_array_extent() {
         let count = 2;
         let size = count * 0x634;
         let mut live = Allocations::default();
         let mut data = vec![0x52u8; size];
+        for sprite in data.chunks_mut(0x634) {
+            sprite[0x570..0x574].fill(0);
+        }
         let addr = data.as_mut_ptr();
         let mut scratch = vec![0; size];
         let mut header = vec![0u8; 0x100];

@@ -28,7 +28,7 @@ unsafe extern "system" {
 }
 
 // The background uses the game's separate array-new and array-delete
-// calls. Track only this allocation, keeping the original allocator pair.
+// calls. Track stage and effect buffers, keeping the original allocator pair.
 const BG_ALLOCATE: usize = 0x7a4d0;
 const BG_FREE: usize = 0x7a4db;
 unsafe extern "C" fn allocate_background(len: usize) -> *mut c_void {
@@ -116,38 +116,23 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         }
     }
     if selected.is_some() {
-        for (rva, target, name, callback) in [
-            (
-                0xd7464,
-                BG_ALLOCATE,
-                "stage_data_allocate",
-                allocate_background as *const (),
-            ),
-            (
-                0xd74c9,
-                BG_FREE,
-                "stage_data_release",
-                free_background as *const (),
-            ),
-            (
-                0xed061,
-                BG_FREE,
-                "stage_data_free",
-                free_background as *const (),
-            ),
-            (
-                0xec135,
-                BG_ALLOCATE,
-                "background_allocate",
-                allocate_background as *const (),
-            ),
-            (
-                0xecf93,
-                BG_FREE,
-                "background_free",
-                free_background as *const (),
-            ),
-        ] {
+        let alloc = |rva, name| (rva, BG_ALLOCATE, name, allocate_background as *const ());
+        let free = |rva, name| (rva, BG_FREE, name, free_background as *const ());
+        let effects = [
+            0xd98bc, 0xda96d, 0xdab2d, 0xdb00c, 0xdb592, 0xdc04d, 0xdc54c, 0xca785,
+        ]
+        .map(|rva| alloc(rva, "effect_allocate"));
+        let buffers = [
+            free(0x68fc, "effect_free"),
+            free(0xecf00, "effect_free"),
+            free(0xca72a, "effect_free"),
+            alloc(0xd7464, "stage_data_allocate"),
+            free(0xd74c9, "stage_data_release"),
+            free(0xed061, "stage_data_free"),
+            alloc(0xec135, "background_allocate"),
+            free(0xecf93, "background_free"),
+        ];
+        for (rva, target, name, callback) in effects.into_iter().chain(buffers) {
             let mut instruction = [0xe8, 0, 0, 0, 0];
             instruction[1..].copy_from_slice(&((target as i32 - rva as i32 - 5).to_le_bytes()));
             sites.push((
