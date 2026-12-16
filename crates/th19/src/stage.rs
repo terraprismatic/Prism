@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
+#[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+pub(crate) mod replay;
 mod restore;
 pub(crate) mod trial;
 pub use restore::{Audit, Changes, StageImage};

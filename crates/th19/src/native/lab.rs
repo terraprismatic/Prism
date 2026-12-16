@@ -8,6 +8,8 @@ const STEAM: [u8; 28] = [
     0xa2, 0xbb, 0xb4, 0xff, 0x6c, 0x7e, 0xe5, 0xbd, 0x11, 0x26, 0xb5, 0x36, 0x41, 0x67, 0x62, 0xf2,
     0xbe, 0xa3, 0xb8, 0x3e, 0xbf, 0x35, 0x1f, 0x24, 0xcb, 0x66, 0xaf, 0x64,
 ];
+pub(super) static BULLETS: AtomicBool = AtomicBool::new(false);
+pub(super) static REPLAY: AtomicBool = AtomicBool::new(false);
 static VERIFIED: AtomicBool = AtomicBool::new(false);
 
 #[unsafe(no_mangle)]
@@ -34,9 +36,17 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
     let Ok(folder) = std::env::current_dir() else {
         return false;
     };
-    if !matches!(std::fs::read_to_string(folder.join("modules/prism-lab.txt")),Ok(s) if s.trim()=="offline-versus")
-    {
+    let Ok(mode) = std::fs::read_to_string(folder.join("modules/prism-lab.txt")) else {
         return false;
+    };
+    match mode.trim() {
+        "offline-versus" => (),
+        "offline-replay" => REPLAY.store(true, Ordering::Release),
+        "offline-projectiles" => {
+            BULLETS.store(true, Ordering::Release);
+            REPLAY.store(true, Ordering::Release);
+        }
+        _ => return false,
     }
     if CALLS.get().is_some() {
         return true;

@@ -47,6 +47,11 @@ use crate::stage::{
 #[cfg(feature = "offline-lab")]
 mod lab;
 
+#[cfg(feature = "offline-lab")]
+pub(crate) fn require_bullets() -> bool {
+    lab::BULLETS.load(Ordering::Acquire)
+}
+
 const MAX_FRAME_REPORTS: u32 = 120;
 static CALLS: OnceLock<NativeCalls> = OnceLock::new();
 static DRAWS: AtomicU32 = AtomicU32::new(0);
@@ -237,6 +242,13 @@ pub unsafe extern "thiscall" fn prism_run_update(app: *mut c_void) -> i32 {
 }
 
 fn observe_update(base: usize, app: usize, step: impl FnOnce() -> i32) -> i32 {
+    #[cfg(feature = "offline-lab")]
+    if lab::REPLAY.load(Ordering::Acquire) {
+        if let Some(registry) = TRACKED.get() {
+            crate::stage::replay::observe(&LocalMemory, base, registry);
+        }
+        return step();
+    }
     if SAMPLES.load(Ordering::Relaxed) >= MAX_FRAME_REPORTS {
         return step();
     }
