@@ -1,6 +1,6 @@
 //! Reuse enemy storage only when every intervening allocator event is
 //! accounted for by a newly linked, still-live enemy. Never repurpose a
-//! released address. This is exclusive to a terminal offline replay.
+//! released address. This is exclusive to offline replay tests.
 use super::*;
 use std::mem::MaybeUninit;
 

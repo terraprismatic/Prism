@@ -170,8 +170,29 @@ pub(crate) fn collect(
 
 pub(super) fn start(frames: &VecDeque<Stage>, live: &Allocations) -> Result<()> {
     STATE.with_borrow_mut(|s| {
+        if s.replaying {
+            return Err("nested retirement replay");
+        }
         s.verify(frames, live)?;
         s.replaying = true;
+        Ok(())
+    })
+}
+
+// Re-arm the *current* set instead of the one before the last simulated
+// tick. An enemy born on that tick must be watched on the next live one.
+pub(super) fn resume(frames: &VecDeque<Stage>, live: &Allocations) -> Result<()> {
+    STATE.with_borrow_mut(|s| {
+        if !s.replaying {
+            return Err("no replay to resume");
+        }
+        s.verify(frames, live)?;
+        let present = frames.back().ok_or("missing live checkpoint")?;
+        if s.held.keys().any(|addr| present.regions.contains_key(addr)) {
+            return Err("retired enemy still linked at resume");
+        }
+        s.watch(present, live)?;
+        s.replaying = false;
         Ok(())
     })
 }
@@ -237,6 +258,10 @@ mod tests {
             assert!(bytes.iter().all(|&v| v == 42));
         }
         assert!(collect(&mut live, None).is_err());
+        let frames = VecDeque::from([first, last]);
+        resume(&frames, &live).unwrap();
+        assert!(resume(&frames, &live).is_err());
+        assert_eq!(collect(&mut live, None), Ok(vec![ptr.addr()]));
     }
 
     #[test]

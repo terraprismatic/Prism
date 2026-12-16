@@ -57,6 +57,10 @@ fn track_births() -> bool {
 const MAX_FRAME_REPORTS: u32 = 120;
 static CALLS: OnceLock<NativeCalls> = OnceLock::new();
 static DRAWS: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "offline-lab")]
+pub(crate) fn draw_count() -> u32 {
+    DRAWS.load(Ordering::Relaxed)
+}
 static SAMPLES: AtomicU32 = AtomicU32::new(0);
 static TRACKED: OnceLock<Mutex<Allocations>> = OnceLock::new();
 

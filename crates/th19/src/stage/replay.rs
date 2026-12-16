@@ -1,5 +1,5 @@
-//! One-shot, offline native determinism test. The game exits after the first
-//! native rewind. Effects outside the simulation (e.g. audio) aren't restored.
+//! Offline native determinism tests. Only the bounded loop can resume after
+//! a verified correction. Effects outside the simulation may be duplicated.
 use super::*;
 use crate::input::Poll;
 use crate::probe::report;
@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::sync::Mutex;
 use trial::Allocations;
 mod animations;
+mod loop_test;
 pub(crate) mod retire;
 pub(crate) mod spawns;
 
@@ -91,6 +92,7 @@ fn schedule(memory: &impl GameMemory, base: usize, registry: &Allocations) -> Re
 
 #[derive(Default)]
 struct Run {
+    progress: loop_test::Progress,
     history: History,
     generation: u64,
     tasks: Vec<Task>,
@@ -115,6 +117,7 @@ pub(crate) enum Mode {
     Dual,
     Retire,
     Mixed,
+    Loop,
     Remote,
     Hit,
     Life,
@@ -122,7 +125,10 @@ pub(crate) enum Mode {
 
 impl Mode {
     pub(crate) fn holds_enemies(self) -> bool {
-        matches!(self, Self::Retire | Self::Mixed | Self::Hit | Self::Life)
+        matches!(
+            self,
+            Self::Retire | Self::Mixed | Self::Hit | Self::Life | Self::Loop
+        )
     }
 }
 
@@ -173,7 +179,20 @@ pub(crate) fn observe(
         let Ok(mut run) = cell.try_borrow_mut() else {
             return;
         };
-        let Some(round) = Round::human_versus(memory, base).filter(|r| r.frame >= 420) else {
+        let round = Round::human_versus(memory, base).filter(|r| r.frame >= 420);
+        if mode == Mode::Loop {
+            match run.progress.advance(round, crate::native::draw_count()) {
+                Err(reason) => end(Err(reason)),
+                Ok(Some(event)) => {
+                    report(event);
+                    if run.progress.done() {
+                        end(Ok(()));
+                    }
+                }
+                Ok(None) => {}
+            }
+        }
+        let Some(round) = round else {
             if mode.holds_enemies() {
                 crate::native::discard_retired(registry);
             }
@@ -208,6 +227,11 @@ pub(crate) fn observe(
             }
         }
     })
+}
+
+fn end(result: Result<()>) -> ! {
+    report(json!({"event":"replay_end","result":result}));
+    std::process::exit(if result.is_ok() { 0 } else { 1 });
 }
 
 // Select a source window using the live, pre-draw state. No original
@@ -377,6 +401,18 @@ impl Run {
         };
         self.generation = live.sequence();
         self.history.push(stage);
+        let rewind = if mode == Mode::Loop {
+            self.progress.depth()
+        } else {
+            MAX_REWIND
+        };
+        self.births.push_back(births);
+        while self.history.frames.len() > rewind + 1 {
+            self.history.frames.pop_front();
+        }
+        while self.births.len() > self.history.frames.len() {
+            self.births.pop_front();
+        }
         if mode.holds_enemies() {
             let expired = retire::collect(&mut live, Some(&self.history.frames))?;
             self.generation = live.sequence();
@@ -384,12 +420,9 @@ impl Run {
             // actors. No retained snapshot can reach them after this push.
             unsafe { crate::native::release_retired(expired) };
         }
-        self.births.push_back(births);
-        if self.births.len() > MAX_REWIND + 1 {
-            self.births.pop_front();
-        }
         let spawn_count: usize = self.births.iter().skip(1).map(Vec::len).sum();
-        if self.history.frames.len() != MAX_REWIND + 1
+        if self.history.frames.len() != rewind + 1
+            || (mode == Mode::Loop && !self.progress.ready(round.frame))
             || (matches!(mode, Mode::Spawn | Mode::Mixed) && spawn_count == 0)
             || (matches!(
                 mode,
@@ -399,7 +432,7 @@ impl Run {
         {
             return Ok(());
         }
-        let from = self.history.checkpoint(MAX_REWIND)?;
+        let from = self.history.checkpoint(rewind)?;
         let present = self.history.checkpoint(0)?;
         let mut removals = Vec::new();
         if mode.holds_enemies() {
@@ -419,11 +452,23 @@ impl Run {
             }
         }
         let mut combat = Vec::new();
-        if matches!(mode, Mode::Hit | Mode::Life) {
+        if matches!(mode, Mode::Hit | Mode::Life | Mode::Loop) {
             for sample in &self.history.frames {
                 combat.push(Combat::read(sample, base)?);
             }
-            if !combat.windows(2).take(4).any(|w| w[0].event(w[1], mode)) {
+            if mode == Mode::Loop {
+                // Predict only P2 moving left. Avoid windows where P2 is
+                // immobilised or already moving in the predicted direction.
+                if combat.iter().any(|c| c.state[1] != 1)
+                    || self
+                        .history
+                        .frames
+                        .iter()
+                        .any(|s| s.round.inputs[1] & 0xc0 != 0)
+                {
+                    return Ok(());
+                }
+            } else if !combat.windows(2).take(4).any(|w| w[0].event(w[1], mode)) {
                 return Ok(());
             }
         }
@@ -540,7 +585,9 @@ impl Run {
             unsafe { install(from, present) };
         }
         drop(live);
-        let depths: &[usize] = if matches!(
+        let depths: &[usize] = if mode == Mode::Loop {
+            std::slice::from_ref(&rewind)
+        } else if matches!(
             mode,
             Mode::Depths
                 | Mode::Rng
@@ -577,10 +624,48 @@ impl Run {
             }
             self.replay(memory, base, registry, depth, mode)
         });
-        report(json!({"event":"replay_end","result":result}));
-        // This explicit lab mode cannot return a partially corrected stage
-        // or duplicated presentation events to a playable game.
-        std::process::exit(if result.is_ok() { 0 } else { 1 });
+        if mode != Mode::Loop || result.is_err() {
+            end(result);
+        }
+        // Never propagate errors to the preflight skip path after a write.
+        if let Err(reason) = self
+            .resume(memory, base, registry, present)
+            .and_then(|()| self.progress.arm(round, crate::native::draw_count()))
+        {
+            end(Err(reason));
+        }
+        Ok(())
+    }
+
+    fn resume(
+        &self,
+        memory: &impl GameMemory,
+        base: usize,
+        registry: &Mutex<Allocations>,
+        present: &Stage,
+    ) -> Result<()> {
+        let live = registry.lock().map_err(|_| "registry unavailable")?;
+        if live.sequence() != self.generation || schedule(memory, base, &live)? != self.tasks {
+            return Err("stage changed before resume");
+        }
+        check_prediction(memory, base, present, self.tasks[0].owner)?;
+        // Every replayed tick has already passed the simulation comparison.
+        // The original renderer's scratch values are only valid for this
+        // exact verified timeline. Reject any new simulation difference.
+        let mut scratch = Vec::new();
+        let (diff, _, _) = differences(memory, present, &mut scratch)?;
+        if !diff.is_empty() {
+            return Err("state changed before resume");
+        }
+        // SAFETY: Still on the update thread with ownership locked, and only
+        // render data differs. Verify *all* bytes before releasing the lock.
+        unsafe {
+            restore_current(memory, present, &mut scratch)?;
+        }
+        if differences(memory, present, &mut scratch)? != (vec![], 0, 0) {
+            return Err("incomplete renderer restoration");
+        }
+        retire::resume(&self.history.frames, &live)
     }
 
     fn replay(
@@ -591,7 +676,7 @@ impl Run {
         depth: usize,
         mode: Mode,
     ) -> Result<()> {
-        let first = self.history.checkpoint(MAX_REWIND)?;
+        let first = self.history.frames.front().ok_or("missing initial frame")?;
         let mut buffer = Vec::new();
         if differences(memory, first, &mut buffer)? != (vec![], 0, 0) {
             return Err("restore mismatch");
@@ -599,7 +684,11 @@ impl Run {
         let poll = capture(first, base, first.round, self.tasks[1].owner)
             .and_then(|s| s.poll())
             .ok_or("invalid restored poll")?;
-        let present = self.history.checkpoint(MAX_REWIND - depth)?;
+        let present = self
+            .history
+            .frames
+            .get(depth)
+            .ok_or("missing target frame")?;
         let players = [layout::P1_ROOT, layout::P2_ROOT]
             .map(|offset| word(first, base + offset).unwrap() as usize);
         let positions = |data: &dyn Fn(usize) -> Option<u32>| {
@@ -618,7 +707,7 @@ impl Run {
             let inputs = self.history.frames[index + 1].round.inputs;
             let words = match mode {
                 Mode::Remote => [first.round.inputs[0], inputs[1]],
-                Mode::Retire | Mode::Mixed => [inputs[0], 0x40],
+                Mode::Retire | Mode::Mixed | Mode::Loop => [inputs[0], 0x40],
                 _ => wrong,
             };
             predicted_words.push(words);
@@ -632,7 +721,7 @@ impl Run {
         report(
             json!({"event":"prediction","combat":Combat::read(memory,base).ok(),"predicted_words":predicted_words,"removed":predicted_removals,"depth":depth,"predicted_x":actual,"expected_x":expected,"predicted_inputs":held}),
         );
-        if matches!(mode, Mode::Remote | Mode::Retire | Mode::Mixed) {
+        if matches!(mode, Mode::Remote | Mode::Retire | Mode::Mixed | Mode::Loop) {
             let remote = usize::from(mode != Mode::Remote);
             if actual[remote] == expected[remote] || actual[1 - remote] != expected[1 - remote] {
                 return Err("one-sided correction did not isolate the remote player");
@@ -684,7 +773,9 @@ impl Run {
             rotations += trace.rotations;
             let (diff, draw, visibility) = differences(memory, next, &mut buffer)?;
             let combat = Combat::read(memory, base).ok();
-            if matches!(mode, Mode::Hit | Mode::Life) && combat != Some(Combat::read(next, base)?) {
+            if matches!(mode, Mode::Hit | Mode::Life | Mode::Loop)
+                && combat != Some(Combat::read(next, base)?)
+            {
                 report(json!({"event":"combat_mismatch","frame":next.frame(),"actual":combat}));
                 return Err("incorrect hit or life state");
             }
@@ -816,7 +907,7 @@ impl Run {
         let rotations = animations::rotations(
             &crate::native::LocalMemory,
             manager,
-            self.history.checkpoint(MAX_REWIND)?,
+            self.history.frames.front().ok_or("missing initial frame")?,
             &mut self.rotation_scratch.borrow_mut(),
             |address, value| {
                 // SAFETY: The registered animation manager remains locked and
