@@ -96,6 +96,7 @@ struct Run {
     tasks: Vec<Task>,
     births: VecDeque<Vec<u64>>,
     first_wrap: Option<u32>,
+    last_combat: Option<Combat>,
     searched: u32,
     rotation_scratch: RefCell<Vec<u8>>,
 }
@@ -113,6 +114,7 @@ pub(crate) enum Mode {
     Angles,
     Dual,
     Retire,
+    Mixed,
     Remote,
     Hit,
     Life,
@@ -120,7 +122,7 @@ pub(crate) enum Mode {
 
 impl Mode {
     pub(crate) fn holds_enemies(self) -> bool {
-        matches!(self, Self::Retire | Self::Hit | Self::Life)
+        matches!(self, Self::Retire | Self::Mixed | Self::Hit | Self::Life)
     }
 }
 
@@ -176,21 +178,32 @@ pub(crate) fn observe(
                 crate::native::discard_retired(registry);
             }
             run.history.clear();
+            run.last_combat = None;
             return;
         };
         // Bound the wait even when every candidate checkpoint is rejected.
         // Count live gameplay ticks across rounds, never menus or pauses.
         run.searched += 1;
-        if run.searched > 1800 {
-            report(json!({"event":"replay_end","result":{"Err":"no eligible replay window in 1800 gameplay updates"}}));
+        let limit = if mode == Mode::Life { 3600 } else { 1800 };
+        if run.searched > limit {
+            report(json!({"event":"replay_end","result":{"Err":format!("no eligible replay window in {limit} gameplay updates")}}));
             std::process::exit(2);
+        }
+        // Observe even when ownership checks will reject this checkpoint.
+        // Only the complete captured history can qualify a replay below.
+        if matches!(mode, Mode::Hit | Mode::Life) {
+            let combat = Combat::read(memory, base).ok();
+            if combat != run.last_combat {
+                report(json!({"event":"combat_observed","frame":round.frame,"combat":combat}));
+                run.last_combat = combat;
+            }
         }
         if let Err(reason) = run.sample(memory, base, registry, round, mode) {
             if mode.holds_enemies() {
                 crate::native::discard_retired(registry);
             }
             run.history.clear();
-            if round.frame.is_multiple_of(30) {
+            if matches!(mode, Mode::Hit | Mode::Life) || round.frame.is_multiple_of(30) {
                 report(json!({"event":"replay_skipped","frame":round.frame,"reason":reason}));
             }
         }
@@ -343,15 +356,17 @@ impl Run {
             );
         }
         let births = if let Some(previous) = prior {
+            let serials = spawns::transition(
+                previous,
+                &stage,
+                self.generation,
+                &live,
+                mode.holds_enemies(),
+            )?;
             if mode.holds_enemies() {
-                if live.sequence() != self.generation {
-                    return Err("unrelated allocation during retirement window");
-                }
                 retire::capture(Some(previous), &stage, &live)?;
-                Vec::new()
-            } else {
-                spawns::transition(previous, &stage, self.generation, &live)?
             }
+            serials
         } else {
             if mode.holds_enemies() {
                 retire::capture(None, &stage, &live)?;
@@ -363,7 +378,7 @@ impl Run {
         self.generation = live.sequence();
         self.history.push(stage);
         if mode.holds_enemies() {
-            let expired = retire::collect(&mut live, self.history.frames.front())?;
+            let expired = retire::collect(&mut live, Some(&self.history.frames))?;
             self.generation = live.sequence();
             // SAFETY: The game has already unlinked and destroyed these
             // actors. No retained snapshot can reach them after this push.
@@ -375,8 +390,11 @@ impl Run {
         }
         let spawn_count: usize = self.births.iter().skip(1).map(Vec::len).sum();
         if self.history.frames.len() != MAX_REWIND + 1
-            || (mode == Mode::Spawn && spawn_count == 0)
-            || (matches!(mode, Mode::Angles | Mode::Dual | Mode::Remote) && spawn_count != 0)
+            || (matches!(mode, Mode::Spawn | Mode::Mixed) && spawn_count == 0)
+            || (matches!(
+                mode,
+                Mode::Angles | Mode::Dual | Mode::Remote | Mode::Retire
+            ) && spawn_count != 0)
             || spawn_count > 64
         {
             return Ok(());
@@ -394,6 +412,9 @@ impl Run {
                 removals.push(retire::removed(a, b)?.len());
             }
             if mode == Mode::Retire && !removals[..4].iter().any(|&n| n != 0) {
+                return Ok(());
+            }
+            if mode == Mode::Mixed && !removals.iter().any(|&n| n != 0) {
                 return Ok(());
             }
         }
@@ -490,15 +511,21 @@ impl Run {
                 return Err("input replay preflight failed");
             }
         }
-        if differences(memory, present, &mut vec![])? != (vec![], 0) {
+        if differences(memory, present, &mut vec![])? != (vec![], 0, 0) {
             return Err("current bytes changed");
         }
         if mode.holds_enemies() {
-            retire::start(from, present, &live)?;
+            retire::start(&self.history.frames, &live)?;
         }
-        report(
-            json!({"combat":combat,"removals":removals,"event":"replay_begin","mode":format!("{mode:?}"),"spawns":spawn_count,"frame":round.frame,"from":from.frame(),"sprite_groups":animations::block_count(from),"effect_bytes":from.regions.values().filter(|r|r.kind==Kind::Core("background_effect")).map(|r|r.len).collect::<Vec<_>>(),"bytes":from.bytes,"enemies":from.enemies,"bullets":from.bullets,"inputs":self.history.frames.iter().map(|f|f.round.inputs).collect::<Vec<_>>()}),
-        );
+        report(json!({
+            "event":"replay_begin", "mode":format!("{mode:?}"),
+            "combat":combat, "removals":removals, "spawns":spawn_count,
+            "births":self.births.iter().skip(1).map(Vec::len).collect::<Vec<_>>(),
+            "frame":round.frame, "from":from.frame(), "sprite_groups":animations::block_count(from),
+            "effect_bytes":from.regions.values().filter(|r|r.kind==Kind::Core("background_effect")).map(|r|r.len).collect::<Vec<_>>(),
+            "bytes":from.bytes, "enemies":from.enemies, "bullets":from.bullets,
+            "inputs":self.history.frames.iter().map(|f|f.round.inputs).collect::<Vec<_>>()
+        }));
         // SAFETY: Only version-checked globals and exact live allocations
         // captured at a serial update boundary can be written here.
         if mode.holds_enemies() {
@@ -520,6 +547,7 @@ impl Run {
                 | Mode::Angles
                 | Mode::Dual
                 | Mode::Retire
+                | Mode::Mixed
                 | Mode::Remote
                 | Mode::Hit
                 | Mode::Life
@@ -565,7 +593,7 @@ impl Run {
     ) -> Result<()> {
         let first = self.history.checkpoint(MAX_REWIND)?;
         let mut buffer = Vec::new();
-        if differences(memory, first, &mut buffer)? != (vec![], 0) {
+        if differences(memory, first, &mut buffer)? != (vec![], 0, 0) {
             return Err("restore mismatch");
         }
         let poll = capture(first, base, first.round, self.tasks[1].owner)
@@ -590,7 +618,7 @@ impl Run {
             let inputs = self.history.frames[index + 1].round.inputs;
             let words = match mode {
                 Mode::Remote => [first.round.inputs[0], inputs[1]],
-                Mode::Retire => [inputs[0], 0x40],
+                Mode::Retire | Mode::Mixed => [inputs[0], 0x40],
                 _ => wrong,
             };
             predicted_words.push(words);
@@ -604,8 +632,8 @@ impl Run {
         report(
             json!({"event":"prediction","combat":Combat::read(memory,base).ok(),"predicted_words":predicted_words,"removed":predicted_removals,"depth":depth,"predicted_x":actual,"expected_x":expected,"predicted_inputs":held}),
         );
-        if matches!(mode, Mode::Remote | Mode::Retire) {
-            let remote = usize::from(mode == Mode::Retire);
+        if matches!(mode, Mode::Remote | Mode::Retire | Mode::Mixed) {
+            let remote = usize::from(mode != Mode::Remote);
             if actual[remote] == expected[remote] || actual[1 - remote] != expected[1 - remote] {
                 return Err("one-sided correction did not isolate the remote player");
             }
@@ -633,7 +661,7 @@ impl Run {
         let restored_bytes = unsafe { restore_current(memory, first, &mut buffer)? };
         let restore_us = start.elapsed().as_micros() as u64;
         drop(live);
-        if differences(memory, first, &mut buffer)? != (vec![], 0) {
+        if differences(memory, first, &mut buffer)? != (vec![], 0, 0) {
             return Err("prediction rewind mismatch");
         }
         let mut poll = poll;
@@ -654,14 +682,14 @@ impl Run {
             let micros = start.elapsed().as_micros() as u64;
             total += micros;
             rotations += trace.rotations;
-            let (diff, draw) = differences(memory, next, &mut buffer)?;
+            let (diff, draw, visibility) = differences(memory, next, &mut buffer)?;
             let combat = Combat::read(memory, base).ok();
             if matches!(mode, Mode::Hit | Mode::Life) && combat != Some(Combat::read(next, base)?) {
                 report(json!({"event":"combat_mismatch","frame":next.frame(),"actual":combat}));
                 return Err("incorrect hit or life state");
             }
             report(
-                json!({"event":"replayed","combat":combat,"removed":trace.removed,"frame":next.frame(),"us":micros,"differences":diff,"draw_words":draw,"rng_updates":trace.rng,"rotations":trace.rotations}),
+                json!({"event":"replayed","combat":combat,"spawned":births.len(),"removed":trace.removed,"frame":next.frame(),"us":micros,"differences":diff,"draw_words":draw,"visibility_bits":visibility,"rng_updates":trace.rng,"rotations":trace.rotations}),
             );
             if !diff.is_empty() {
                 return Err("state diverged");
@@ -750,12 +778,15 @@ impl Run {
                 report(json!({"event":"task_result","priority":task.priority,"code":result}));
                 return Err("task requested a control flow change");
             }
-            if registry
-                .lock()
-                .map_err(|_| "registry unavailable")?
-                .sequence()
-                != self.generation
-            {
+            let live = registry.lock().map_err(|_| "registry unavailable")?;
+            if live.sequence() != self.generation {
+                let frame = Round::human_versus(&crate::native::LocalMemory, base).map(|r| r.frame);
+                report(json!({
+                    "event":"unexpected_allocation", "frame":frame,
+                    "priority":task.priority, "task_index":index,
+                    "expected_spawns":births.len(), "last_change":live.last_change,
+                    "generation_before":self.generation, "generation_after":live.sequence()
+                }));
                 return Err("replay changed allocation lifetimes");
             }
         }
@@ -960,8 +991,9 @@ fn differences(
     memory: &impl GameMemory,
     expected: &Stage,
     buffer: &mut Vec<u8>,
-) -> Result<(Vec<Value>, usize)> {
+) -> Result<(Vec<Value>, usize, usize)> {
     let mut rendered = 0;
+    let mut visibility = 0;
     let mut diffs = Vec::new();
     for (&addr, region) in &expected.regions {
         if buffer.len() < region.len {
@@ -980,6 +1012,13 @@ fn differences(
             for (j, (a, b)) in a.chunks(4).zip(b.chunks(4)).enumerate() {
                 if a != b {
                     let offset = i * PAGE + j * 4;
+                    if region.kind == Kind::Core("background_data")
+                        && animations::placement_visibility(data, offset, b)
+                    {
+                        visibility += 1;
+                        rendered += 1;
+                        continue;
+                    }
                     // Only the renderer's two dirty bytes reset at draw time.
                     if render_word(region.kind, offset)
                         || (sprite_offset(region.kind, offset) == Some(0x4b8) && a[2..] == b[2..])
@@ -1000,7 +1039,7 @@ fn differences(
             );
         }
     }
-    Ok((diffs, rendered))
+    Ok((diffs, rendered, visibility))
 }
 
 #[cfg(test)]

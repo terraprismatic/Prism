@@ -6,16 +6,26 @@ if (!$events.Count -or $events[0].event -ne 'offline_lab_loaded') { throw 'No la
 $failed = $events | Where-Object { $_.event -eq 'replay_end' -and $_.result.Err } | Select-Object -First 1
 if ($failed -and $failed.result.Err -ne 'state diverged') { throw "Replay failed. $($failed.result.Err)" }
 $i = 1
-while ($i -lt $events.Count -and $events[$i].event -in 'replay_search','replay_skipped') { $i++ }
+while ($i -lt $events.Count -and $events[$i].event -in 'replay_search','replay_skipped','combat_observed') { $i++ }
 $start = $events[$i++]
 if ($start.event -ne 'replay_begin' -or $start.frame -ne $start.from + 8 -or $start.inputs.Count -ne 9) {
     throw 'Missing eight-frame source window'
 }
 $depths = @(8)
+if ($start.mode -in 'Hit','Life','Mixed') {
+    if ($start.births.Count -ne 8 -or $start.removals.Count -ne 8 -or
+        ($start.births | Measure-Object -Sum).Sum -ne $start.spawns) { throw 'Missing enemy timeline' }
+    foreach ($count in ($start.births + $start.removals)) {
+        if ($null -eq $count -or $count -lt 0) { throw 'Invalid enemy event count' }
+    }
+}
 switch ($start.mode) {
     { $_ -in 'Hit','Life' } {
-        if ($start.spawns -ne 0 -or $start.combat.Count -ne 9 -or $start.removals.Count -ne 8) {
+        if ($start.combat.Count -ne 9) {
             throw 'Missing source combat history'
+        }
+        foreach ($sample in $start.combat) {
+            if ($sample.state.Count -ne 2 -or $sample.lives.Count -ne 2) { throw 'Incomplete combat record' }
         }
         $found = $false
         foreach ($j in 1..4) {
@@ -27,6 +37,12 @@ switch ($start.mode) {
             }
         }
         if (!$found) { throw 'No qualifying hit or life loss in first four ticks' }
+        $depths = @(4,5,6,7,8)
+    }
+    'Mixed' {
+        if ($start.spawns -le 0 -or ($start.removals | Measure-Object -Sum).Sum -le 0) {
+            throw 'Expected both enemy spawns and removals'
+        }
         $depths = @(4,5,6,7,8)
     }
     'Retire' {
@@ -73,8 +89,8 @@ $rows = foreach ($depth in $depths) {
         $prediction.expected_x[1] -eq $prediction.predicted_x[1])) {
         throw "Both players must move and fire during the wrong prediction at depth $depth"
     }
-    if ($start.mode -in 'Remote','Retire') {
-        $remote = [int]($start.mode -eq 'Retire')
+    if ($start.mode -in 'Remote','Retire','Mixed') {
+        $remote = [int]($start.mode -ne 'Remote')
         $local = 1 - $remote
         $held = if ($remote -eq 0) { $start.inputs[0][0] } else { 64 }
         if ($prediction.predicted_words.Count -ne $depth -or
@@ -89,7 +105,7 @@ $rows = foreach ($depth in $depths) {
             if ($words.Count -ne 2 -or $words[$remote] -ne $held -or $words[$local] -ne $start.inputs[$j+1][$local]) {
                 throw "Wrong remote prediction or changed local inputs at step $j"
             }
-            if ($start.mode -eq 'Retire') { $removed += $start.removals[$j] }
+            if ($remote -eq 1) { $removed += $start.removals[$j] }
             if (($start.inputs[$j+1][$remote] -band 192) -ne ($held -band 192)) { $directionChanged = $true }
         }
         if ($prediction.removed -ne $removed) { throw "Wrong predicted removal count at depth $depth" }
@@ -112,7 +128,10 @@ $rows = foreach ($depth in $depths) {
                 }
             }
         }
-        if ($start.mode -in 'Hit','Life','Retire' -and $tick.removed -ne $start.removals[$step-1]) {
+        if ($start.mode -in 'Hit','Life','Mixed' -and $tick.spawned -ne $start.births[$step-1]) {
+            throw "Wrong enemy spawn count at frame $frame"
+        }
+        if ($start.mode -in 'Hit','Life','Retire','Mixed' -and $tick.removed -ne $start.removals[$step-1]) {
             throw "Wrong enemy removal count at frame $frame"
         }
         $trace = ConvertTo-Json -InputObject $tick.rng_updates -Compress -Depth 5
@@ -144,8 +163,14 @@ $rows = foreach ($depth in $depths) {
         throw "Incomplete correction at depth $depth"
     }
     $row = [ordered]@{ Depth=$depth; From=$start.from; RestoreUs=$corrected.restore_us; UpdateUs=$micros; DrawWords=$draw; Rotations=$wraps }
-    if ($start.mode -in 'Remote','Retire') {
+    if ($start.mode -in 'Remote','Retire','Mixed') {
         $row.RemoteCorrectionPx = [Math]::Abs([long]$prediction.predicted_x[$remote] - $corrected.corrected_x[$remote]) / 128
+    }
+    if ($start.mode -in 'Hit','Life') {
+        $field = if ($start.mode -eq 'Hit') { 'state' } else { 'lives' }
+        if ($prediction.combat.$field.Count -ne 2) { throw "Missing predicted $field" }
+        $row.Predicted = $prediction.combat.$field -join ','
+        $row.Corrected = $start.combat[$depth].$field -join ','
     }
     [pscustomobject]$row
 }

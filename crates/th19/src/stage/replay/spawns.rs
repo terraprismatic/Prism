@@ -72,13 +72,13 @@ pub(super) fn transition(
     after: &Stage,
     prior: u64,
     live: &Allocations,
+    deferred_releases: bool,
 ) -> Result<Vec<u64>> {
     if !before.same_roots(after)
         || before.regions.iter().any(|(addr, r)| {
-            after
-                .regions
-                .get(addr)
-                .is_none_or(|now| r.kind != now.kind || r.len != now.len)
+            after.regions.get(addr).map_or(!deferred_releases, |now| {
+                r.kind != now.kind || r.len != now.len
+            })
         })
     {
         return Err("removed or replaced stage object");
@@ -163,9 +163,9 @@ mod tests {
                 .insert(None, ptr.addr(), Kind::Enemy(0, i), data)
                 .unwrap();
         }
-        let serials = transition(&before, &after, 0, &live).unwrap();
+        let serials = transition(&before, &after, 0, &live, false).unwrap();
         assert_eq!(serials, vec![1, 2]);
-        assert!(transition(&after, &before, 2, &live).is_err());
+        assert!(transition(&after, &before, 2, &live, false).is_err());
         assert!(begin(&[1, 1]).is_err());
         let registry = Mutex::new(live);
         begin(&serials).unwrap();
@@ -185,7 +185,7 @@ mod tests {
             unsafe {
                 live.register(ptr, ENEMY_LEN);
             }
-            assert!(transition(&before, &after, 0, &live).is_err());
+            assert!(transition(&before, &after, 0, &live, false).is_err());
         }
         bytes[0][20] = 0x99;
         assert_eq!(take(ENEMY_LEN, &registry), None);

@@ -9,6 +9,8 @@ use std::ptr;
 pub(crate) struct Allocations {
     live: BTreeMap<usize, (usize, usize, u64)>,
     sequence: u64,
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    pub(super) last_change: Option<(&'static str, Option<usize>, u64)>,
 }
 
 impl Allocations {
@@ -25,10 +27,22 @@ impl Allocations {
         self.sequence += 1;
         self.live
             .insert(key, (address.expose_provenance(), len, self.sequence));
+        #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+        {
+            self.last_change = Some(("allocate", Some(len), self.sequence));
+        }
     }
 
     #[cfg(any(test, all(windows, target_arch = "x86")))]
     pub(crate) fn remove(&mut self, address: *mut u8) {
+        #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+        {
+            self.last_change = Some((
+                "free",
+                self.size(address.addr()),
+                self.born(address.addr()).unwrap_or(0),
+            ));
+        }
         self.live.remove(&address.addr());
         self.sequence += 1;
     }

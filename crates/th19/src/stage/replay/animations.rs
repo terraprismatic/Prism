@@ -345,9 +345,65 @@ pub(super) fn background(
     effects(stage, prior, memory, quads.chain(overlay), live, scratch)
 }
 
+// The STD loader sets manager + 0x35f4 to header + header[4] (0xec0d9).
+// Draw walks 16-byte placements until a negative ID, clearing bit zero
+// at +2 for culled instances (0xebc25) and setting it at 0xebe09.
+// The separate object table at +0x35f0 has update flags at +3. Those
+// affect animation advancement and must remain strictly compared.
+pub(super) fn placement_visibility(data: &[u8], offset: usize, old: &[u8]) -> bool {
+    if data.len() < 0x90 || old.len() != 4 || offset > data.len() - 4 {
+        return false;
+    }
+    let start = u32_at(data, 4);
+    let end = u32_at(data, 8);
+    if start < 0x90
+        || end > data.len()
+        || start > offset
+        || offset + 4 > end
+        || !(offset - start).is_multiple_of(16)
+        || u32_at(data, offset) ^ u32_at(old, 0) != 0x10000
+    {
+        return false;
+    }
+    let count = u32_at(data, 0) & 0xffff;
+    let mut found = false;
+    for (index, record) in data[start..end].chunks(16).enumerate() {
+        if record.len() < 2 {
+            return false;
+        }
+        let id = i16::from_le_bytes([record[0], record[1]]);
+        if id < 0 {
+            return found;
+        }
+        if record.len() != 16 || id as usize >= count {
+            return false;
+        }
+        found |= index == (offset - start) / 16;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_placement_draw_bit_is_ignored() {
+        let mut data = vec![0u8; 0x600];
+        data[..2].copy_from_slice(&7u16.to_le_bytes());
+        data[4..8].copy_from_slice(&0x550u32.to_le_bytes());
+        data[8..12].copy_from_slice(&0x590u32.to_le_bytes());
+        data[0x560..0x564].copy_from_slice(&[6, 0, 0, 1]);
+        data[0x570..0x572].copy_from_slice(&(-1i16).to_le_bytes());
+        assert!(placement_visibility(&data, 0x560, &[6, 0, 1, 1]));
+        for old in [[6, 0, 0, 0], [6, 0, 2, 1], [7, 0, 1, 1]] {
+            assert!(!placement_visibility(&data, 0x560, &old));
+        }
+        for offset in [0x540, 0x564, 0x580] {
+            assert!(!placement_visibility(&data, offset, &[0, 0, 1, 0]));
+        }
+        data[0x570..0x572].fill(0);
+        assert!(!placement_visibility(&data, 0x560, &[6, 0, 1, 1]));
+    }
     #[test]
     fn child_angles_match_live_failed_words_bit_for_bit() {
         for (before, expected) in [
