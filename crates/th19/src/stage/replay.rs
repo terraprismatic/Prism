@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::sync::Mutex;
 use trial::Allocations;
+pub(crate) mod spawns;
 
 // The two sides occur in game dispatch order. The existing stage capture
 // already checks sizes, owners and roots for entries in MANAGERS.
@@ -88,6 +89,7 @@ struct Run {
     history: History,
     generation: u64,
     tasks: Vec<Task>,
+    births: VecDeque<Vec<u64>>,
 }
 
 thread_local! {static RUN:RefCell<Run>=RefCell::default();}
@@ -120,12 +122,18 @@ impl Run {
     ) -> Result<()> {
         let live = registry.lock().map_err(|_| "registry unavailable")?;
         let tasks = schedule(memory, base, &live)?;
-        if self.generation != live.sequence() || self.tasks != tasks {
+        let spawning = crate::native::require_spawns();
+        if (!spawning && self.generation != live.sequence())
+            || self.tasks != tasks
+            || self.history.latest().is_some_and(|s| {
+                s.frame().checked_add(1) != Some(round.frame) || s.round.address != round.address
+            })
+        {
             self.history.clear();
-            self.generation = live.sequence();
-            self.tasks = tasks;
         }
+        self.tasks = tasks;
         let prior = self.history.frames.back();
+        let capture_start = Instant::now();
         let mut stage = capture_stage(memory, base, round, prior, &mut self.history.scratch)?;
         for (index, t) in self.tasks.iter().enumerate() {
             if let Some(r) = stage.regions.get(&t.owner) {
@@ -150,13 +158,35 @@ impl Run {
                 return Err("untracked stage object");
             }
         }
+        let capture_us = capture_start.elapsed().as_micros() as u64;
+        if round.frame.is_multiple_of(240) {
+            report(
+                json!({"event":"replay_search","frame":round.frame,"capture_us":capture_us,"retained_frames":self.history.frames.len(),"enemies":stage.enemies,"bullets":stage.bullets}),
+            );
+        }
+        let births = if let Some(previous) = prior {
+            spawns::transition(previous, &stage, self.generation, &live)?
+        } else {
+            self.births.clear();
+            Vec::new()
+        };
+        self.generation = live.sequence();
         self.history.push(stage);
-        if !self.history.stable_entities() {
+        self.births.push_back(births);
+        if self.births.len() > MAX_REWIND + 1 {
+            self.births.pop_front();
+        }
+        let spawn_count: usize = self.births.iter().skip(1).map(Vec::len).sum();
+        if self.history.frames.len() != MAX_REWIND + 1
+            || (spawning && !crate::native::require_bullets() && spawn_count == 0)
+            || spawn_count > 64
+        {
             return Ok(());
         }
         let from = self.history.checkpoint(MAX_REWIND)?;
         let present = self.history.checkpoint(0)?;
-        if from.enemies.contains(&0) || (crate::native::require_bullets() && from.bullets == [0, 0])
+        if (!spawning && from.enemies.contains(&0))
+            || (crate::native::require_bullets() && from.bullets == [0, 0])
         {
             return Ok(());
         }
@@ -185,7 +215,7 @@ impl Run {
             return Err("current bytes changed");
         }
         report(
-            json!({"event":"replay_begin","frame":round.frame,"from":from.frame(),"bytes":from.bytes,"enemies":from.enemies,"bullets":from.bullets,"inputs":self.history.frames.iter().map(|f|f.round.inputs).collect::<Vec<_>>()}),
+            json!({"event":"replay_begin","spawns":spawn_count,"frame":round.frame,"from":from.frame(),"bytes":from.bytes,"enemies":from.enemies,"bullets":from.bullets,"inputs":self.history.frames.iter().map(|f|f.round.inputs).collect::<Vec<_>>()}),
         );
         // SAFETY: Only version-checked globals and exact live allocations
         // captured at a serial update boundary can be written here.
@@ -220,9 +250,9 @@ impl Run {
         };
         let expected = positions(&|addr| word(present, addr));
         let mut predicted = poll.clone();
-        for _ in 0..MAX_REWIND {
+        for births in self.births.iter().skip(1) {
             predicted.advance([0x80, 0x40]);
-            self.tick(base, registry, &predicted)?;
+            self.tick(base, registry, &predicted, births)?;
         }
         let actual = positions(&|addr| word(memory, addr));
         report(json!({"event":"prediction","predicted_x":actual,"expected_x":expected}));
@@ -260,10 +290,10 @@ impl Run {
         }
         let mut poll = poll;
         let mut total = 0;
-        for next in self.history.frames.iter().skip(1) {
+        for (next, births) in self.history.frames.iter().zip(&self.births).skip(1) {
             let start = Instant::now();
             poll.advance(next.round.inputs);
-            self.tick(base, registry, &poll)?;
+            self.tick(base, registry, &poll, births)?;
             let micros = start.elapsed().as_micros() as u64;
             total += micros;
             let (diff, draw) = differences(memory, next, &mut buffer)?;
@@ -279,7 +309,14 @@ impl Run {
         );
         Ok(())
     }
-    fn tick(&self, base: usize, registry: &Mutex<Allocations>, poll: &Poll) -> Result<()> {
+    fn tick(
+        &self,
+        base: usize,
+        registry: &Mutex<Allocations>,
+        poll: &Poll,
+        births: &[u64],
+    ) -> Result<()> {
+        spawns::begin(births)?;
         // SAFETY: Fixed per-player buffers in the checked v1.10c module.
         unsafe {
             apply_input(base, poll);
@@ -333,7 +370,7 @@ impl Run {
                 .add(2)
                 .write((f32::from_bits(clock.add(2).read()) + 1.).to_bits());
         }
-        Ok(())
+        spawns::finish()
     }
 }
 

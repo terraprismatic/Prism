@@ -48,6 +48,11 @@ use crate::stage::{
 mod lab;
 
 #[cfg(feature = "offline-lab")]
+pub(crate) fn require_spawns() -> bool {
+    lab::SPAWNS.load(Ordering::Acquire) || require_bullets()
+}
+
+#[cfg(feature = "offline-lab")]
 pub(crate) fn require_bullets() -> bool {
     lab::BULLETS.load(Ordering::Acquire)
 }
@@ -377,6 +382,13 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
     let Some(native) = CALLS.get() else {
         return std::ptr::null_mut();
     };
+    #[cfg(feature = "offline-lab")]
+    if require_spawns()
+        && let Some(registry) = TRACKED.get()
+        && let Some(address) = crate::stage::replay::spawns::take(size, registry)
+    {
+        return address.cast();
+    }
     // SAFETY: This forwards the original allocation call's size argument.
     let address = unsafe { (native.allocate)(size) };
     if !address.is_null() {
@@ -386,6 +398,13 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
             // SAFETY: This is the original game's fresh allocation. Its free
             // passes the same registry before returning storage to the heap.
             unsafe { registry.register(address.cast(), size) };
+            #[cfg(feature = "offline-lab")]
+            if require_spawns() {
+                // SAFETY: The game's allocator has just returned this buffer.
+                unsafe {
+                    crate::stage::replay::spawns::record(address.cast(), size, registry.sequence());
+                }
+            }
         }
         count(|activity| {
             activity.allocations += 1;

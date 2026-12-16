@@ -29,9 +29,13 @@ impl Allocations {
 
     #[cfg(any(test, all(windows, target_arch = "x86")))]
     pub(crate) fn remove(&mut self, address: *mut u8) {
-        if self.live.remove(&address.addr()).is_some() {
-            self.sequence += 1;
-        }
+        self.live.remove(&address.addr());
+        self.sequence += 1;
+    }
+
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    pub(crate) fn born(&self, address: usize) -> Option<u64> {
+        self.live.get(&address).map(|v| v.2)
     }
 
     #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]

@@ -8,6 +8,7 @@ const STEAM: [u8; 28] = [
     0xa2, 0xbb, 0xb4, 0xff, 0x6c, 0x7e, 0xe5, 0xbd, 0x11, 0x26, 0xb5, 0x36, 0x41, 0x67, 0x62, 0xf2,
     0xbe, 0xa3, 0xb8, 0x3e, 0xbf, 0x35, 0x1f, 0x24, 0xcb, 0x66, 0xaf, 0x64,
 ];
+pub(super) static SPAWNS: AtomicBool = AtomicBool::new(false);
 pub(super) static BULLETS: AtomicBool = AtomicBool::new(false);
 pub(super) static REPLAY: AtomicBool = AtomicBool::new(false);
 static VERIFIED: AtomicBool = AtomicBool::new(false);
@@ -42,6 +43,10 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
     match mode.trim() {
         "offline-versus" => (),
         "offline-replay" => REPLAY.store(true, Ordering::Release),
+        "offline-spawns" => {
+            SPAWNS.store(true, Ordering::Release);
+            REPLAY.store(true, Ordering::Release);
+        }
         "offline-projectiles" => {
             BULLETS.store(true, Ordering::Release);
             REPLAY.store(true, Ordering::Release);
