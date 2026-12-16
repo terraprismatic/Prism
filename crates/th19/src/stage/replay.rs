@@ -114,6 +114,51 @@ pub(crate) enum Mode {
     Dual,
     Retire,
     Remote,
+    Hit,
+    Life,
+}
+
+impl Mode {
+    pub(crate) fn holds_enemies(self) -> bool {
+        matches!(self, Self::Retire | Self::Hit | Self::Life)
+    }
+}
+
+// On v1.10c, the collision handler at 0x145ee3 sets state 4. The
+// death update calls 0x137750 with the side block from root + 0x2c.
+// Keep hit confirmation separate from losing a life (e.g. a last-second bomb).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+struct Combat {
+    state: [u32; 2],
+    lives: [i32; 2],
+}
+
+impl Combat {
+    fn read(memory: &impl GameMemory, base: usize) -> Result<Self> {
+        let mut outcome = Self {
+            state: [0; 2],
+            lives: [0; 2],
+        };
+        for side in 0..2 {
+            let root = base + ROOT + side * STRIDE;
+            let player = word(memory, root + 4).ok_or("missing combat player")? as usize;
+            let stats = word(memory, root + 0x2c).ok_or("missing combat side")? as usize;
+            if stats != base + layout::VERSUS_GLOBALS + side * 0xc8 || player == 0 {
+                return Err("unrecognized combat owner");
+            }
+            outcome.state[side] = word(memory, player + 0x10).ok_or("missing player state")?;
+            outcome.lives[side] = word(memory, stats + 0x54).ok_or("missing lives")? as i32;
+        }
+        Ok(outcome)
+    }
+
+    fn event(self, next: Self, mode: Mode) -> bool {
+        (0..2).any(|side| match mode {
+            Mode::Hit => self.state[side] == 1 && next.state[side] == 4,
+            Mode::Life => self.lives[side] > 0 && next.lives[side] == self.lives[side] - 1,
+            _ => false,
+        })
+    }
 }
 
 pub(crate) fn observe(
@@ -127,7 +172,7 @@ pub(crate) fn observe(
             return;
         };
         let Some(round) = Round::human_versus(memory, base).filter(|r| r.frame >= 420) else {
-            if mode == Mode::Retire {
+            if mode.holds_enemies() {
                 crate::native::discard_retired(registry);
             }
             run.history.clear();
@@ -141,7 +186,7 @@ pub(crate) fn observe(
             std::process::exit(2);
         }
         if let Err(reason) = run.sample(memory, base, registry, round, mode) {
-            if mode == Mode::Retire {
+            if mode.holds_enemies() {
                 crate::native::discard_retired(registry);
             }
             run.history.clear();
@@ -193,7 +238,7 @@ impl Run {
         round: Round,
         mode: Mode,
     ) -> Result<()> {
-        let live = registry.lock().map_err(|_| "registry unavailable")?;
+        let mut live = registry.lock().map_err(|_| "registry unavailable")?;
         let tasks = schedule(memory, base, &live)?;
         let spawning = mode != Mode::Stable;
         if (!spawning && self.generation != live.sequence())
@@ -294,11 +339,11 @@ impl Run {
         let capture_us = capture_start.elapsed().as_micros() as u64;
         if round.frame.is_multiple_of(240) {
             report(
-                json!({"event":"replay_search","frame":round.frame,"sprite_groups":animations::block_count(&stage),"capture_us":capture_us,"inputs":round.inputs,"searched":self.searched,"first_wrap":self.first_wrap,"retained_frames":self.history.frames.len(),"enemies":stage.enemies,"bullets":stage.bullets}),
+                json!({"event":"replay_search","combat":Combat::read(&stage,base).ok(),"frame":round.frame,"sprite_groups":animations::block_count(&stage),"capture_us":capture_us,"inputs":round.inputs,"searched":self.searched,"first_wrap":self.first_wrap,"retained_frames":self.history.frames.len(),"enemies":stage.enemies,"bullets":stage.bullets}),
             );
         }
         let births = if let Some(previous) = prior {
-            if mode == Mode::Retire {
+            if mode.holds_enemies() {
                 if live.sequence() != self.generation {
                     return Err("unrelated allocation during retirement window");
                 }
@@ -308,7 +353,7 @@ impl Run {
                 spawns::transition(previous, &stage, self.generation, &live)?
             }
         } else {
-            if mode == Mode::Retire {
+            if mode.holds_enemies() {
                 retire::capture(None, &stage, &live)?;
             }
             self.births.clear();
@@ -317,6 +362,13 @@ impl Run {
         };
         self.generation = live.sequence();
         self.history.push(stage);
+        if mode.holds_enemies() {
+            let expired = retire::collect(&mut live, self.history.frames.front())?;
+            self.generation = live.sequence();
+            // SAFETY: The game has already unlinked and destroyed these
+            // actors. No retained snapshot can reach them after this push.
+            unsafe { crate::native::release_retired(expired) };
+        }
         self.births.push_back(births);
         if self.births.len() > MAX_REWIND + 1 {
             self.births.pop_front();
@@ -332,7 +384,7 @@ impl Run {
         let from = self.history.checkpoint(MAX_REWIND)?;
         let present = self.history.checkpoint(0)?;
         let mut removals = Vec::new();
-        if mode == Mode::Retire {
+        if mode.holds_enemies() {
             for (a, b) in self
                 .history
                 .frames
@@ -341,7 +393,16 @@ impl Run {
             {
                 removals.push(retire::removed(a, b)?.len());
             }
-            if !removals[..4].iter().any(|&n| n != 0) {
+            if mode == Mode::Retire && !removals[..4].iter().any(|&n| n != 0) {
+                return Ok(());
+            }
+        }
+        let mut combat = Vec::new();
+        if matches!(mode, Mode::Hit | Mode::Life) {
+            for sample in &self.history.frames {
+                combat.push(Combat::read(sample, base)?);
+            }
+            if !combat.windows(2).take(4).any(|w| w[0].event(w[1], mode)) {
                 return Ok(());
             }
         }
@@ -432,15 +493,15 @@ impl Run {
         if differences(memory, present, &mut vec![])? != (vec![], 0) {
             return Err("current bytes changed");
         }
-        if mode == Mode::Retire {
+        if mode.holds_enemies() {
             retire::start(from, present, &live)?;
         }
         report(
-            json!({"removals":removals,"event":"replay_begin","mode":format!("{mode:?}"),"spawns":spawn_count,"frame":round.frame,"from":from.frame(),"sprite_groups":animations::block_count(from),"effect_bytes":from.regions.values().filter(|r|r.kind==Kind::Core("background_effect")).map(|r|r.len).collect::<Vec<_>>(),"bytes":from.bytes,"enemies":from.enemies,"bullets":from.bullets,"inputs":self.history.frames.iter().map(|f|f.round.inputs).collect::<Vec<_>>()}),
+            json!({"combat":combat,"removals":removals,"event":"replay_begin","mode":format!("{mode:?}"),"spawns":spawn_count,"frame":round.frame,"from":from.frame(),"sprite_groups":animations::block_count(from),"effect_bytes":from.regions.values().filter(|r|r.kind==Kind::Core("background_effect")).map(|r|r.len).collect::<Vec<_>>(),"bytes":from.bytes,"enemies":from.enemies,"bullets":from.bullets,"inputs":self.history.frames.iter().map(|f|f.round.inputs).collect::<Vec<_>>()}),
         );
         // SAFETY: Only version-checked globals and exact live allocations
         // captured at a serial update boundary can be written here.
-        if mode == Mode::Retire {
+        if mode.holds_enemies() {
             // Missing enemies have verified, retained game storage. Their
             // bytes are absent from present, so scan all current pages.
             // A failure after the first write must never return to gameplay.
@@ -454,7 +515,14 @@ impl Run {
         drop(live);
         let depths: &[usize] = if matches!(
             mode,
-            Mode::Depths | Mode::Rng | Mode::Angles | Mode::Dual | Mode::Retire | Mode::Remote
+            Mode::Depths
+                | Mode::Rng
+                | Mode::Angles
+                | Mode::Dual
+                | Mode::Retire
+                | Mode::Remote
+                | Mode::Hit
+                | Mode::Life
         ) {
             &[4, 5, 6, 7, 8]
         } else {
@@ -534,7 +602,7 @@ impl Run {
         let actual = positions(&|addr| word(memory, addr));
         let held = [layout::P1_INPUT, layout::P2_INPUT].map(|rva| word(memory, base + rva));
         report(
-            json!({"event":"prediction","predicted_words":predicted_words,"removed":predicted_removals,"depth":depth,"predicted_x":actual,"expected_x":expected,"predicted_inputs":held}),
+            json!({"event":"prediction","combat":Combat::read(memory,base).ok(),"predicted_words":predicted_words,"removed":predicted_removals,"depth":depth,"predicted_x":actual,"expected_x":expected,"predicted_inputs":held}),
         );
         if matches!(mode, Mode::Remote | Mode::Retire) {
             let remote = usize::from(mode == Mode::Retire);
@@ -587,8 +655,13 @@ impl Run {
             total += micros;
             rotations += trace.rotations;
             let (diff, draw) = differences(memory, next, &mut buffer)?;
+            let combat = Combat::read(memory, base).ok();
+            if matches!(mode, Mode::Hit | Mode::Life) && combat != Some(Combat::read(next, base)?) {
+                report(json!({"event":"combat_mismatch","frame":next.frame(),"actual":combat}));
+                return Err("incorrect hit or life state");
+            }
             report(
-                json!({"event":"replayed","removed":trace.removed,"frame":next.frame(),"us":micros,"differences":diff,"draw_words":draw,"rng_updates":trace.rng,"rotations":trace.rotations}),
+                json!({"event":"replayed","combat":combat,"removed":trace.removed,"frame":next.frame(),"us":micros,"differences":diff,"draw_words":draw,"rng_updates":trace.rng,"rotations":trace.rotations}),
             );
             if !diff.is_empty() {
                 return Err("state diverged");
@@ -611,7 +684,7 @@ impl Run {
         index: usize,
         mode: Mode,
     ) -> Result<TickTrace> {
-        if mode != Mode::Retire {
+        if !mode.holds_enemies() {
             return self.tick(base, registry, poll, births);
         }
         let before = &self.history.frames[index];
@@ -933,6 +1006,28 @@ fn differences(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn combat_distinguishes_a_hit_from_an_actual_lost_life() {
+        let moving = Combat {
+            state: [1, 1],
+            lives: [2, 2],
+        };
+        let hit = Combat {
+            state: [1, 4],
+            ..moving
+        };
+        let lost = Combat {
+            state: [1, 2],
+            lives: [2, 1],
+        };
+        assert!(moving.event(hit, Mode::Hit));
+        assert!(!moving.event(hit, Mode::Life));
+        assert!(hit.event(lost, Mode::Life));
+        assert!(!hit.event(lost, Mode::Hit));
+        assert!(!hit.event(moving, Mode::Life));
+        assert!(!lost.event(moving, Mode::Hit));
+    }
+
     #[test]
     fn render_filter_does_not_hide_physics_or_pool_links() {
         let background = Kind::Manager(0, 22);

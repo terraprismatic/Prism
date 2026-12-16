@@ -123,9 +123,10 @@ pub(super) fn capture(prior: Option<&Stage>, current: &Stage, live: &Allocations
     })
 }
 
-// Called only when the original forward history is abandoned, never after
-// the terminal rewind. Validate the complete batch before returning it.
-pub(crate) fn discard(live: &mut Allocations) -> Result<Vec<usize>> {
+// Only the original forward timeline can return retained storage.
+// Keep every enemy referenced by the oldest checkpoint. No births are
+// permitted in this window, so subsequent checkpoints are subsets.
+pub(crate) fn collect(live: &mut Allocations, oldest: Option<&Stage>) -> Result<Vec<usize>> {
     STATE.with_borrow_mut(|s| {
         if s.replaying
             || s.held.iter().any(|(&addr, &serial)| {
@@ -134,10 +135,22 @@ pub(crate) fn discard(live: &mut Allocations) -> Result<Vec<usize>> {
         {
             return Err("unsafe deferred release");
         }
-        let old = std::mem::take(s);
-        let addresses: Vec<_> = old.held.into_keys().collect();
+        let mut addresses = Vec::new();
+        for &addr in s.held.keys() {
+            if oldest.is_none_or(|f| !f.regions.contains_key(&addr)) {
+                if oldest.is_some() && (s.observed.contains(&addr) || s.watched.contains_key(&addr))
+                {
+                    return Err("retained enemy is still active");
+                }
+                addresses.push(addr);
+            }
+        }
         for &addr in &addresses {
+            s.held.remove(&addr);
             live.remove(addr as *mut u8);
+        }
+        if oldest.is_none() {
+            *s = Retirements::default();
         }
         Ok(addresses)
     })
@@ -211,7 +224,7 @@ mod tests {
             }
             assert!(bytes.iter().all(|&v| v == 42));
         }
-        assert!(discard(&mut live).is_err());
+        assert!(collect(&mut live, None).is_err());
     }
 
     #[test]
@@ -243,8 +256,10 @@ mod tests {
         assert!(state.defer(ptr.addr(), &live).is_err());
         capture(None, &first, &live).unwrap();
         assert!(defer(ptr.addr(), &live).unwrap());
-        assert_eq!(discard(&mut live), Ok(vec![ptr.addr()]));
+        capture(Some(&first), &stage(), &live).unwrap();
+        assert!(collect(&mut live, Some(&first)).unwrap().is_empty());
+        assert_eq!(collect(&mut live, Some(&stage())), Ok(vec![ptr.addr()]));
         assert_eq!(live.size(ptr.addr()), None);
-        assert_eq!(discard(&mut live), Ok(Vec::new()));
+        assert_eq!(collect(&mut live, None), Ok(Vec::new()));
     }
 }

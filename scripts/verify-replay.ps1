@@ -13,6 +13,22 @@ if ($start.event -ne 'replay_begin' -or $start.frame -ne $start.from + 8 -or $st
 }
 $depths = @(8)
 switch ($start.mode) {
+    { $_ -in 'Hit','Life' } {
+        if ($start.spawns -ne 0 -or $start.combat.Count -ne 9 -or $start.removals.Count -ne 8) {
+            throw 'Missing source combat history'
+        }
+        $found = $false
+        foreach ($j in 1..4) {
+            $old = $start.combat[$j - 1]
+            $new = $start.combat[$j]
+            foreach ($side in 0,1) {
+                if ($start.mode -eq 'Hit' -and $old.state[$side] -eq 1 -and $new.state[$side] -eq 4) { $found = $true }
+                if ($start.mode -eq 'Life' -and $old.lives[$side] -gt 0 -and $new.lives[$side] -eq $old.lives[$side] - 1) { $found = $true }
+            }
+        }
+        if (!$found) { throw 'No qualifying hit or life loss in first four ticks' }
+        $depths = @(4,5,6,7,8)
+    }
     'Retire' {
         if ($start.spawns -ne 0 -or $start.removals.Count -ne 8 -or
             ($start.removals[0..3] | Measure-Object -Sum).Sum -le 0) { throw 'Missing early enemy removal' }
@@ -67,14 +83,17 @@ $rows = foreach ($depth in $depths) {
             throw "Expected only the remote X coordinate to change at depth $depth"
         }
         $removed = 0
+        $directionChanged = $false
         for ($j=0; $j -lt $depth; $j++) {
             $words = $prediction.predicted_words[$j]
             if ($words.Count -ne 2 -or $words[$remote] -ne $held -or $words[$local] -ne $start.inputs[$j+1][$local]) {
                 throw "Wrong remote prediction or changed local inputs at step $j"
             }
             if ($start.mode -eq 'Retire') { $removed += $start.removals[$j] }
+            if (($start.inputs[$j+1][$remote] -band 192) -ne ($held -band 192)) { $directionChanged = $true }
         }
         if ($prediction.removed -ne $removed) { throw "Wrong predicted removal count at depth $depth" }
+        if ($start.mode -eq 'Remote' -and !$directionChanged) { throw 'Missing direction change in remote inputs' }
     }
     $micros = 0
     $draw = 0
@@ -85,7 +104,15 @@ $rows = foreach ($depth in $depths) {
         $tick = $events[$i++]
         $frame = $start.from + $step
         if ($tick.event -ne 'replayed' -or $tick.frame -ne $frame) { throw "Missing tick $frame at depth $depth" }
-        if ($start.mode -eq 'Retire' -and $tick.removed -ne $start.removals[$step-1]) {
+        if ($start.mode -in 'Hit','Life') {
+            $source = $start.combat[$step]
+            foreach ($name in 'state','lives') {
+                if ($tick.combat.$name.Count -ne 2 -or ($tick.combat.$name -join ',') -ne ($source.$name -join ',')) {
+                    throw "Wrong $name at frame $frame"
+                }
+            }
+        }
+        if ($start.mode -in 'Hit','Life','Retire' -and $tick.removed -ne $start.removals[$step-1]) {
             throw "Wrong enemy removal count at frame $frame"
         }
         $trace = ConvertTo-Json -InputObject $tick.rng_updates -Compress -Depth 5
@@ -116,7 +143,11 @@ $rows = foreach ($depth in $depths) {
         $corrected.simulation_us -ne $micros -or $corrected.restored_bytes -le 0) {
         throw "Incomplete correction at depth $depth"
     }
-    [pscustomobject]@{ Depth=$depth; From=$start.from; RestoreUs=$corrected.restore_us; UpdateUs=$micros; DrawWords=$draw; Rotations=$wraps }
+    $row = [ordered]@{ Depth=$depth; From=$start.from; RestoreUs=$corrected.restore_us; UpdateUs=$micros; DrawWords=$draw; Rotations=$wraps }
+    if ($start.mode -in 'Remote','Retire') {
+        $row.RemoteCorrectionPx = [Math]::Abs([long]$prediction.predicted_x[$remote] - $corrected.corrected_x[$remote]) / 128
+    }
+    [pscustomobject]$row
 }
 $end = $events[$i++]
 if ($end.event -ne 'replay_end' -or $end.result.PSObject.Properties.Name -notcontains 'Ok' -or $i -ne $events.Count) {

@@ -423,7 +423,7 @@ pub unsafe extern "C" fn prism_free(address: *mut c_void) {
             && let Ok(mut registry) = registry.lock()
         {
             #[cfg(feature = "offline-lab")]
-            if lab::MODE.get() == Some(&crate::stage::replay::Mode::Retire) {
+            if lab::MODE.get().is_some_and(|mode| mode.holds_enemies()) {
                 match crate::stage::replay::retire::defer(address.addr(), &registry) {
                     Ok(true) => return,
                     Ok(false) => {}
@@ -446,10 +446,16 @@ pub(crate) fn discard_retired(registry: &Mutex<Allocations>) {
     let Ok(mut live) = registry.lock() else {
         std::process::abort()
     };
-    let Ok(addresses) = crate::stage::replay::retire::discard(&mut live) else {
+    let Ok(addresses) = crate::stage::replay::retire::collect(&mut live, None) else {
         std::process::abort()
     };
     drop(live);
+    // SAFETY: collect validated the outstanding deferred releases.
+    unsafe { release_retired(addresses) };
+}
+
+#[cfg(feature = "offline-lab")]
+pub(crate) unsafe fn release_retired(addresses: Vec<usize>) {
     let Some(native) = CALLS.get() else {
         std::process::abort()
     };
