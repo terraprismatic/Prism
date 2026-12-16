@@ -61,6 +61,41 @@ static DRAWS: AtomicU32 = AtomicU32::new(0);
 pub(crate) fn draw_count() -> u32 {
     DRAWS.load(Ordering::Relaxed)
 }
+
+// On a rejected enemy allocation, log just the game's call sites, relative
+// to its image. No stack data or process-specific addresses enter the log.
+#[cfg(feature = "offline-lab")]
+pub(crate) fn spawn_trace() -> Vec<String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn RtlCaptureStackBackTrace(
+            skip: u32,
+            count: u32,
+            frames: *mut usize,
+            hash: *mut u32,
+        ) -> u16;
+    }
+    let Some(native) = CALLS.get() else {
+        return Vec::new();
+    };
+    let mut frames = [0; 24];
+    // SAFETY: The buffer holds exactly the requested number of pointers.
+    let count = unsafe {
+        RtlCaptureStackBackTrace(
+            0,
+            frames.len() as u32,
+            frames.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    frames
+        .iter()
+        .take(count as usize)
+        .filter_map(|address| address.checked_sub(native.base))
+        .filter(|rva| (0x1000..0x180000).contains(rva))
+        .map(|rva| format!("{rva:x}"))
+        .collect()
+}
 static SAMPLES: AtomicU32 = AtomicU32::new(0);
 static TRACKED: OnceLock<Mutex<Allocations>> = OnceLock::new();
 
@@ -400,6 +435,13 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
         if let Some(registry) = TRACKED.get()
             && let Ok(mut registry) = registry.lock()
         {
+            #[cfg(feature = "offline-lab")]
+            if lab::MODE.get().is_some_and(|m| m.repeats())
+                && registry.size(address.addr()).is_none()
+                && crate::stage::replay::spawns::extra(address.addr(), size)
+            {
+                return address;
+            }
             // SAFETY: This is the original game's fresh allocation. Its free
             // passes the same registry before returning storage to the heap.
             unsafe { registry.register(address.cast(), size) };

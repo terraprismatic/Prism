@@ -118,16 +118,21 @@ pub(crate) enum Mode {
     Retire,
     Mixed,
     Loop,
+    Waves,
     Remote,
     Hit,
     Life,
 }
 
 impl Mode {
+    pub(crate) fn repeats(self) -> bool {
+        matches!(self, Self::Loop | Self::Waves)
+    }
+
     pub(crate) fn holds_enemies(self) -> bool {
         matches!(
             self,
-            Self::Retire | Self::Mixed | Self::Hit | Self::Life | Self::Loop
+            Self::Retire | Self::Mixed | Self::Hit | Self::Life | Self::Loop | Self::Waves
         )
     }
 }
@@ -180,7 +185,7 @@ pub(crate) fn observe(
             return;
         };
         let round = Round::human_versus(memory, base).filter(|r| r.frame >= 420);
-        if mode == Mode::Loop {
+        if mode.repeats() {
             match run.progress.advance(round, crate::native::draw_count()) {
                 Err(reason) => end(Err(reason)),
                 Ok(Some(event)) => {
@@ -290,6 +295,15 @@ impl Run {
         let prior = self.history.frames.back();
         let capture_start = Instant::now();
         let mut stage = capture_stage(memory, base, round, prior, &mut self.history.scratch)?;
+        // The stage script stores a 41-entry wave table at 0x104c30.
+        // 0x104921 loads from it into the first shared variable. ECL
+        // resolves all four variable addresses at 0xfd63b..0xfd659.
+        let mut script = [0; (41 + 4) * 4];
+        let script_addr = base + 0x2374f0;
+        if !memory.read(script_addr, &mut script) {
+            return Err("unreadable enemy script globals");
+        }
+        stage.insert(prior, script_addr, Kind::Core("enemy_script"), &script)?;
         for (index, t) in self.tasks.iter().enumerate() {
             if t.priority == 14 {
                 if word(memory, base + 0x1d19bc) != Some(t.owner as u32) {
@@ -401,7 +415,7 @@ impl Run {
         };
         self.generation = live.sequence();
         self.history.push(stage);
-        let rewind = if mode == Mode::Loop {
+        let rewind = if mode.repeats() {
             self.progress.depth()
         } else {
             MAX_REWIND
@@ -422,8 +436,8 @@ impl Run {
         }
         let spawn_count: usize = self.births.iter().skip(1).map(Vec::len).sum();
         if self.history.frames.len() != rewind + 1
-            || (mode == Mode::Loop && !self.progress.ready(round.frame))
-            || (matches!(mode, Mode::Spawn | Mode::Mixed) && spawn_count == 0)
+            || (mode.repeats() && !self.progress.ready(round.frame))
+            || (matches!(mode, Mode::Spawn | Mode::Mixed | Mode::Waves) && spawn_count == 0)
             || (matches!(
                 mode,
                 Mode::Angles | Mode::Dual | Mode::Remote | Mode::Retire
@@ -452,11 +466,11 @@ impl Run {
             }
         }
         let mut combat = Vec::new();
-        if matches!(mode, Mode::Hit | Mode::Life | Mode::Loop) {
+        if matches!(mode, Mode::Hit | Mode::Life | Mode::Loop | Mode::Waves) {
             for sample in &self.history.frames {
                 combat.push(Combat::read(sample, base)?);
             }
-            if mode == Mode::Loop {
+            if mode.repeats() {
                 // Predict only P2 moving left. Avoid windows where P2 is
                 // immobilised or already moving in the predicted direction.
                 if combat.iter().any(|c| c.state[1] != 1)
@@ -566,6 +580,9 @@ impl Run {
             "event":"replay_begin", "mode":format!("{mode:?}"),
             "combat":combat, "removals":removals, "spawns":spawn_count,
             "births":self.births.iter().skip(1).map(Vec::len).collect::<Vec<_>>(),
+            "script_changes":self.history.frames.iter().skip(1).filter(|f| {
+                !Arc::ptr_eq(&from.regions[&script_addr].pages[0], &f.regions[&script_addr].pages[0])
+            }).count(),
             "frame":round.frame, "from":from.frame(), "sprite_groups":animations::block_count(from),
             "effect_bytes":from.regions.values().filter(|r|r.kind==Kind::Core("background_effect")).map(|r|r.len).collect::<Vec<_>>(),
             "bytes":from.bytes, "enemies":from.enemies, "bullets":from.bullets,
@@ -585,7 +602,7 @@ impl Run {
             unsafe { install(from, present) };
         }
         drop(live);
-        let depths: &[usize] = if mode == Mode::Loop {
+        let depths: &[usize] = if mode.repeats() {
             std::slice::from_ref(&rewind)
         } else if matches!(
             mode,
@@ -616,6 +633,7 @@ impl Run {
                     base,
                     &self.history.frames[depths[index - 1]],
                     self.tasks[0].owner,
+                    Default::default(),
                 )?;
                 // SAFETY: Each pass starts from the same verified checkpoint.
                 unsafe {
@@ -624,7 +642,7 @@ impl Run {
             }
             self.replay(memory, base, registry, depth, mode)
         });
-        if mode != Mode::Loop || result.is_err() {
+        if !mode.repeats() || result.is_err() {
             end(result);
         }
         // Never propagate errors to the preflight skip path after a write.
@@ -648,19 +666,22 @@ impl Run {
         if live.sequence() != self.generation || schedule(memory, base, &live)? != self.tasks {
             return Err("stage changed before resume");
         }
-        check_prediction(memory, base, present, self.tasks[0].owner)?;
+        check_prediction(
+            memory,
+            base,
+            present,
+            self.tasks[0].owner,
+            Default::default(),
+        )?;
         // Every replayed tick has already passed the simulation comparison.
         // The original renderer's scratch values are only valid for this
         // exact verified timeline. Reject any new simulation difference.
         let mut scratch = Vec::new();
-        let (diff, _, _) = differences(memory, present, &mut scratch)?;
-        if !diff.is_empty() {
-            return Err("state changed before resume");
-        }
-        // SAFETY: Still on the update thread with ownership locked, and only
-        // render data differs. Verify *all* bytes before releasing the lock.
-        unsafe {
-            restore_current(memory, present, &mut scratch)?;
+        let patches = renderer_changes(memory, present, &mut scratch)?;
+        for (address, value) in patches {
+            // SAFETY: On the owner thread with verified live extents. Only
+            // bytes classified as renderer differences are in this list.
+            unsafe { (address as *mut u8).write(value) };
         }
         if differences(memory, present, &mut scratch)? != (vec![], 0, 0) {
             return Err("incomplete renderer restoration");
@@ -703,11 +724,14 @@ impl Run {
         };
         let mut predicted_removals = 0;
         let mut predicted_words = Vec::with_capacity(depth);
+        if mode.repeats() {
+            spawns::predict()?;
+        }
         for (index, births) in self.births.iter().skip(1).take(depth).enumerate() {
             let inputs = self.history.frames[index + 1].round.inputs;
             let words = match mode {
                 Mode::Remote => [first.round.inputs[0], inputs[1]],
-                Mode::Retire | Mode::Mixed | Mode::Loop => [inputs[0], 0x40],
+                Mode::Retire | Mode::Mixed | Mode::Loop | Mode::Waves => [inputs[0], 0x40],
                 _ => wrong,
             };
             predicted_words.push(words);
@@ -716,12 +740,20 @@ impl Run {
                 .step(base, registry, &predicted, births, index, mode)?
                 .removed;
         }
+        let branch = if mode.repeats() {
+            spawns::end_prediction()?
+        } else {
+            Default::default()
+        };
         let actual = positions(&|addr| word(memory, addr));
         let held = [layout::P1_INPUT, layout::P2_INPUT].map(|rva| word(memory, base + rva));
         report(
-            json!({"event":"prediction","combat":Combat::read(memory,base).ok(),"predicted_words":predicted_words,"removed":predicted_removals,"depth":depth,"predicted_x":actual,"expected_x":expected,"predicted_inputs":held}),
+            json!({"event":"prediction","extra_spawns":branch.extra.len(),"skipped_spawns":branch.skipped.len(),"combat":Combat::read(memory,base).ok(),"predicted_words":predicted_words,"removed":predicted_removals,"depth":depth,"predicted_x":actual,"expected_x":expected,"predicted_inputs":held}),
         );
-        if matches!(mode, Mode::Remote | Mode::Retire | Mode::Mixed | Mode::Loop) {
+        if matches!(
+            mode,
+            Mode::Remote | Mode::Retire | Mode::Mixed | Mode::Loop | Mode::Waves
+        ) {
             let remote = usize::from(mode != Mode::Remote);
             if actual[remote] == expected[remote] || actual[1 - remote] != expected[1 - remote] {
                 return Err("one-sided correction did not isolate the remote player");
@@ -744,7 +776,14 @@ impl Run {
         // Even when no tracked allocator calls occurred, a prediction can
         // unlink an enemy or stage object. Never write through those stale
         // references or use a predicted branch that left the captured pool.
-        check_prediction(memory, base, present, self.tasks[0].owner)?;
+        if branch
+            .skipped
+            .iter()
+            .any(|addr| first.regions.contains_key(addr) || live.size(*addr) != Some(ENEMY_LEN))
+        {
+            return Err("missing detached spawn storage");
+        }
+        check_prediction(memory, base, present, self.tasks[0].owner, branch)?;
         let start = Instant::now();
         // SAFETY: All original allocations and task identities are still live.
         let restored_bytes = unsafe { restore_current(memory, first, &mut buffer)? };
@@ -773,7 +812,7 @@ impl Run {
             rotations += trace.rotations;
             let (diff, draw, visibility) = differences(memory, next, &mut buffer)?;
             let combat = Combat::read(memory, base).ok();
-            if matches!(mode, Mode::Hit | Mode::Life | Mode::Loop)
+            if matches!(mode, Mode::Hit | Mode::Life | Mode::Loop | Mode::Waves)
                 && combat != Some(Combat::read(next, base)?)
             {
                 report(json!({"event":"combat_mismatch","frame":next.frame(),"actual":combat}));
@@ -928,13 +967,18 @@ fn check_prediction(
     base: usize,
     expected: &Stage,
     animation: usize,
+    branch: spawns::Branch,
 ) -> Result<()> {
     let current = Round::human_versus(memory, base).ok_or("prediction left local Versus")?;
     if current.address != expected.round.address || current.frame != expected.frame() {
         return Err("prediction crossed a round boundary");
     }
     animations::validate(memory, animation, expected)?;
+    let validated = spawns::extra_links(memory, base, expected, &branch)?;
     for (&address, region) in &expected.regions {
+        if branch.skipped.contains(&address) {
+            continue;
+        }
         // Check intrusive list membership, generation and owner, including
         // all list heads even for empty lists. Input-dependent unlinking
         // cannot be recovered from an allocation size check alone.
@@ -966,6 +1010,9 @@ fn check_prediction(
             _ => continue,
         };
         for &offset in links {
+            if validated.contains(&(address + offset)) {
+                continue;
+            }
             let expected = word(expected, address + offset).ok_or("missing captured link")?;
             if word(memory, address + offset) != Some(expected) {
                 return Err("prediction changed object identity");
@@ -1083,6 +1130,34 @@ fn differences(
     expected: &Stage,
     buffer: &mut Vec<u8>,
 ) -> Result<(Vec<Value>, usize, usize)> {
+    compare(memory, expected, buffer, |_, _, _| {})
+}
+
+fn renderer_changes(
+    memory: &impl GameMemory,
+    expected: &Stage,
+    buffer: &mut Vec<u8>,
+) -> Result<Vec<(usize, u8)>> {
+    let mut patches = Vec::new();
+    let (diff, _, _) = compare(memory, expected, buffer, |address, current, original| {
+        for (i, (a, b)) in current.iter().zip(original).enumerate() {
+            if a != b {
+                patches.push((address + i, *b));
+            }
+        }
+    })?;
+    if !diff.is_empty() {
+        return Err("state changed before resume");
+    }
+    Ok(patches)
+}
+
+fn compare(
+    memory: &impl GameMemory,
+    expected: &Stage,
+    buffer: &mut Vec<u8>,
+    mut renderer: impl FnMut(usize, &[u8], &[u8]),
+) -> Result<(Vec<Value>, usize, usize)> {
     let mut rendered = 0;
     let mut visibility = 0;
     let mut diffs = Vec::new();
@@ -1107,13 +1182,17 @@ fn differences(
                         && animations::placement_visibility(data, offset, b)
                     {
                         visibility += 1;
+                        renderer(addr + offset, a, b);
                         rendered += 1;
                         continue;
                     }
                     // Only the renderer's two dirty bytes reset at draw time.
                     if render_word(region.kind, offset)
-                        || (sprite_offset(region.kind, offset) == Some(0x4b8) && a[2..] == b[2..])
+                        || (sprite_offset(region.kind, offset) == Some(0x4b8)
+                            && a.len() == 4
+                            && a[2..] == b[2..])
                     {
+                        renderer(addr + offset, a, b);
                         rendered += 1;
                         continue;
                     }
@@ -1136,6 +1215,30 @@ fn differences(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resume_only_patches_changed_draw_bytes_after_a_complete_match() {
+        let stage = |dirty: u8, physics: u8| {
+            let mut s = Stage::empty(Round {
+                frame: 1,
+                flags: layout::ROUND_ACTIVE,
+                inputs: [0; 2],
+                address: 1,
+            });
+            let mut bytes = vec![0; 0x64c];
+            bytes[0x4b8] = dirty;
+            bytes[0x51f] = dirty;
+            bytes[0x54] = physics;
+            s.insert(None, 0x10000, Kind::Core("sprites"), &bytes)
+                .unwrap();
+            s
+        };
+        let original = stage(7, 1);
+        assert_eq!(
+            renderer_changes(&stage(1, 1), &original, &mut vec![]).unwrap(),
+            vec![(0x104b8, 7), (0x1051f, 7)]
+        );
+        assert!(renderer_changes(&stage(1, 2), &original, &mut vec![]).is_err());
+    }
     #[test]
     fn combat_distinguishes_a_hit_from_an_actual_lost_life() {
         let moving = Combat {

@@ -80,6 +80,7 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         "offline-retire" => Some(Mode::Retire),
         "offline-mixed" => Some(Mode::Mixed),
         "offline-loop" => Some(Mode::Loop),
+        "offline-waves" => Some(Mode::Waves),
         "offline-hit" => Some(Mode::Hit),
         "offline-life" => Some(Mode::Life),
         "offline-remote" => Some(Mode::Remote),
