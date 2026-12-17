@@ -12,6 +12,7 @@ mod animations;
 mod ecl;
 mod late;
 mod loop_test;
+pub(crate) mod network;
 pub(crate) mod retire;
 mod sequence;
 pub(crate) mod spawns;
@@ -97,6 +98,7 @@ fn schedule(memory: &impl GameMemory, base: usize, registry: &Allocations) -> Re
 #[derive(Default)]
 struct Run {
     late: late::Delivery,
+    network: Option<network::Session>,
     order: sequence::Observer,
     progress: loop_test::Progress,
     history: History,
@@ -128,6 +130,8 @@ pub(crate) enum Mode {
     Pressure,
     Late,
     Stream,
+    Host,
+    Guest,
     Order,
     Sequence,
     Remote,
@@ -136,8 +140,16 @@ pub(crate) enum Mode {
 }
 
 impl Mode {
+    pub(crate) fn seat(self) -> Option<usize> {
+        match self {
+            Self::Host => Some(0),
+            Self::Guest => Some(1),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_late(self) -> bool {
-        matches!(self, Self::Late | Self::Stream)
+        self.seat().is_some() || matches!(self, Self::Late | Self::Stream)
     }
 
     pub(crate) fn repeats(self) -> bool {
@@ -159,6 +171,8 @@ impl Mode {
                 | Self::Pressure
                 | Self::Late
                 | Self::Stream
+                | Self::Host
+                | Self::Guest
                 | Self::Sequence
         )
     }
@@ -221,6 +235,9 @@ pub(crate) fn observe(
             return;
         }
         let round = round.filter(|r| r.frame >= 420);
+        if run.network.is_some() && round.is_none() {
+            end(Err("network lab left active round"));
+        }
         if mode.is_late()
             && let Err(reason) = run.late.check_live(memory, base, round)
         {
@@ -268,6 +285,10 @@ pub(crate) fn observe(
             }
         }
         if let Err(reason) = run.sample(memory, base, registry, round, mode) {
+            if mode.seat().is_some() {
+                report(json!({"event":"network_error","frame":round.frame,"reason":reason}));
+                end(Err(reason));
+            }
             if mode.holds_enemies() {
                 crate::native::discard_retired(registry);
             }
@@ -448,7 +469,7 @@ impl Run {
         self.tasks = tasks;
         let prior = self.history.frames.back();
         let capture_start = Instant::now();
-        let stage = read_stage(
+        let mut stage = read_stage(
             memory,
             base,
             round,
@@ -457,6 +478,14 @@ impl Run {
             &live,
             &mut self.history.scratch,
         )?;
+        if prior.is_none() && mode.seat().is_some() {
+            animations::reserve_session(
+                &mut stage,
+                memory,
+                self.tasks[0].owner,
+                &mut self.history.scratch,
+            )?;
+        }
         let script_addr = base + 0x2374f0;
         let capture_us = capture_start.elapsed().as_micros() as u64;
         if round.frame.is_multiple_of(240) {
@@ -511,6 +540,10 @@ impl Run {
             // SAFETY: The game has already unlinked and destroyed these
             // actors. No retained snapshot can reach them after this push.
             unsafe { crate::native::release_retired(expired) };
+        }
+        if let Some(seat) = mode.seat() {
+            drop(live);
+            return self.network_update(memory, base, registry, seat, capture_start);
         }
         let spawn_count: usize = self.births.iter().skip(1).map(Vec::len).sum();
         if mode.is_late()
@@ -692,7 +725,13 @@ impl Run {
             drop(live);
             // From here any failure is fatal, including validation of the
             // corrected branch. Never resume a partially rewound match.
-            if let Err(reason) = self.deliver(memory, base, registry, capture_start, &combat) {
+            if let Err(reason) = self.deliver(
+                memory,
+                base,
+                registry,
+                capture_start,
+                late::Inputs::Pulse(&combat),
+            ) {
                 end(Err(reason));
             }
             return Ok(());

@@ -1,13 +1,14 @@
 # Run a bounded offline test on a clean, windowed Steam installation.
 param(
     [Parameter(Mandatory)][string]$Loader,
-    [ValidateSet('late','stream','pressure','waves','loop','sequence','order')][string]$Mode = 'late',
+    [ValidateSet('late','stream','host','guest','pressure','waves','loop','sequence','order')][string]$Mode = 'late',
     [string]$Steam = "${env:ProgramFiles(x86)}\Steam",
     [string]$Game = "$Steam\steamapps\common\th19",
     [switch]$Navigate,
     [switch]$Fire
 )
 $ErrorActionPreference = 'Stop'
+if ($Fire -and $Mode -in 'host','guest') { throw 'The network lab scripts both players. Omit -Fire.' }
 if ($Fire -and !$Navigate) { throw 'Use -Navigate with -Fire' }
 $repo = Split-Path -Parent $PSScriptRoot
 $Loader = (Get-Item -LiteralPath $Loader).FullName
@@ -39,7 +40,9 @@ if ((Get-Process th19 -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath
 New-Item -ItemType Directory -Path $mods | Out-Null
 try {
     [IO.File]::Copy($lab, $plugin)
-    Set-Content -LiteralPath "$mods\prism-lab.txt" -Encoding Ascii -Value "offline-$Mode"
+    $auto = $Navigate -and $Mode -in 'host','guest'
+    $marker = if ($auto) { "offline-$Mode-auto" } else { "offline-$Mode" }
+    Set-Content -LiteralPath "$mods\prism-lab.txt" -Encoding Ascii -Value $marker
     [IO.File]::Copy($Loader, $proxy)
     Start-Process -FilePath "$Steam\steam.exe" -ArgumentList '-applaunch','2400340' -WindowStyle Hidden
     Start-Sleep -Seconds 8
@@ -49,7 +52,7 @@ try {
         throw 'Unexpected game or loader'
     }
     try {
-        if ($Navigate) { & "$PSScriptRoot\play-lab.ps1" -Fire:$Fire }
+        if ($Navigate -and !$auto) { & "$PSScriptRoot\play-lab.ps1" -Fire:$Fire }
     } catch { Write-Warning $_.Exception.Message }
     if (!$process.WaitForExit(120000)) {
         Write-Warning 'Lab still open. Waiting for the game to close before archiving.'
@@ -77,6 +80,8 @@ if ($Mode -in 'late','stream') {
     $rows = & "$PSScriptRoot\verify-late.ps1" -Log $logPath -Stream:($Mode -eq 'stream') -RequireFire:$Fire
     $rows | Measure-Object -Property Depth,Spawns,Removed,DifferentBirthTicks,DifferentEnemyTicks,
         DifferentCombatTicks,Cancelled,LiveDraws,CorrectionUs,ThroughReplayUs -Sum -Minimum -Maximum | Format-Table Property,Count,Sum,Minimum,Maximum
+} elseif ($Mode -in 'host','guest') {
+    & "$PSScriptRoot\verify-network.ps1" -Log $logPath -Mode $Mode
 } elseif ($Mode -eq 'order') {
     & "$PSScriptRoot\verify-order.ps1" -Log $logPath
 } else {

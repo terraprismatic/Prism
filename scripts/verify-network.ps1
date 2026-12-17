@@ -1,0 +1,120 @@
+# Reconstruct the displayed and corrected stream. Check both against the
+# independent button schedule once confirmations make inputs immutable.
+param([Parameter(Mandatory)][string]$Log, [Parameter(Mandatory)][ValidateSet('host','guest')][string]$Mode)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$events = @(Get-Content -LiteralPath $Log | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+    Where-Object { $_.event -notin 'replay_search','menu_input' })
+if ($events.Count -lt 4 -or $events[-1].event -ne 'replay_end' -or $events[-1].result.PSObject.Properties.Name -notcontains 'Ok') {
+    throw 'Incomplete or failed network lab'
+}
+$seat = [int]($Mode -eq 'guest')
+$start = $events[1]
+if ($events[0].event -ne 'offline_lab_loaded' -or $start.event -ne 'network_start' -or
+    $start.seat -ne $seat -or $start.base_rtt_ms -ne 166 -or $start.delay -ne 1 -or $start.ticks -ne 300) {
+    throw 'Wrong network lab or latency profile'
+}
+function Assert-NetworkPair($Words) {
+    if ($Words.Count -ne 2) { throw 'Missing pair of inputs or counters' }
+    foreach ($n in $Words) {
+        if (($n -isnot [int] -and $n -isnot [long]) -or $n -lt 0) { throw 'Invalid pair' }
+    }
+}
+function Get-ReferencePair([int]$Frame) {
+    $t = $Frame - $start.delay
+    if ($t -lt 0 -or $t -ge $start.ticks) { return '0,0' }
+    $left = @(65,1,129,9)[[int][math]::Floor($t / 14) % 4]
+    $right = @(65,129,9,137,73,1,65,129,0,1)[[int][math]::Floor($t / 5) % 10]
+    return "$left,$right"
+}
+$history = @{}
+$depths = @(0) * 9
+$i = 2
+$confirmed = @(0,0)
+$previous = -1
+$draws = 0
+$overlap = 0
+$replayed = 0
+$changed = 0
+$firstPass = @()
+$total = $start.ticks + 18
+for ($n = 0; $n -lt $total; $n++) {
+    $frame = $start.frame + $n
+    $commit = $null
+    if ($events[$i].event -eq 'network_corrected') { $commit = $events[$i++] }
+    $tick = $events[$i++]
+    if ($tick.event -ne 'network_tick' -or $tick.index -ne $n -or $tick.frame -ne $frame -or
+        $tick.draws -lt $draws -or $tick.total_us -le 0) { throw "Broken live timeline at $frame" }
+    $draws = $tick.draws
+    Assert-NetworkPair $tick.depths
+    Assert-NetworkPair $tick.confirmed
+    Assert-NetworkPair $tick.next
+    Assert-NetworkPair $tick.live
+    if ($n -gt 0 -and ($tick.live -join ',') -ne $history[($n-1)]) { throw "Wrong live handoff at $frame" }
+    $depth = [int]$tick.depths[$seat]
+    $from = $n - $depth
+    if ($depth -gt 8 -or $from -lt $confirmed[$seat] -or ($depth -gt 0) -ne ($null -ne $commit)) {
+        throw "Invalid rewind at $frame"
+    }
+    $depths[$depth]++
+    if ($depth) {
+        if ($commit.frame -ne $frame -or $commit.predicted.Count -ne $depth -or $commit.applied.Count -ne $depth -or
+            $commit.combat.Count -ne ($depth + 1) -or $commit.matched_bytes -lt 20000000 -or
+            $commit.capture_through_replay_us -lt ($commit.restore_us + $commit.update_us)) {
+            throw "Incomplete native audit at $frame"
+        }
+        if ($from -lt $previous) { $overlap++ }
+        $previous = $n
+        $firstPass += $commit.capture_through_replay_us
+        $replayed += $depth
+        if ($commit.predicted_x[1-$seat] -ne $commit.x[1-$seat]) { $changed++ }
+        for ($j = 0; $j -lt $depth; $j++) {
+            $before = $commit.predicted[$j]
+            $after = $commit.applied[$j]
+            Assert-NetworkPair $before
+            Assert-NetworkPair $after
+            $key = $from + $j
+            if (($before -join ',') -ne $history[$key] -or $before[$seat] -ne $after[$seat] -or
+                ($j -eq 0 -and $before[1-$seat] -eq $after[1-$seat])) {
+                throw "Incorrect prediction replacement at $key"
+            }
+            $history[$key] = $after -join ','
+        }
+    }
+    $history[$n] = $tick.next -join ','
+    foreach ($side in 0,1) {
+        if ($tick.confirmed[$side] -lt $confirmed[$side] -or $tick.confirmed[$side] -gt $n+1) {
+            throw "Invalid confirmation at $frame"
+        }
+    }
+    for ($k = $confirmed[$seat]; $k -lt $tick.confirmed[$seat]; $k++) {
+        if ($history[$k] -ne (Get-ReferencePair $k)) { throw "Confirmed input mismatch at $k" }
+    }
+    $confirmed = $tick.confirmed
+}
+$finish = $events[$i++]
+$end = $events[$i++]
+if ($events.Count -ne $i -or $end.event -ne 'replay_end' -or $end.result.PSObject.Properties.Name -notcontains 'Ok' -or
+    $finish.event -ne 'network_complete' -or $finish.frame -ne ($start.frame+$total) -or $finish.ticks -ne $total -or
+    $finish.verified -ne [math]::Min($confirmed[0],$confirmed[1]) -or $finish.verified -lt ($start.ticks+$start.delay) -or
+    ($finish.inputs -join ',') -ne '0,0' -or $history[($total-1)] -ne '0,0' -or
+    $finish.draws -lt $draws -or $draws -lt 1 -or $finish.stats.dropped -lt 1 -or $finish.stats.reordered -lt 1 -or
+    $finish.stats.received -lt $total -or $changed -lt 1 -or $depths[4..7] -contains 0 -or
+    ($seat -eq 0 -and !$overlap)) { throw 'Incomplete network lab, missing depth or coverage' }
+$sorted = @($firstPass | Sort-Object)
+[pscustomobject]@{
+    Seat = $Mode
+    Ticks = $total
+    Confirmed = $finish.verified
+    Corrections = $firstPass.Count
+    Depths4to7 = $depths[4..7] -join '/'
+    Overlapping = $overlap
+    Replayed = $replayed
+    RemotePositionChanges = $changed
+    Dropped = $finish.stats.dropped
+    Reordered = $finish.stats.reordered
+    Draws = $finish.draws
+    DiagnosticHz = [math]::Round(1000000 * $total / $finish.elapsed_us,2)
+    FirstPassMedianMs = $sorted[[math]::Floor($sorted.Count / 2)] / 1000
+    FirstPassMaxMs = $sorted[-1] / 1000
+}

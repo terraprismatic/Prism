@@ -123,6 +123,33 @@ pub(super) fn capture(
     )
 }
 
+// A continuous session cannot restart its history when the free list
+// reaches a new block. Capture spare slots once, before the first live
+// prediction. Future captures inherit the same blocks and remain strict.
+pub(super) fn reserve_session(
+    stage: &mut Stage,
+    memory: &impl GameMemory,
+    manager: usize,
+    buffer: &mut [u8],
+) -> Result<()> {
+    let data = buffer
+        .get_mut(..BLOCK * STRIDE)
+        .ok_or("short sprite reserve scratch")?;
+    walk(stage, manager, RESERVE + 4 * BLOCK, |s, addr| {
+        if s.regions
+            .get(&addr)
+            .is_some_and(|r| r.kind == Kind::Core("sprites"))
+        {
+            return Ok(());
+        }
+        if block_count(s) >= MAX_BLOCKS || !memory.read(addr, data) {
+            return Err("unable to reserve animation groups");
+        }
+        s.insert(None, addr, Kind::Core("sprites"), data)
+    })?;
+    Ok(())
+}
+
 fn walk<M: GameMemory>(
     memory: &mut M,
     manager: usize,

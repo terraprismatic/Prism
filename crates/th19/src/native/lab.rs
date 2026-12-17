@@ -9,6 +9,7 @@ const STEAM: [u8; 28] = [
     0xbe, 0xa3, 0xb8, 0x3e, 0xbf, 0x35, 0x1f, 0x24, 0xcb, 0x66, 0xaf, 0x64,
 ];
 pub(super) static MODE: OnceLock<crate::stage::replay::Mode> = OnceLock::new();
+static AUTO_MENU: AtomicBool = AtomicBool::new(false);
 static VERIFIED: AtomicBool = AtomicBool::new(false);
 
 #[unsafe(no_mangle)]
@@ -107,6 +108,8 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         "offline-loop" => Some(Mode::Loop),
         "offline-late" => Some(Mode::Late),
         "offline-stream" => Some(Mode::Stream),
+        "offline-host" | "offline-host-auto" => Some(Mode::Host),
+        "offline-guest" | "offline-guest-auto" => Some(Mode::Guest),
         "offline-waves" => Some(Mode::Waves),
         "offline-pressure" => Some(Mode::Pressure),
         "offline-order" => Some(Mode::Order),
@@ -119,6 +122,7 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         "offline-rng" => Some(Mode::Rng),
         _ => return false,
     };
+    AUTO_MENU.store(mode.trim().ends_with("-auto"), Ordering::Relaxed);
     if CALLS.get().is_some() {
         return true;
     }
@@ -140,6 +144,18 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         (layout::ALLOCATE, prism_allocate as *const ()),
         (layout::FREE, prism_free as *const ()),
     ];
+    if selected.is_some_and(|m| m.seat().is_some()) {
+        sites.push((
+            layout::CallSite {
+                name: "lab_device_poll",
+                rva: 0x13459f,
+                instruction: [0xe8, 0xbc, 0x41, 0xf8, 0xff],
+                target: 0xb8760,
+                target_prefix: &[0x55, 0x8b, 0xec, 0x6a, 0xff],
+            },
+            poll_devices as *const (),
+        ));
+    }
     // The presentation modes have separate frame loops. All four pass
     // the same application object in ECX and use the same task dispatcher.
     for (update, draw) in [(0xb5d90, 0xb5e32), (0xb60d9, 0xb6189), (0xb6547, 0xb65e5)] {
@@ -246,4 +262,100 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
     }
     report(json!({"event":"offline_lab_loaded","pid":std::process::id()}));
     true
+}
+
+// The poll at 0x13459f returns before the gameplay input task runs.
+// Keep device discovery, pause controls and menus in the real dispatcher.
+unsafe extern "C" fn poll_devices() -> i32 {
+    let base = CALLS.get().expect("verified module").base;
+    // SAFETY: Verified no-argument cdecl call in the version-checked image.
+    let result =
+        unsafe { std::mem::transmute::<usize, unsafe extern "C" fn() -> i32>(base + 0xb8760)() };
+    if AUTO_MENU.load(Ordering::Relaxed) {
+        if crate::observe::word(&LocalMemory, base + layout::ROUND_ROOT) != Some(0) {
+            AUTO_MENU.store(false, Ordering::Relaxed);
+        } else {
+            menu_input(base);
+        }
+    }
+    crate::stage::replay::network::after_poll(base);
+    result
+}
+
+// Only the explicit -auto marker navigates. Pulse one known menu action
+// per half second, then let the real poll release it. Never send OS keys.
+fn menu_input(base: usize) {
+    use crate::input::InputBlock;
+    static POLLS: AtomicU32 = AtomicU32::new(0);
+    let tick = POLLS.fetch_add(1, Ordering::Relaxed);
+    if tick < 300 || !tick.is_multiple_of(36) {
+        return;
+    }
+    if tick > 1800 {
+        AUTO_MENU.store(false, Ordering::Relaxed);
+        return;
+    }
+    let Some((screen, cursor, count, mode, matchup, p1, p2)) = menu_state(&LocalMemory, base)
+    else {
+        return;
+    };
+    let action = match (screen, cursor, count, mode, matchup, p1, p2) {
+        (1, 0, 8, ..) | (8, 0..=2, 4, 2, 0, ..) => [0x20, 0, 0x20],
+        (1, 1, 8, ..) | (9, 0, 5, ..) | (8, 3, 4, 2, 0, ..) | (11, 0, 19, 2, 0, 0, 0..=1) => {
+            [1, 0, 1]
+        }
+        (11, 0, 19, 2, 0, 1, 0) => [0, 1, 0],
+        _ => return,
+    };
+    for (side, mask) in action.into_iter().enumerate() {
+        if mask == 0 {
+            continue;
+        }
+        let offset = base + layout::P1_INPUT + side * layout::INPUT_BLOCK_LEN;
+        let mut bytes = [0; layout::INPUT_BLOCK_LEN];
+        if crate::observe::word(&LocalMemory, offset) != Some(0)
+            || !LocalMemory.read(offset + 4 * layout::INPUT_BLOCK_LEN, &mut bytes)
+        {
+            return;
+        }
+        let Some(block) = InputBlock::decode(&bytes) else {
+            return;
+        };
+        let next = block.device_poll(mask);
+        // SAFETY: Only fixed v1.10c player and shared menu input blocks.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                next.words().as_ptr(),
+                offset as *mut u32,
+                next.words().len(),
+            )
+        };
+    }
+    report(
+        json!({"event":"menu_input","screen":screen,"cursor":cursor,"ready":[p1,p2],"action":action}),
+    );
+}
+
+fn menu_state(
+    memory: &impl GameMemory,
+    base: usize,
+) -> Option<(u32, u32, u32, u32, u32, u32, u32)> {
+    let read = |addr| crate::observe::word(memory, addr);
+    let app = read(base + layout::APP_ROOT)? as usize;
+    let (_, _, menu) = update_tasks(memory, app)?.into_iter().find(|t| t.0 == 11)?;
+    let screen = read(menu + 0x18)?;
+    let (p1, p2) = if screen == 11 {
+        (read(menu + 0x24)?, read(menu + 0x28)?)
+    } else {
+        (0, 0)
+    };
+    Some((
+        screen,
+        read(menu + 0x2c)?,
+        read(menu + 0x34)?,
+        read(base + layout::MODE)?,
+        read(base + layout::MATCHUP)?,
+        p1,
+        p2,
+    ))
 }

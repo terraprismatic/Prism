@@ -46,6 +46,23 @@ impl InputBlock {
         self.0[DISABLED] == 0
     }
 
+    // Between the native device poll and priority 21, only device
+    // clocks have advanced. The original task still owns gameplay edges.
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    pub(crate) fn device_poll(&self, buttons: u32) -> Self {
+        let mut next = self.clone();
+        next.advance(buttons);
+        for range in [
+            GAME_REPEAT..DURATION,
+            GAME_DURATION..GAME_DURATION + 32,
+            GAME..GAME + 5,
+            GAME_HELD..GAME_HELD + 1,
+        ] {
+            next.0[range.clone()].copy_from_slice(&self.0[range]);
+        }
+        next
+    }
+
     /// Rebuild the input poll's edge masks, repeat masks and timers from
     /// the previous block and a held-button word. Preserve unrelated fields.
     pub fn advance(&mut self, buttons: u32) {
