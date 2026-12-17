@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use trial::Allocations;
 mod animations;
 mod ecl;
+mod late;
 mod loop_test;
 pub(crate) mod retire;
 mod sequence;
@@ -95,6 +96,7 @@ fn schedule(memory: &impl GameMemory, base: usize, registry: &Allocations) -> Re
 
 #[derive(Default)]
 struct Run {
+    late: late::Delivery,
     order: sequence::Observer,
     progress: loop_test::Progress,
     history: History,
@@ -124,6 +126,8 @@ pub(crate) enum Mode {
     Loop,
     Waves,
     Pressure,
+    Late,
+    Stream,
     Order,
     Sequence,
     Remote,
@@ -132,8 +136,15 @@ pub(crate) enum Mode {
 }
 
 impl Mode {
+    pub(crate) fn is_late(self) -> bool {
+        matches!(self, Self::Late | Self::Stream)
+    }
+
     pub(crate) fn repeats(self) -> bool {
-        matches!(self, Self::Loop | Self::Waves | Self::Pressure)
+        matches!(
+            self,
+            Self::Loop | Self::Waves | Self::Pressure | Self::Late | Self::Stream
+        )
     }
 
     pub(crate) fn holds_enemies(self) -> bool {
@@ -146,6 +157,8 @@ impl Mode {
                 | Self::Loop
                 | Self::Waves
                 | Self::Pressure
+                | Self::Late
+                | Self::Stream
                 | Self::Sequence
         )
     }
@@ -208,7 +221,15 @@ pub(crate) fn observe(
             return;
         }
         let round = round.filter(|r| r.frame >= 420);
+        if mode.is_late()
+            && let Err(reason) = run.late.check_live(memory, base, round)
+        {
+            end(Err(reason));
+        }
         if mode.repeats() {
+            if mode == Mode::Stream && run.searched == 0 {
+                run.progress = loop_test::Progress::stream();
+            }
             match run.progress.advance(round, crate::native::draw_count()) {
                 Err(reason) => end(Err(reason)),
                 Ok(Some(event)) => {
@@ -225,6 +246,7 @@ pub(crate) fn observe(
                 crate::native::discard_retired(registry);
             }
             run.history.clear();
+            run.late.cancel("left active round");
             run.last_combat = None;
             return;
         };
@@ -250,6 +272,7 @@ pub(crate) fn observe(
                 crate::native::discard_retired(registry);
             }
             run.history.clear();
+            run.late.cancel(reason);
             if matches!(mode, Mode::Hit | Mode::Life | Mode::Sequence) || round.frame.is_multiple_of(30) {
                 report(json!({"event":"replay_skipped","frame":round.frame,"reason":reason}));
             }
@@ -279,6 +302,7 @@ pub(crate) fn before_draw(memory: &impl GameMemory, base: usize) {
                 manager,
                 last,
                 &mut run.rotation_scratch.borrow_mut(),
+                &mut Vec::new(),
                 |_, _| {},
             )
             .is_ok_and(|n| n > 0)
@@ -289,9 +313,116 @@ pub(crate) fn before_draw(memory: &impl GameMemory, base: usize) {
 }
 
 struct TickTrace {
+    effects: Vec<usize>,
     removed: usize,
     rng: Vec<(u32, usize, [u32; 4])>,
     rotations: usize,
+}
+
+fn capture_world(
+    stage: &mut Stage,
+    prior: Option<&Stage>,
+    memory: &impl GameMemory,
+    live: &Allocations,
+    root: usize,
+    scratch: &mut [u8],
+) -> Result<()> {
+    // Priority 34 updates three linked object lists. The list heads live
+    // in the task allocation but their payloads are separate allocations.
+    for (head, node_offset, len, name) in [
+        (0x3c, 0x50, 0x78, "world_1"),
+        (0x64, 0x94, 0x6ec, "world_2"),
+        (0x8c, 0x40, 0xa0, "world_3"),
+    ] {
+        let mut link = word(stage, root + head).ok_or("missing world list")? as usize;
+        let mut previous = root + head - 4;
+        let mut count = 0;
+        while link != 0 {
+            let address = link.checked_sub(node_offset).ok_or("bad world link")?;
+            let data = &mut scratch[..len];
+            if count == MAX_ENEMIES
+                || live.size(address) != Some(len)
+                || !memory.read(address, data)
+                || u32_at(data, node_offset) != address
+                || u32_at(data, node_offset + 8) != previous
+            {
+                return Err(name);
+            }
+            stage.insert(prior, address, Kind::Core(name), data)?;
+            previous = link;
+            link = u32_at(data, node_offset + 4);
+            count += 1;
+        }
+    }
+    Ok(())
+}
+
+fn read_stage(
+    memory: &impl GameMemory,
+    base: usize,
+    round: Round,
+    prior: Option<&Stage>,
+    tasks: &[Task],
+    live: &Allocations,
+    scratch: &mut Vec<u8>,
+) -> Result<Stage> {
+    let mut stage = capture_stage(memory, base, round, prior, scratch)?;
+    ecl::capture(&mut stage, prior, memory, live)?;
+    // The stage script stores a 41-entry wave table at 0x104c30.
+    // 0x104921 loads from it into the first shared variable. ECL
+    // resolves all four variable addresses at 0xfd63b..0xfd659.
+    let mut script = [0; (41 + 4) * 4];
+    let script_addr = base + 0x2374f0;
+    if !memory.read(script_addr, &mut script) {
+        return Err("unreadable enemy script globals");
+    }
+    stage.insert(prior, script_addr, Kind::Core("enemy_script"), &script)?;
+    for (index, t) in tasks.iter().enumerate() {
+        if t.priority == 14 {
+            if word(memory, base + 0x1d19bc) != Some(t.owner as u32) {
+                return Err("unknown animation owner");
+            }
+            animations::capture(&mut stage, prior, memory, t.owner, live, scratch)?;
+            continue;
+        }
+        if t.priority == 42 {
+            continue;
+        }
+        if let Some(r) = stage.regions.get(&t.owner) {
+            if r.len != t.len {
+                return Err("task length changed");
+            }
+            continue;
+        }
+        let data = &mut scratch[..t.len];
+        if !memory.read(t.owner, data) {
+            return Err("unreadable auxiliary task");
+        }
+        let side = usize::from(index > 0 && ORDER[index - 1] == t.priority);
+        stage.insert(prior, t.owner, Kind::Manager(side, t.priority), data)?;
+    }
+    let scenery = tasks
+        .iter()
+        .find(|t| t.priority == 22)
+        .ok_or("no background task")?
+        .owner;
+    animations::background(&mut stage, prior, memory, scenery, live, scratch)?;
+    let root = tasks
+        .iter()
+        .find(|t| t.priority == 34)
+        .ok_or("no world task")?
+        .owner;
+    capture_world(&mut stage, prior, memory, live, root, scratch)?;
+    for (&address, r) in &stage.regions {
+        if matches!(
+            r.kind,
+            Kind::Manager(..) | Kind::Enemy(..) | Kind::Core("match_task" | "round_controller")
+        ) && live.size(address) != Some(r.len)
+        {
+            return Err("untracked stage object");
+        }
+    }
+    Ok(stage)
 }
 
 impl Run {
@@ -317,101 +448,16 @@ impl Run {
         self.tasks = tasks;
         let prior = self.history.frames.back();
         let capture_start = Instant::now();
-        let mut stage = capture_stage(memory, base, round, prior, &mut self.history.scratch)?;
-        ecl::capture(&mut stage, prior, memory, &live)?;
-        // The stage script stores a 41-entry wave table at 0x104c30.
-        // 0x104921 loads from it into the first shared variable. ECL
-        // resolves all four variable addresses at 0xfd63b..0xfd659.
-        let mut script = [0; (41 + 4) * 4];
-        let script_addr = base + 0x2374f0;
-        if !memory.read(script_addr, &mut script) {
-            return Err("unreadable enemy script globals");
-        }
-        stage.insert(prior, script_addr, Kind::Core("enemy_script"), &script)?;
-        for (index, t) in self.tasks.iter().enumerate() {
-            if t.priority == 14 {
-                if word(memory, base + 0x1d19bc) != Some(t.owner as u32) {
-                    return Err("unknown animation owner");
-                }
-                animations::capture(
-                    &mut stage,
-                    prior,
-                    memory,
-                    t.owner,
-                    &live,
-                    &mut self.history.scratch,
-                )?;
-                continue;
-            }
-            if t.priority == 42 {
-                continue;
-            }
-            if let Some(r) = stage.regions.get(&t.owner) {
-                if r.len != t.len {
-                    return Err("task length changed");
-                }
-                continue;
-            }
-            let data = &mut self.history.scratch[..t.len];
-            if !memory.read(t.owner, data) {
-                return Err("unreadable auxiliary task");
-            }
-            let side = usize::from(index > 0 && ORDER[index - 1] == t.priority);
-            stage.insert(prior, t.owner, Kind::Manager(side, t.priority), data)?;
-        }
-        let scenery = self
-            .tasks
-            .iter()
-            .find(|t| t.priority == 22)
-            .ok_or("no background task")?
-            .owner;
-        animations::background(
-            &mut stage,
-            prior,
+        let stage = read_stage(
             memory,
-            scenery,
+            base,
+            round,
+            prior,
+            &self.tasks,
             &live,
             &mut self.history.scratch,
         )?;
-        let root = self
-            .tasks
-            .iter()
-            .find(|t| t.priority == 34)
-            .ok_or("no world task")?
-            .owner;
-        // Priority 34 updates three linked object lists. The list heads live
-        // in the task allocation but their payloads are separate allocations.
-        for (head, node_offset, len, name) in [
-            (0x3c, 0x50, 0x78, "world_1"),
-            (0x64, 0x94, 0x6ec, "world_2"),
-            (0x8c, 0x40, 0xa0, "world_3"),
-        ] {
-            let mut link = word(&stage, root + head).ok_or("missing world list")? as usize;
-            let mut count = 0;
-            while link != 0 {
-                let address = link.checked_sub(node_offset).ok_or("bad world link")?;
-                let data = &mut self.history.scratch[..len];
-                if count == MAX_ENEMIES
-                    || live.size(address) != Some(len)
-                    || !memory.read(address, data)
-                    || u32_at(data, node_offset) != address
-                {
-                    return Err(name);
-                }
-                stage.insert(prior, address, Kind::Core(name), data)?;
-                link = u32_at(data, node_offset + 4);
-                count += 1;
-            }
-        }
-        for (&address, r) in &stage.regions {
-            if matches!(
-                r.kind,
-                Kind::Manager(..) | Kind::Enemy(..) | Kind::Core("match_task" | "round_controller")
-            ) && live.size(address) != Some(r.len)
-            {
-                return Err("untracked stage object");
-            }
-        }
+        let script_addr = base + 0x2374f0;
         let capture_us = capture_start.elapsed().as_micros() as u64;
         if round.frame.is_multiple_of(240) {
             report(
@@ -419,13 +465,20 @@ impl Run {
             );
         }
         let births = if let Some(previous) = prior {
-            let serials = spawns::transition(
-                previous,
-                &stage,
-                self.generation,
-                &live,
-                mode.holds_enemies(),
-            )?;
+            if mode.is_late() && !previous.same_roots(&stage) {
+                let changed = |a: &Stage, b: &Stage| {
+                    a.regions
+                        .iter()
+                        .filter(|&(addr, r)| {
+                            !matches!(r.kind, Kind::Enemy(..)) && !b.regions.contains_key(addr)
+                        })
+                        .map(|(_, r)| format!("{:?}", r.kind))
+                        .collect::<Vec<_>>()
+                };
+                report(json!({"event":"late_owners","frame":round.frame,
+                    "added":changed(&stage,previous),"lost":changed(previous,&stage)}));
+            }
+            let serials = spawns::transition(previous, &stage, self.generation, &live, mode)?;
             if mode.holds_enemies() {
                 retire::capture(Some(previous), &stage, &live)?;
             }
@@ -460,6 +513,17 @@ impl Run {
             unsafe { crate::native::release_retired(expired) };
         }
         let spawn_count: usize = self.births.iter().skip(1).map(Vec::len).sum();
+        if mode.is_late()
+            && !self.late.due(
+                round,
+                self.history.frames.len(),
+                rewind,
+                self.progress.ready(round.frame),
+                crate::native::draw_count(),
+            )?
+        {
+            return Ok(());
+        }
         if self.history.frames.len() != rewind + 1
             || (mode.repeats() && !self.progress.ready(round.frame))
             || (matches!(
@@ -474,8 +538,9 @@ impl Run {
         {
             return Ok(());
         }
-        let from = self.history.checkpoint(rewind)?;
-        let present = self.history.checkpoint(0)?;
+        // Exactly rewind + 1 entries were required above.
+        let from = self.history.frames.front().ok_or("missing initial state")?;
+        let present = self.history.frames.back().ok_or("missing present")?;
         let mut removals = Vec::new();
         if mode.holds_enemies() {
             for (a, b) in self
@@ -511,7 +576,7 @@ impl Run {
             for sample in &self.history.frames {
                 combat.push(Combat::read(sample, base)?);
             }
-            if mode.repeats() {
+            if mode.repeats() && !mode.is_late() {
                 if mode == Mode::Pressure
                     && self.history.frames.iter().any(|s| s.round.inputs[1] != 0)
                 {
@@ -528,7 +593,8 @@ impl Run {
                 {
                     return Ok(());
                 }
-            } else if !combat.windows(2).take(4).any(|w| w[0].event(w[1], mode)) {
+            } else if !mode.is_late() && !combat.windows(2).take(4).any(|w| w[0].event(w[1], mode))
+            {
                 return Ok(());
             }
         }
@@ -616,11 +682,20 @@ impl Run {
                 return Err("input replay preflight failed");
             }
         }
-        if differences(memory, present, &mut vec![])? != (vec![], 0, 0) {
+        if !matches_checkpoint(memory, present, &mut self.history.scratch) {
             return Err("current bytes changed");
         }
         if mode.holds_enemies() {
             retire::start(&self.history.frames, &live)?;
+        }
+        if mode.is_late() {
+            drop(live);
+            // From here any failure is fatal, including validation of the
+            // corrected branch. Never resume a partially rewound match.
+            if let Err(reason) = self.deliver(memory, base, registry, capture_start, &combat) {
+                end(Err(reason));
+            }
+            return Ok(());
         }
         report(json!({
             "event":"replay_begin", "mode":format!("{mode:?}"),
@@ -631,7 +706,7 @@ impl Run {
             }).count(),
             "frame":round.frame, "from":from.frame(), "sprite_groups":animations::block_count(from),
             "effect_bytes":from.regions.values().filter(|r|r.kind==Kind::Core("background_effect")).map(|r|r.len).collect::<Vec<_>>(),
-            "sprite_effect_bytes":from.regions.values().filter(|r|r.kind==Kind::Core("sprite_effect")).map(|r|r.len).collect::<Vec<_>>(),
+            "sprite_effect_bytes":from.regions.values().filter(|r|matches!(r.kind,Kind::Core("sprite_effect"|"sprite_effect_5"))).map(|r|r.len).collect::<Vec<_>>(),
             "ecl_contexts":ecl::count(from),
             "bytes":from.bytes, "enemies":from.enemies, "bullets":from.bullets,
             "inputs":self.history.frames.iter().map(|f|f.round.inputs).collect::<Vec<_>>()
@@ -793,7 +868,7 @@ impl Run {
                 // Pressure tests run the prediction without any knowledge
                 // of the original constructor sequence or storage slots.
                 let tape: &[u64] = if mode == Mode::Pressure { &[] } else { births };
-                self.tick(base, registry, &predicted, tape)?;
+                self.tick(base, registry, &predicted, tape, self.generation)?;
                 let live = registry.lock().map_err(|_| "registry unavailable")?;
                 if live.sequence() != self.generation {
                     return Err("prediction changed enemy storage");
@@ -941,7 +1016,7 @@ impl Run {
         mode: Mode,
     ) -> Result<TickTrace> {
         if !mode.holds_enemies() {
-            return self.tick(base, registry, poll, births);
+            return self.tick(base, registry, poll, births, self.generation);
         }
         let before = &self.history.frames[index];
         let after = &self.history.frames[index + 1];
@@ -949,7 +1024,7 @@ impl Run {
             let live = registry.lock().map_err(|_| "registry unavailable")?;
             retire::begin(before, &live)?;
         }
-        let mut trace = self.tick(base, registry, poll, births)?;
+        let mut trace = self.tick(base, registry, poll, births, self.generation)?;
         let live = registry.lock().map_err(|_| "registry unavailable")?;
         trace.removed = retire::finish(before, after, &live)?;
         Ok(trace)
@@ -961,6 +1036,7 @@ impl Run {
         registry: &Mutex<Allocations>,
         poll: &Poll,
         births: &[u64],
+        generation: u64,
     ) -> Result<TickTrace> {
         spawns::begin(births)?;
         // Log the exact task where a random stream advances. A later pass
@@ -1007,13 +1083,13 @@ impl Run {
                 return Err("task requested a control flow change");
             }
             let live = registry.lock().map_err(|_| "registry unavailable")?;
-            if live.sequence() != self.generation {
+            if live.sequence() != spawns::expected(generation) {
                 let frame = Round::human_versus(&crate::native::LocalMemory, base).map(|r| r.frame);
                 report(json!({
                     "event":"unexpected_allocation", "frame":frame,
                     "priority":task.priority, "task_index":index,
                     "expected_spawns":births.len(), "last_change":live.last_change,
-                    "generation_before":self.generation, "generation_after":live.sequence()
+                    "generation_before":generation, "generation_after":live.sequence()
                 }));
                 return Err("replay changed allocation lifetimes");
             }
@@ -1038,14 +1114,18 @@ impl Run {
         spawns::finish()?;
         let live = registry.lock().map_err(|_| "registry unavailable")?;
         let manager = self.tasks[0].owner;
-        if live.sequence() != self.generation || live.size(manager) != Some(animations::LEN) {
+        if live.sequence() != spawns::expected(generation)
+            || live.size(manager) != Some(animations::LEN)
+        {
             return Err("animation owner changed");
         }
+        let mut effects = Vec::new();
         let rotations = animations::rotations(
             &crate::native::LocalMemory,
             manager,
             self.history.frames.front().ok_or("missing initial frame")?,
             &mut self.rotation_scratch.borrow_mut(),
+            &mut effects,
             |address, value| {
                 // SAFETY: The registered animation manager remains locked and
                 // rotations only visits checked axes of linked pool slots.
@@ -1053,6 +1133,7 @@ impl Run {
             },
         )?;
         Ok(TickTrace {
+            effects,
             removed: 0,
             rng: rng_trace,
             rotations,
@@ -1076,8 +1157,25 @@ fn check_prediction(
     if let Some(roster) = prediction {
         roster.validate(memory, base)?;
     }
+    check_links(memory, expected, prediction.is_some(), false)
+}
+
+fn check_links(
+    memory: &impl GameMemory,
+    expected: &Stage,
+    independent_enemies: bool,
+    independent_world: bool,
+) -> Result<()> {
     for (&address, region) in &expected.regions {
-        if prediction.is_some() && matches!(region.kind, Kind::Enemy(..) | Kind::Manager(_, 35)) {
+        if independent_world
+            && matches!(
+                region.kind,
+                Kind::Manager(_, 34) | Kind::Core("world_1" | "world_2" | "world_3")
+            )
+        {
+            continue;
+        }
+        if independent_enemies && matches!(region.kind, Kind::Enemy(..) | Kind::Manager(_, 35)) {
             continue;
         }
         // Check intrusive list membership, generation and owner, including
@@ -1152,21 +1250,36 @@ unsafe fn restore_current(
     Ok(bytes)
 }
 
-unsafe fn install(old: &Stage, present: &Stage) {
+// For the first rewind only, present was compared against live memory
+// at this same boundary. Shared pages can be skipped without reading
+// another 22 MB. Retired objects have no present image and must be
+// restored in full, including their final partial page.
+//
+// SAFETY: The caller must hold the allocation registry, validate all
+// region identities (including retained storage) and exclude game tasks.
+unsafe fn install(old: &Stage, present: &Stage) -> usize {
+    let mut copied = 0;
     for (&addr, region) in &old.regions {
+        let current = present.regions.get(&addr);
         for (i, page) in region.pages.iter().enumerate() {
-            let current = &present.regions[&addr].pages[i];
-            if !Arc::ptr_eq(page, current) && page != current {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        page.as_ptr(),
-                        (addr + i * PAGE) as *mut u8,
-                        page.len(),
-                    );
-                }
+            if current
+                .and_then(|r| r.pages.get(i))
+                .is_some_and(|now| Arc::ptr_eq(page, now) || same_page(page, now))
+            {
+                continue;
             }
+            // SAFETY: The caller verified storage for every old region.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    page.as_ptr(),
+                    (addr + i * PAGE) as *mut u8,
+                    page.len(),
+                );
+            }
+            copied += page.len();
         }
     }
+    copied
 }
 
 unsafe fn apply_input(base: usize, poll: &Poll) {
@@ -1250,6 +1363,52 @@ fn sprite_offset(kind: Kind, offset: usize) -> Option<usize> {
         }
         _ => None,
     }
+}
+
+// Exact checks need no per-word diagnostic classification. Compare in
+// cache-sized chunks, reusing scratch storage even for the two 8 MiB
+// pools. Continue to validate native reads via GameMemory.
+fn matches_checkpoint(memory: &impl GameMemory, expected: &Stage, buffer: &mut Vec<u8>) -> bool {
+    check_pages(memory, expected, None, buffer)
+}
+
+// A first install can skip reads of entire unchanged chunks. Every byte
+// was just checked at preflight, no native tasks have run, and install
+// never writes pages shared by identity. Never skip on a second rewind.
+fn check_pages(
+    memory: &impl GameMemory,
+    expected: &Stage,
+    verified: Option<&Stage>,
+    buffer: &mut Vec<u8>,
+) -> bool {
+    const CHUNK: usize = 32 * PAGE;
+    for (&addr, r) in &expected.regions {
+        let extent = r.len.min(CHUNK);
+        if buffer.len() < extent {
+            buffer.resize(extent, 0);
+        }
+        let known = verified.and_then(|stage| stage.regions.get(&addr));
+        for offset in (0..r.len).step_by(CHUNK) {
+            let start = offset / PAGE;
+            let end = (start + CHUNK / PAGE).min(r.pages.len());
+            if known.is_some_and(|region| {
+                region.pages.len() == r.pages.len()
+                    && (start..end).all(|i| Arc::ptr_eq(&region.pages[i], &r.pages[i]))
+            }) {
+                continue;
+            }
+            let data = &mut buffer[..(r.len - offset).min(CHUNK)];
+            if !memory.read(addr + offset, data)
+                || data
+                    .chunks(PAGE)
+                    .enumerate()
+                    .any(|(i, page)| !same_page(page, &r.pages[offset / PAGE + i]))
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn differences(
@@ -1450,6 +1609,66 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_check_catches_page_boundaries_and_tail_without_render_exceptions() {
+        let round = Round {
+            address: 1,
+            frame: 1,
+            flags: layout::ROUND_ACTIVE,
+            inputs: [0; 2],
+        };
+        let mut data = vec![0; 70 * PAGE + 3];
+        let snapshot = |data: &[u8]| {
+            let mut stage = Stage::empty(round);
+            stage
+                .insert(None, 0x10000, Kind::Core("sprites"), data)
+                .unwrap();
+            stage
+        };
+        let original = snapshot(&data);
+        let mut scratch = Vec::new();
+        assert!(matches_checkpoint(&original, &original, &mut scratch));
+        assert!(!matches_checkpoint(
+            &Stage::empty(round),
+            &original,
+            &mut scratch
+        ));
+        for offset in [
+            0x4b8,
+            PAGE - 1,
+            PAGE,
+            32 * PAGE,
+            64 * PAGE - 1,
+            data.len() - 1,
+        ] {
+            data[offset] = 1;
+            let mut present = Stage::empty(round);
+            present
+                .insert(Some(&original), 0x10000, Kind::Core("sprites"), &data)
+                .unwrap();
+            // Even a single changed page in an otherwise shared chunk
+            // must be read back on the first pass.
+            assert!(!check_pages(
+                &present,
+                &original,
+                Some(&present),
+                &mut scratch
+            ));
+            assert!(check_pages(
+                &original,
+                &original,
+                Some(&present),
+                &mut scratch
+            ));
+            assert!(!matches_checkpoint(
+                &snapshot(&data),
+                &original,
+                &mut scratch
+            ));
+            data[offset] = 0;
+        }
+    }
+
+    #[test]
     fn restore_includes_a_prediction_only_page_and_a_short_tail() {
         let round = Round {
             address: 1,
@@ -1470,7 +1689,14 @@ mod tests {
             .insert(Some(&initial), addr, Kind::Manager(0, 28), &data)
             .unwrap();
         // SAFETY: The vector owns the only destination and has not moved.
-        unsafe { install(&initial, &wrong) };
+        assert_eq!(unsafe { install(&initial, &wrong) }, PAGE + 12);
+        assert_eq!(unsafe { install(&initial, &initial) }, 0);
+        // Simulate a detached object whose backing storage is still held.
+        data.fill(9);
+        assert_eq!(
+            unsafe { install(&initial, &Stage::empty(round)) },
+            PAGE + 12
+        );
         assert!(data.iter().all(|&x| x == 0));
         data[0x698] = 52;
         data[PAGE + 11] = 66;

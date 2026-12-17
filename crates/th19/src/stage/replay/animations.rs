@@ -104,7 +104,14 @@ pub(super) fn capture(
             ensure(stage, address)?;
         }
     }
-    let sprites = walk(stage, manager, RESERVE, |s, addr| ensure(s, addr))?;
+    // A terminal audit has no next prediction. Check the same free list
+    // horizon used by validate(), without extending the saved pool.
+    let reserve = if prior.is_some_and(|p| p.frame() == stage.frame()) {
+        VALIDATE_FREE
+    } else {
+        RESERVE
+    };
+    let sprites = walk(stage, manager, reserve, |s, addr| ensure(s, addr))?;
     effects(
         stage,
         prior,
@@ -174,7 +181,7 @@ pub(super) fn validate(memory: &impl GameMemory, manager: usize, stage: &Stage) 
         != stage
             .regions
             .values()
-            .filter(|r| r.kind == Kind::Core("sprite_effect"))
+            .filter(|r| matches!(r.kind, Kind::Core("sprite_effect" | "sprite_effect_5")))
             .count()
     {
         return Err("prediction changed active sprite effects");
@@ -185,7 +192,7 @@ pub(super) fn validate(memory: &impl GameMemory, manager: usize, stage: &Stage) 
         if !stage
             .regions
             .get(&address)
-            .is_some_and(|r| r.kind == Kind::Core("sprite_effect"))
+            .is_some_and(|r| matches!(r.kind, Kind::Core("sprite_effect" | "sprite_effect_5")))
         {
             return Err("untracked sprite effect");
         }
@@ -240,6 +247,7 @@ pub(super) fn rotations(
     manager: usize,
     checkpoint: &Stage,
     scratch: &mut Vec<u8>,
+    effects: &mut Vec<usize>,
     mut apply: impl FnMut(usize, u32),
 ) -> Result<usize> {
     let pool = manager.checked_add(POOL).ok_or("animation base overflow")?;
@@ -278,6 +286,12 @@ pub(super) fn rotations(
                 return Err("invalid active sprite");
             }
             node = u32_at(slot, 0x510);
+            if u32_at(slot, 0x570) != 0 && u32_at(slot, 0x5f8) == 5 {
+                if u32_at(slot, 0x574) != 0x108 {
+                    return Err("wrong type 5 sprite storage");
+                }
+                effects.push(u32_at(slot, 0x570));
+            }
             if !wraps_child(slot) {
                 continue;
             }
@@ -323,7 +337,15 @@ fn effects(
         if !memory.read(ptr, bytes) {
             return Err("unreadable animation effect");
         }
-        stage.insert(prior, ptr, Kind::Core(name), bytes)?;
+        let kind = if name == "sprite_effect" && callback == 5 {
+            if !live.is_array(ptr) {
+                return Err("wrong allocator for type 5 sprite");
+            }
+            Kind::Core("sprite_effect_5")
+        } else {
+            Kind::Core(name)
+        };
+        stage.insert(prior, ptr, kind, bytes)?;
     }
     Ok(())
 }
@@ -523,9 +545,14 @@ mod tests {
                 .insert(None, address, Kind::Core("sprites"), &data)
                 .unwrap();
             let mut changed = Vec::new();
-            let result = rotations(&stage, manager, &stage, &mut Vec::new(), |addr, value| {
-                changed.push((addr, value))
-            });
+            let result = rotations(
+                &stage,
+                manager,
+                &stage,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                |addr, value| changed.push((addr, value)),
+            );
             assert_eq!(changed, vec![(address + 0x44, 0xbec919a0)]);
             assert_eq!(result.is_err(), cycle);
         }
@@ -661,7 +688,7 @@ mod tests {
         let mut effect = vec![0u8; 0x108];
         let ptr = effect.as_mut_ptr();
         // SAFETY: The effect buffer stays allocated throughout both captures.
-        unsafe { live.register(ptr, effect.len()) };
+        unsafe { live.register_array(ptr, effect.len()) };
         put(&mut effect, 0xf8, 19);
         memory
             .insert(None, ptr.addr(), Kind::Core("source"), &effect)

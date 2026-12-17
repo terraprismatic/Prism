@@ -57,8 +57,8 @@ pub(super) fn capture(
     Ok(())
 }
 
-// The native allocator hooks reject any creation or destruction during
-// correction. Also reject relinking of surviving parallel scripts.
+// Predictions against a recorded timeline must preserve parallel script
+// links. Late inputs use a separate per-tick roster on the corrected path.
 pub(super) fn validate(memory: &impl GameMemory, expected: &Stage) -> Result<()> {
     for (&addr, region) in &expected.regions {
         let fields: &[usize] = match region.kind {

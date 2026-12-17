@@ -33,7 +33,14 @@ const BG_ALLOCATE: usize = 0x7a4d0;
 const BG_FREE: usize = 0x7a4db;
 unsafe extern "C" fn allocate_background(len: usize) -> *mut c_void {
     let native = CALLS.get().expect("initialized native module");
-    // SAFETY: The versioned call in the background constructor is verified below.
+    let effect = len == 0x108 && MODE.get().is_some_and(|m| m.is_late());
+    if effect
+        && let Some(registry) = TRACKED.get()
+        && let Some(ptr) = crate::stage::replay::spawns::take(len, registry)
+    {
+        return ptr.cast();
+    }
+    // SAFETY: Only calls to the verified array allocator are redirected here.
     let ptr = unsafe { std::mem::transmute::<usize, Allocate>(native.base + BG_ALLOCATE)(len) };
     if !ptr.is_null()
         && let Some(live) = TRACKED.get()
@@ -41,19 +48,37 @@ unsafe extern "C" fn allocate_background(len: usize) -> *mut c_void {
     {
         // SAFETY: Only the matching destructor releases the returned array.
         unsafe {
-            live.register(ptr.cast(), len);
+            live.register_array(ptr.cast(), len);
+            if effect {
+                crate::stage::replay::spawns::record(ptr.cast(), len, live.sequence());
+            }
         }
     }
     ptr
 }
 unsafe extern "C" fn free_background(ptr: *mut c_void) {
-    let native = CALLS.get().expect("initialized native module");
     if !ptr.is_null()
         && let Some(live) = TRACKED.get()
         && let Ok(mut live) = live.lock()
     {
+        if MODE.get().is_some_and(|mode| mode.holds_enemies()) && live.is_array(ptr.addr()) {
+            match crate::stage::replay::retire::defer(ptr.addr(), &live) {
+                Ok(true) => return,
+                Ok(false) => {}
+                Err(reason) => {
+                    report(json!({"event":"replay_end","result":{"Err":reason}}));
+                    std::process::exit(1);
+                }
+            }
+        }
         live.remove(ptr.cast());
     }
+    // SAFETY: Original release, forwarded once after the registry check.
+    unsafe { release_array(ptr) }
+}
+
+pub(super) unsafe fn release_array(ptr: *mut c_void) {
+    let native = CALLS.get().expect("initialized native module");
     // SAFETY: Forward the original background destructor call unchanged.
     unsafe { std::mem::transmute::<usize, Free>(native.base + BG_FREE)(ptr) }
 }
@@ -80,6 +105,8 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         "offline-retire" => Some(Mode::Retire),
         "offline-mixed" => Some(Mode::Mixed),
         "offline-loop" => Some(Mode::Loop),
+        "offline-late" => Some(Mode::Late),
+        "offline-stream" => Some(Mode::Stream),
         "offline-waves" => Some(Mode::Waves),
         "offline-pressure" => Some(Mode::Pressure),
         "offline-order" => Some(Mode::Order),
@@ -138,6 +165,9 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
             (0x16b5e7, "ecl_node_free"),
             (0x0f327, "ecl_context_reset"),
             (0x0f357, "ecl_node_reset"),
+            (0x11c891, "world_1_free"),
+            (0x11c209, "world_2_free"),
+            (0x11b44a, "world_3_free"),
         ] {
             let mut site = layout::FREE;
             site.rva = rva;

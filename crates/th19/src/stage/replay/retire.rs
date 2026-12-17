@@ -1,4 +1,4 @@
-//! Hold the game's backing storage for verified linked enemies until the
+//! Hold the game's backing storage for verified linked enemies and stage objects until the
 //! oldest checkpoint expires. The destructor still runs. We intercept only
 //! the final release on the gameplay thread, never an arbitrary heap free.
 use super::*;
@@ -7,11 +7,11 @@ use std::collections::BTreeSet;
 #[derive(Default)]
 struct Retirements {
     // Address -> original allocation serial, derived from the last capture.
-    watched: BTreeMap<usize, u64>,
+    watched: BTreeMap<usize, (u64, usize)>,
     speculative: BTreeSet<usize>,
     // A free is a notification from the game, not an instruction to replay.
     observed: BTreeSet<usize>,
-    held: BTreeMap<usize, u64>,
+    held: BTreeMap<usize, (u64, usize)>,
     replaying: bool,
 }
 
@@ -22,18 +22,24 @@ impl Retirements {
         self.watched.clear();
         self.speculative.clear();
         for (&address, region) in &stage.regions {
-            if matches!(region.kind, Kind::Enemy(..)) {
-                if region.len != ENEMY_LEN || live.size(address) != Some(ENEMY_LEN) {
+            if let Some(len) = region.kind.retained_len() {
+                if region.len != len
+                    || live.size(address) != Some(len)
+                    || live.is_array(address) != (region.kind == Kind::Core("sprite_effect_5"))
+                {
                     return Err("enemy storage changed");
                 }
                 let serial = live.born(address).ok_or("missing enemy allocation")?;
-                self.watched.insert(address, serial);
+                self.watched.insert(address, (serial, len));
             }
         }
         Ok(())
     }
 
     fn defer(&mut self, address: usize, live: &Allocations) -> Result<bool> {
+        if spawns::discarded(address) {
+            return Err("release of discarded prediction");
+        }
         if self.observed.contains(&address) || (!self.replaying && self.held.contains_key(&address))
         {
             return Err("duplicate enemy release");
@@ -45,20 +51,20 @@ impl Retirements {
             self.observed.insert(address);
             return Ok(true);
         }
-        let Some(&serial) = self.watched.get(&address) else {
+        let Some(&(serial, len)) = self.watched.get(&address) else {
             if self.held.contains_key(&address) {
                 return Err("release of detached enemy");
             }
             return Ok(false);
         };
-        if live.size(address) != Some(ENEMY_LEN) || live.born(address) != Some(serial) {
+        if live.size(address) != Some(len) || live.born(address) != Some(serial) {
             return Err("stale enemy release");
         }
         if !self.replaying {
             if self.held.len() >= 2 * MAX_ENEMIES {
                 return Err("enemy retention limit");
             }
-            self.held.insert(address, serial);
+            self.held.insert(address, (serial, len));
         }
         self.observed.insert(address);
         Ok(true)
@@ -70,9 +76,9 @@ impl Retirements {
             return Err("enemy unlink and release disagree");
         }
         for &address in &removed {
-            if live.born(address) != self.watched.get(&address).copied()
-                || live.size(address) != Some(ENEMY_LEN)
-            {
+            if self.watched.get(&address).is_none_or(|&identity| {
+                live.born(address).zip(live.size(address)) != Some(identity)
+            }) {
                 return Err("enemy identity changed at release");
             }
         }
@@ -93,8 +99,8 @@ impl Retirements {
         if missing.len() != self.held.len()
             || !self.observed.is_empty()
             || missing.iter().any(|addr| {
-                self.held.get(addr).is_none_or(|&serial| {
-                    live.born(*addr) != Some(serial) || live.size(*addr) != Some(ENEMY_LEN)
+                self.held.get(addr).is_none_or(|&(serial, len)| {
+                    live.born(*addr) != Some(serial) || live.size(*addr) != Some(len)
                 })
             })
         {
@@ -140,17 +146,23 @@ pub(super) fn capture(prior: Option<&Stage>, current: &Stage, live: &Allocations
     })
 }
 
-// Only the original forward timeline can return retained storage.
-// Keep every enemy referenced by any checkpoint, including those born
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Release {
+    Object(usize),
+    Array(usize),
+}
+
+// Only the committed timeline can return retained storage.
+// Keep every object referenced by any checkpoint, including those born
 // after the oldest frame and already gone from the newest one.
 pub(crate) fn collect(
     live: &mut Allocations,
     history: Option<&VecDeque<Stage>>,
-) -> Result<Vec<usize>> {
+) -> Result<Vec<Release>> {
     STATE.with_borrow_mut(|s| {
         if s.replaying
-            || s.held.iter().any(|(&addr, &serial)| {
-                live.born(addr) != Some(serial) || live.size(addr) != Some(ENEMY_LEN)
+            || s.held.iter().any(|(&addr, &(serial, len))| {
+                live.born(addr) != Some(serial) || live.size(addr) != Some(len)
             })
         {
             return Err("unsafe deferred release");
@@ -163,10 +175,14 @@ pub(crate) fn collect(
                 {
                     return Err("retained enemy is still active");
                 }
-                addresses.push(addr);
+                addresses.push(if live.is_array(addr) {
+                    Release::Array(addr)
+                } else {
+                    Release::Object(addr)
+                });
             }
         }
-        for &addr in &addresses {
+        for &(Release::Array(addr) | Release::Object(addr)) in &addresses {
             s.held.remove(&addr);
             live.remove(addr as *mut u8);
         }
@@ -203,6 +219,61 @@ pub(super) fn resume(frames: &VecDeque<Stage>, live: &Allocations) -> Result<()>
         s.watch(present, live)?;
         s.replaying = false;
         Ok(())
+    })
+}
+
+// Both paths share a checkpoint, then allocate independently. A death
+// on the rejected path must never free a surviving corrected object.
+// Conversely a newly corrected death must be released even when it was
+// still alive in the last displayed frame.
+pub(super) fn adopt(
+    predicted: &VecDeque<Stage>,
+    corrected: &VecDeque<Stage>,
+    live: &Allocations,
+) -> Result<usize> {
+    STATE.with_borrow_mut(|s| {
+        if !s.replaying || corrected.len() != predicted.len() {
+            return Err("invalid correction history");
+        }
+        s.verify(predicted, live)?;
+        let start = predicted.front().ok_or("missing prediction")?;
+        let last = predicted.back().ok_or("missing prediction")?;
+        let now = corrected.back().ok_or("missing correction")?;
+        if last.frame() != now.frame() || last.round.address != now.round.address {
+            return Err("different correction boundary");
+        }
+        let mut held = s.held.clone();
+        held.retain(|addr, _| !now.regions.contains_key(addr));
+        for (a, b) in corrected.iter().zip(corrected.iter().skip(1)) {
+            for addr in removed(a, b)? {
+                let len = a.regions[&addr].kind.retained_len().ok_or("lost owner")?;
+                let serial = live.born(addr).ok_or("lost corrected storage")?;
+                if live.size(addr) != Some(len) || now.regions.contains_key(&addr) {
+                    return Err("corrected release still linked or resized");
+                }
+                held.insert(addr, (serial, len));
+            }
+        }
+        let mut discarded = BTreeSet::new();
+        for (&addr, r) in &last.regions {
+            if start.regions.contains_key(&addr) {
+                continue;
+            }
+            if now.regions.contains_key(&addr)
+                || held.contains_key(&addr)
+                || r.kind.retained_len() != Some(r.len)
+                || live.size(addr) != Some(r.len)
+            {
+                return Err("prediction storage escaped into correction");
+            }
+            discarded.insert(addr);
+        }
+        let count = discarded.len();
+        s.watch(now, live)?;
+        spawns::quarantine(discarded, live)?;
+        s.held = held;
+        s.replaying = false;
+        Ok(count)
     })
 }
 
@@ -348,18 +419,21 @@ impl Prediction {
                     }
                     continue;
                 }
-                let serial = s
+                let (serial, len) = s
                     .watched
                     .remove(&address)
                     .ok_or("unknown predicted release")?;
-                if live.born(address) != Some(serial) || live.size(address) != Some(ENEMY_LEN) {
+                if len != ENEMY_LEN
+                    || live.born(address) != Some(serial)
+                    || live.size(address) != Some(ENEMY_LEN)
+                {
                     return Err("predicted release lost storage");
                 }
             }
             for address in created {
                 if let Some(serial) = live.born(address) {
                     if live.size(address) != Some(ENEMY_LEN)
-                        || s.watched.insert(address, serial).is_some()
+                        || s.watched.insert(address, (serial, ENEMY_LEN)).is_some()
                     {
                         return Err("invalid predicted birth");
                     }
@@ -521,9 +595,40 @@ mod tests {
         assert!(defer(a, &live).unwrap());
         assert_eq!(finish(&history[0], &history[1], &live), Ok(1));
         resume(&history, &live).unwrap();
-        assert_eq!(collect(&mut live, None).unwrap(), vec![a]);
+        assert_eq!(collect(&mut live, None).unwrap(), vec![Release::Object(a)]);
         assert_eq!(live.size(b), Some(ENEMY_LEN));
     }
+    #[test]
+    fn commit_reverses_a_predicted_death_and_releases_the_corrected_victim() {
+        let mut live = Allocations::default();
+        let mut storage = std::array::from_fn::<_, 4, _>(|_| vec![0u8; ENEMY_LEN]);
+        let [a, b, predicted, actual] = storage.each_mut().map(|bytes| {
+            let ptr = bytes.as_mut_ptr();
+            // SAFETY: All four allocations are distinct and outlive both paths.
+            unsafe { live.register(ptr, ENEMY_LEN) };
+            ptr.addr()
+        });
+        let first = linked([&[a], &[b]]);
+        let old = VecDeque::from([first.clone(), linked([&[predicted], &[b]])]);
+        let new = VecDeque::from([first, linked([&[a], &[actual]])]);
+        capture(None, &old[0], &live).unwrap();
+        assert!(defer(a, &live).unwrap());
+        capture(Some(&old[0]), &old[1], &live).unwrap();
+        start(&old, &live).unwrap();
+        for _ in 0..2 {
+            begin(&new[0], &live).unwrap();
+            assert!(defer(b, &live).unwrap());
+            assert_eq!(finish(&new[0], &new[1], &live), Ok(1));
+        }
+        assert!(adopt(&old, &old, &live).is_err());
+        assert_eq!(adopt(&old, &new, &live), Ok(1));
+        assert_eq!(collect(&mut live, None).unwrap(), vec![Release::Object(b)]);
+        assert!(defer(predicted, &live).is_err());
+        for addr in [a, predicted, actual] {
+            assert_eq!(live.size(addr), Some(ENEMY_LEN));
+        }
+    }
+
     #[test]
     fn deferred_enemy_release_rewinds_without_reusing_or_freeing_storage() {
         let mut live = Allocations::default();
@@ -563,7 +668,77 @@ mod tests {
         let frames = VecDeque::from([first, last]);
         resume(&frames, &live).unwrap();
         assert!(resume(&frames, &live).is_err());
-        assert_eq!(collect(&mut live, None), Ok(vec![ptr.addr()]));
+        assert_eq!(
+            collect(&mut live, None),
+            Ok(vec![Release::Object(ptr.addr())])
+        );
+    }
+
+    #[test]
+    fn stage_objects_replay_only_at_their_recorded_sizes_and_release_once() {
+        let mut live = Allocations::default();
+        for (name, len) in [
+            ("world_1", 0x78),
+            ("world_2", 0x6ec),
+            ("world_3", 0xa0),
+            ("ecl_context", 0x1208),
+            ("ecl_node", 0x10),
+            ("sprite_effect_5", 0x108),
+        ] {
+            let prior = live.sequence();
+            let mut data = vec![7u8; len];
+            let ptr = data.as_mut_ptr();
+            let mut history = VecDeque::from([stage(), stage(), stage()]);
+            capture(None, &history[0], &live).unwrap();
+            // SAFETY: The private vector remains live through every pass.
+            unsafe {
+                if len == 0x108 {
+                    live.register_array(ptr, len);
+                } else {
+                    live.register(ptr, len);
+                }
+                spawns::record(ptr, len, live.sequence());
+            }
+            data.fill(23);
+            history[1]
+                .insert(None, ptr.addr(), Kind::Core(name), &data)
+                .unwrap();
+            let births =
+                spawns::transition(&history[0], &history[1], prior, &live, Mode::Late).unwrap();
+            assert!(
+                spawns::transition(&history[0], &history[1], prior, &live, Mode::Loop).is_err()
+            );
+            capture(Some(&history[0]), &history[1], &live).unwrap();
+            assert!(defer(ptr.addr(), &live).unwrap());
+            capture(Some(&history[1]), &history[2], &live).unwrap();
+            start(&history, &live).unwrap();
+            let registry = Mutex::new(live);
+            for _ in 0..2 {
+                begin(&history[0], &registry.lock().unwrap()).unwrap();
+                spawns::begin(&births).unwrap();
+                assert!(spawns::take(ENEMY_LEN, &registry).is_none());
+                assert_eq!(spawns::take(len, &registry), Some(ptr));
+                assert_eq!(data, vec![7; len]);
+                data.fill(23);
+                spawns::finish().unwrap();
+                let live = registry.lock().unwrap();
+                assert_eq!(finish(&history[0], &history[1], &live), Ok(0));
+                begin(&history[1], &live).unwrap();
+                assert!(defer(ptr.addr(), &live).unwrap());
+                assert_eq!(finish(&history[1], &history[2], &live), Ok(1));
+            }
+            live = registry.into_inner().unwrap();
+            resume(&history, &live).unwrap();
+            assert_eq!(
+                collect(&mut live, None).unwrap(),
+                vec![if len == 0x108 {
+                    Release::Array(ptr.addr())
+                } else {
+                    Release::Object(ptr.addr())
+                }]
+            );
+            assert!(collect(&mut live, None).unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -582,11 +757,11 @@ mod tests {
         history[1]
             .insert(None, ptr.addr(), Kind::Enemy(0, 1), &bytes)
             .unwrap();
-        let births = spawns::transition(&history[0], &history[1], 0, &live, true).unwrap();
+        let births = spawns::transition(&history[0], &history[1], 0, &live, Mode::Mixed).unwrap();
         capture(Some(&history[0]), &history[1], &live).unwrap();
         assert!(defer(ptr.addr(), &live).unwrap());
         assert!(
-            spawns::transition(&history[1], &history[2], 1, &live, true)
+            spawns::transition(&history[1], &history[2], 1, &live, Mode::Mixed)
                 .unwrap()
                 .is_empty()
         );
@@ -642,7 +817,10 @@ mod tests {
         let mut history = VecDeque::from([stage(), first, stage()]);
         assert!(collect(&mut live, Some(&history)).unwrap().is_empty());
         history.drain(..2);
-        assert_eq!(collect(&mut live, Some(&history)), Ok(vec![ptr.addr()]));
+        assert_eq!(
+            collect(&mut live, Some(&history)),
+            Ok(vec![Release::Object(ptr.addr())])
+        );
         assert_eq!(live.size(ptr.addr()), None);
         assert_eq!(collect(&mut live, None), Ok(Vec::new()));
     }

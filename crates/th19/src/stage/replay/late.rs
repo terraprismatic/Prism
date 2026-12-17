@@ -1,0 +1,526 @@
+//! A simulated late remote input. The real dispatcher plays (and draws)
+//! neutral P2 until delivery. Only the corrected timeline is resumed.
+use super::*;
+
+#[derive(Clone, Copy)]
+struct Packet {
+    start: Round,
+    depth: usize,
+    draws: u32,
+    remote: u32,
+}
+
+#[derive(Default)]
+pub(super) struct Delivery {
+    pending: Option<Packet>,
+    committed: Option<Round>,
+    completed: usize,
+}
+
+impl Delivery {
+    pub(super) fn cancel(&mut self, reason: &'static str) {
+        if let Some(packet) = self.pending.take() {
+            report(json!({"event":"late_cancel","from":packet.start.frame,"reason":reason}));
+        }
+    }
+
+    // Schedule before the first predicted update. Do not pick a packet
+    // after seeing which inputs or enemies occurred in the window.
+    pub(super) fn due(
+        &mut self,
+        now: Round,
+        retained: usize,
+        depth: usize,
+        ready: bool,
+        draws: u32,
+    ) -> Result<bool> {
+        if let Some(packet) = self.pending {
+            let elapsed = now
+                .frame
+                .checked_sub(packet.start.frame)
+                .ok_or("late frame reversal")? as usize;
+            if now.address != packet.start.address
+                || elapsed > packet.depth
+                || depth != packet.depth
+                || retained <= elapsed
+                || now.inputs[1] != 0
+            {
+                return Err("interrupted neutral prediction");
+            }
+            if elapsed < depth {
+                return Ok(false);
+            }
+            if !ready || draws == packet.draws {
+                return Err("prediction was not displayed");
+            }
+            return Ok(true);
+        }
+        if ready && now.inputs[1] == 0 {
+            let remote = if self.completed.is_multiple_of(2) {
+                0x41
+            } else {
+                0x81
+            };
+            self.pending = Some(Packet {
+                start: now,
+                depth,
+                draws,
+                remote,
+            });
+            report(json!({"event":"late_queued","from":now.frame,"depth":depth,"remote":remote}));
+        }
+        Ok(false)
+    }
+
+    pub(super) fn check_live(
+        &mut self,
+        memory: &impl GameMemory,
+        base: usize,
+        now: Option<Round>,
+    ) -> Result<()> {
+        let Some(last) = self.committed.take() else {
+            return Ok(());
+        };
+        let now = now.ok_or("left round after late input")?;
+        if now.address != last.address
+            || last.frame.checked_add(1) != Some(now.frame)
+            || word(memory, base + layout::P2_PREVIOUS) != Some(last.inputs[1])
+            || now.inputs[1] != 0
+        {
+            return Err("live input did not continue from correction");
+        }
+        report(
+            json!({"event":"late_continued","frame":now.frame,"previous":last.inputs[1],
+            "inputs":now.inputs,"x":positions(memory,base)?}),
+        );
+        Ok(())
+    }
+}
+
+fn positions(memory: &impl GameMemory, base: usize) -> Result<[i32; 2]> {
+    let read = |rva| {
+        let player = word(memory, base + rva)? as usize;
+        word(memory, player.checked_add(0x698)?).map(|x| x as i32)
+    };
+    Ok([
+        read(layout::P1_ROOT).ok_or("missing P1")?,
+        read(layout::P2_ROOT).ok_or("missing P2")?,
+    ])
+}
+
+// Copy only the objects whose lifetimes can change. The multi-megabyte
+// bullet and animation pools are checked at the end of each pass.
+fn roster(
+    memory: &impl GameMemory,
+    base: usize,
+    round: Round,
+    first: &Stage,
+    live: &Allocations,
+    buffer: &mut Vec<u8>,
+    effects: &[usize],
+) -> Result<Stage> {
+    let mut out = Stage::empty(round);
+    buffer.resize(buffer.len().max(ENEMY_LEN), 0);
+    for (&addr, r) in &first.regions {
+        let Kind::Manager(side, priority @ (34 | 35)) = r.kind else {
+            continue;
+        };
+        let data = &mut buffer[..r.len];
+        if live.size(addr) != Some(r.len) || !memory.read(addr, data) {
+            return Err("missing corrected manager");
+        }
+        out.insert(Some(first), addr, r.kind, data)?;
+        if priority == 34 {
+            capture_world(&mut out, Some(first), memory, live, addr, buffer)?;
+        } else {
+            if word(memory, base + ROOT + side * STRIDE + 8) != Some(addr as u32) {
+                return Err("corrected enemy manager replaced");
+            }
+            capture_enemies(&mut out, Some(first), memory, base, side, addr, buffer)?;
+        }
+    }
+    ecl::capture(&mut out, Some(first), memory, live)?;
+    for &ptr in effects {
+        let bytes = &mut buffer[..0x108];
+        if !live.is_array(ptr) || live.size(ptr) != Some(bytes.len()) || !memory.read(ptr, bytes) {
+            return Err("invalid corrected type 5 effect");
+        }
+        out.insert(Some(first), ptr, Kind::Core("sprite_effect_5"), bytes)?;
+    }
+    Ok(out)
+}
+
+#[derive(Default)]
+struct Correction {
+    frames: VecDeque<Stage>,
+    births: Vec<Vec<u64>>,
+    traces: Vec<TickTrace>,
+    combat: Vec<Combat>,
+    restored_bytes: usize,
+    generation: u64,
+}
+
+impl Run {
+    fn late_pass(
+        &self,
+        memory: &impl GameMemory,
+        base: usize,
+        registry: &Mutex<Allocations>,
+        packet: Packet,
+        buffer: &mut Vec<u8>,
+        branch: &mut Correction,
+    ) -> Result<(Round, u64, u64)> {
+        let first = self.history.checkpoint(packet.depth)?;
+        let mut poll = capture(first, base, first.round, self.tasks[1].owner)
+            .and_then(|s| s.poll())
+            .ok_or("missing late poll")?;
+        let live = registry.lock().map_err(|_| "registry unavailable")?;
+        if live.sequence() != branch.generation || schedule(memory, base, &live)? != self.tasks {
+            return Err("late restore lost owners");
+        }
+        let recording = branch.frames.is_empty();
+        let present = self.history.checkpoint(0)?;
+        let started = Instant::now();
+        // SAFETY: Preflight verified the full window, including all retained
+        // storage. No game task can run concurrently with this dispatch.
+        unsafe {
+            if recording {
+                branch.restored_bytes = install(first, present);
+            } else {
+                // The independently corrected image can have changed
+                // even pages the two original checkpoints shared.
+                restore_current(memory, first, buffer)?;
+            }
+        }
+        let restore_us = started.elapsed().as_micros() as u64;
+        if recording {
+            let effects = first
+                .regions
+                .iter()
+                .filter_map(|(&addr, r)| (r.kind == Kind::Core("sprite_effect_5")).then_some(addr))
+                .collect::<Vec<_>>();
+            branch.frames.push_back(roster(
+                first,
+                base,
+                first.round,
+                first,
+                &live,
+                buffer,
+                &effects,
+            )?);
+            branch.combat.push(Combat::read(first, base)?);
+            spawns::start_fresh(branch.generation)?;
+        }
+        drop(live);
+        if !check_pages(memory, first, recording.then_some(present), buffer) {
+            return Err("late restore mismatch");
+        }
+        let started = Instant::now();
+        for index in 0..packet.depth {
+            let predicted = self.history.frames[index + 1].round;
+            let words = [predicted.inputs[0], packet.remote];
+            poll.advance(words);
+            let before = &branch.frames[index];
+            {
+                let live = registry.lock().map_err(|_| "registry unavailable")?;
+                retire::begin(before, &live)?;
+            }
+            // New storage comes from the game's allocator. Only the
+            // diagnostic repeat receives the first pass's allocation slots.
+            let births: &[u64] = if recording {
+                &[]
+            } else {
+                &branch.births[index]
+            };
+            let trace = self.tick(base, registry, &poll, births, branch.generation)?;
+            let current = Round::human_versus(memory, base).ok_or("late input crossed round")?;
+            if current.address != packet.start.address
+                || current.frame != predicted.frame
+                || current.inputs != words
+            {
+                return Err("incorrect frame or late input");
+            }
+            let live = registry.lock().map_err(|_| "registry unavailable")?;
+            let combat = Combat::read(memory, base)?;
+            if recording {
+                branch.combat.push(combat);
+                let after = roster(memory, base, current, first, &live, buffer, &trace.effects)?;
+                let events =
+                    spawns::transition(before, &after, branch.generation, &live, Mode::Late)?;
+                retire::finish(before, &after, &live)?;
+                branch.generation = live.sequence();
+                branch.traces.push(trace);
+                branch.births.push(events);
+                branch.frames.push_back(after);
+            } else {
+                if combat != branch.combat[index + 1] {
+                    return Err("late hit or life history diverged");
+                }
+                let original = &branch.traces[index];
+                if trace.rng != original.rng
+                    || trace.rotations != original.rotations
+                    || trace.effects != original.effects
+                {
+                    report(json!({"event":"late_trace_mismatch","frame":current.frame,
+                        "rng":trace.rng,"expected":original.rng,"rotations":trace.rotations,"expected_rotations":original.rotations}));
+                    return Err("late RNG, angle or effect trace diverged");
+                }
+                let after = &branch.frames[index + 1];
+                retire::finish(before, after, &live)?;
+                if !matches_checkpoint(memory, after, buffer) {
+                    return Err("corrected roster diverged during repeat");
+                }
+            }
+        }
+        if recording {
+            spawns::finish_fresh(branch.generation)?;
+        }
+        let update_us = started.elapsed().as_micros() as u64;
+        let now = Round::human_versus(memory, base).ok_or("lost corrected round")?;
+        if capture(memory, base, now, self.tasks[1].owner).and_then(|c| c.poll()) != Some(poll) {
+            return Err("incorrect late input timers");
+        }
+        Ok((now, restore_us, update_us))
+    }
+
+    pub(super) fn deliver(
+        &mut self,
+        memory: &impl GameMemory,
+        base: usize,
+        registry: &Mutex<Allocations>,
+        capture_start: Instant,
+        predicted_combat: &[Combat],
+    ) -> Result<()> {
+        let mut buffer = std::mem::take(&mut self.history.scratch);
+        let packet = self.late.pending.take().ok_or("missing late packet")?;
+        let first = self.history.checkpoint(packet.depth)?;
+        let present = self.history.checkpoint(0)?;
+        if packet.start != first.round
+            || self.history.frames.len() != packet.depth + 1
+            || self.history.frames.iter().any(|s| s.round.inputs[1] != 0)
+        {
+            return Err("wrong late input window");
+        }
+        let predicted_x = positions(present, base)?;
+        let inputs: Vec<_> = self
+            .history
+            .frames
+            .iter()
+            .skip(1)
+            .map(|s| s.round.inputs)
+            .collect();
+        let draws = crate::native::draw_count();
+        report(
+            json!({"event":"late_arrived","from":packet.start.frame,"frame":present.frame(),
+            "combat":predicted_combat,"draws":draws.wrapping_sub(packet.draws),"predicted":inputs,"x":predicted_x}),
+        );
+        let mut branch = Correction {
+            generation: self.generation,
+            ..Default::default()
+        };
+        let (corrected, restore_us, update_us) =
+            self.late_pass(memory, base, registry, packet, &mut buffer, &mut branch)?;
+        let first_pass_us = capture_start.elapsed().as_micros() as u64;
+        let corrected_x = positions(memory, base)?;
+        // Hit stun and respawn can override P2 movement even when the
+        // input timers correctly advance. Verify those transitions on
+        // every tick in the repeat, including any changed life counts.
+        let mobile = predicted_combat
+            .iter()
+            .chain(&branch.combat)
+            .all(|c| c.state[1] == 1);
+        let moved = if packet.remote == 0x41 {
+            corrected_x[1] < predicted_x[1]
+        } else {
+            corrected_x[1] > predicted_x[1]
+        };
+        if corrected_x[0] != predicted_x[0] || (mobile && !moved) {
+            return Err("late remote movement missing or local position changed");
+        }
+        // Audit by repeating the correction from scratch. The first pass
+        // supplies fresh allocation slots and comparisons, never simulated state.
+        let live = registry.lock().map_err(|_| "registry unavailable")?;
+        let audit = read_stage(
+            memory,
+            base,
+            corrected,
+            Some(present),
+            &self.tasks,
+            &live,
+            &mut buffer,
+        )?;
+        if !present.same_roots(&audit) || live.sequence() != branch.generation {
+            let lost = |a: &Stage, b: &Stage| {
+                a.regions
+                    .iter()
+                    .filter(|(addr, r)| {
+                        r.kind.retained_len().is_none() && !b.regions.contains_key(*addr)
+                    })
+                    .map(|(_, r)| format!("{:?}", r.kind))
+                    .collect::<Vec<_>>()
+            };
+            report(json!({"event":"late_owners","frame":corrected.frame,
+                "added":lost(&audit,present),"lost":lost(present,&audit),
+                "generation":live.sequence(),"expected":branch.generation}));
+            return Err("late correction changed stage ownership");
+        }
+        // Compare persistent owner links, excluding the lists whose
+        // membership is verified independently on the corrected branch.
+        animations::validate(memory, self.tasks[0].owner, &audit)?;
+        check_links(memory, present, true, true)?;
+        drop(live);
+        let (repeated, _, _) =
+            self.late_pass(memory, base, registry, packet, &mut buffer, &mut branch)?;
+        let (diff, draw, visibility) = differences(memory, &audit, &mut buffer)?;
+        if corrected != repeated || !diff.is_empty() || draw != 0 || visibility != 0 {
+            report(
+                json!({"event":"late_mismatch","differences":diff,"draw":draw,"visibility":visibility}),
+            );
+            return Err("late correction was not repeatable");
+        }
+        let live = registry.lock().map_err(|_| "registry unavailable")?;
+        if live.sequence() != branch.generation
+            || schedule(memory, base, &live)? != self.tasks
+            || crate::native::draw_count() != draws
+        {
+            return Err("late correction changed schedule or drew during replay");
+        }
+        let discarded = retire::adopt(&self.history.frames, &branch.frames, &live)?;
+        drop(live);
+        self.progress.arm(corrected, draws)?;
+        self.late.completed += 1;
+        self.late.committed = Some(corrected);
+        let mut births = [0; 4];
+        let mut releases = [0; 4];
+        let changed = |a: &Stage, b: &Stage, counts: &mut [usize; 4]| {
+            for (addr, r) in &a.regions {
+                if b.regions.contains_key(addr) {
+                    continue;
+                }
+                match r.kind {
+                    Kind::Enemy(..) => counts[0] += 1,
+                    Kind::Core("world_1" | "world_2" | "world_3") => counts[1] += 1,
+                    Kind::Core("ecl_context") => counts[2] += 1,
+                    Kind::Core("sprite_effect_5") => counts[3] += 1,
+                    _ => {}
+                }
+            }
+        };
+        for (a, b) in branch.frames.iter().zip(branch.frames.iter().skip(1)) {
+            changed(b, a, &mut births);
+            changed(a, b, &mut releases);
+        }
+        let original_births: Vec<_> = self.births.iter().skip(1).map(Vec::len).collect();
+        let new_births: Vec<_> = branch.births.iter().map(Vec::len).collect();
+        let original_enemies: Vec<_> = self.history.frames.iter().map(|s| s.enemies).collect();
+        let corrected_enemies: Vec<_> = branch.frames.iter().map(|s| s.enemies).collect();
+        let rng_changes: Vec<_> = branch.traces.iter().map(|t| t.rng.len()).collect();
+        report(
+            json!({"event":"late_committed","discarded":discarded,"predicted_allocations":original_births,
+            "corrected_allocations":new_births,"rng_changes":rng_changes,
+            "combat":branch.combat,"predicted_enemies":original_enemies,"corrected_enemies":corrected_enemies,"frame":corrected.frame,"depth":packet.depth,
+            "restored_bytes":branch.restored_bytes,"capture_through_replay_us":first_pass_us,
+            "inputs":corrected.inputs,"x":corrected_x,"restore_us":restore_us,"update_us":update_us,
+            "effect_births":births[3],"effect_releases":releases[3],
+            "world_births":births[1],"world_releases":releases[1],"ecl_births":births[2],"ecl_releases":releases[2],
+            "matched_bytes":audit.bytes,"spawns":births[0],"removals":releases[0]}),
+        );
+        // All inputs through the corrected frame are confirmed. Do not let
+        // a subsequent correction select an obsolete prediction checkpoint.
+        self.history.clear();
+        self.history.scratch = buffer;
+        self.births.clear();
+        crate::native::discard_retired(registry);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round(frame: u32) -> Round {
+        Round {
+            frame,
+            address: 1,
+            flags: layout::ROUND_ACTIVE,
+            inputs: [1, 0],
+        }
+    }
+
+    #[test]
+    fn delivery_requires_consecutive_history_and_real_draws() {
+        for depth in 4..=7 {
+            let mut delivery = Delivery::default();
+            assert_eq!(delivery.due(round(419), 1, depth, false, 0), Ok(false));
+            assert!(delivery.pending.is_none());
+            for i in 0..depth {
+                assert_eq!(
+                    delivery.due(round(420 + i as u32), i + 1, depth, true, 12),
+                    Ok(false)
+                );
+            }
+            let now = round(420 + depth as u32);
+            assert!(delivery.due(now, depth + 1, depth, true, 12).is_err());
+            assert!(delivery.due(now, depth, depth, true, 13).is_err());
+            assert!(
+                delivery
+                    .due(Round { address: 2, ..now }, depth + 1, depth, true, 13)
+                    .is_err()
+            );
+            assert!(
+                delivery
+                    .due(
+                        Round {
+                            inputs: [1, 1],
+                            ..now
+                        },
+                        depth + 1,
+                        depth,
+                        true,
+                        13
+                    )
+                    .is_err()
+            );
+            assert_eq!(delivery.due(now, depth + 1, depth, true, 13), Ok(true));
+            assert_eq!(delivery.pending.unwrap().remote, 0x41);
+            delivery.cancel("test");
+            assert!(delivery.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn next_dispatch_must_inherit_the_actual_corrected_word() {
+        let committed = Round {
+            inputs: [1, 0x81],
+            ..round(425)
+        };
+        let mut memory = Stage::empty(round(426));
+        for offset in [layout::P1_ROOT, layout::P2_ROOT] {
+            memory
+                .insert(None, offset, Kind::Core("root"), &0x10000u32.to_le_bytes())
+                .unwrap();
+        }
+        memory
+            .insert(None, 0x10698, Kind::Core("x"), &400u32.to_le_bytes())
+            .unwrap();
+        let verify = |stage: &Stage, now| {
+            let mut delivery = Delivery {
+                committed: Some(committed),
+                ..Default::default()
+            };
+            delivery.check_live(stage, 0, Some(now))
+        };
+        assert!(verify(&memory, round(426)).is_err());
+        memory
+            .insert(
+                None,
+                layout::P2_PREVIOUS,
+                Kind::Core("old"),
+                &0x81u32.to_le_bytes(),
+            )
+            .unwrap();
+        assert!(verify(&memory, round(427)).is_err());
+        assert_eq!(verify(&memory, round(426)), Ok(()));
+    }
+}

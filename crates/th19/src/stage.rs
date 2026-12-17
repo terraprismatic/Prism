@@ -18,7 +18,7 @@ const PAGE: usize = 4096;
 const ROOT: usize = 0x1d1a60;
 const STRIDE: usize = 0x3c;
 const ENEMY_NODE: usize = 0x152c;
-const ENEMY_LEN: usize = 0x68e4;
+pub(crate) const ENEMY_LEN: usize = 0x68e4;
 const MAX_ENEMIES: usize = 256;
 const MAX_REWIND: usize = 8;
 
@@ -83,6 +83,23 @@ enum Kind {
     Core(&'static str),
     Manager(usize, u32),
     Enemy(usize, usize),
+}
+
+impl Kind {
+    // The offline lab also captures the priority 34 lists and secondary
+    // ECL scripts. Only explicitly verified allocations can be retained.
+    fn retained_len(self) -> Option<usize> {
+        match self {
+            Self::Enemy(..) => Some(ENEMY_LEN),
+            Self::Core("world_1") => Some(0x78),
+            Self::Core("world_2") => Some(0x6ec),
+            Self::Core("world_3") => Some(0xa0),
+            Self::Core("ecl_context") => Some(0x1208),
+            Self::Core("ecl_node") => Some(0x10),
+            Self::Core("sprite_effect_5") => Some(0x108),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -190,12 +207,12 @@ impl Stage {
             && self
                 .regions
                 .iter()
-                .filter(|(_, r)| !matches!(r.kind, Kind::Enemy(..)))
+                .filter(|(_, r)| r.kind.retained_len().is_none())
                 .map(|(a, r)| (a, r.kind, r.len))
                 .eq(other
                     .regions
                     .iter()
-                    .filter(|(_, r)| !matches!(r.kind, Kind::Enemy(..)))
+                    .filter(|(_, r)| r.kind.retained_len().is_none())
                     .map(|(a, r)| (a, r.kind, r.len)))
     }
 }
@@ -216,6 +233,39 @@ fn bullet_count(pool: &[u8], base: usize) -> Result<usize> {
         count += 1;
     }
     Ok(count)
+}
+
+fn capture_enemies(
+    stage: &mut Stage,
+    prior: Option<&Stage>,
+    memory: &impl GameMemory,
+    base: usize,
+    side: usize,
+    manager: usize,
+    buffer: &mut [u8],
+) -> Result<()> {
+    let root = base + ROOT + side * STRIDE;
+    let mut previous = manager + 0x4b4c;
+    let mut node = word(stage, manager + 0x4b50).ok_or("missing enemy head")? as usize;
+    while node != 0 {
+        let enemy = node.checked_sub(ENEMY_NODE).ok_or("invalid enemy node")?;
+        let data = &mut buffer[..ENEMY_LEN];
+        if stage.enemies[side] >= MAX_ENEMIES
+            || !memory.read(enemy, data)
+            || u32_at(data, ENEMY_NODE) != enemy
+            || u32_at(data, ENEMY_NODE + 8) != previous
+            || u32_at(data, 0x68dc) != side
+            || u32_at(data, 0x68e0) != root
+        {
+            return Err("inconsistent enemy list");
+        }
+        let generation = u32_at(data, 0x6858);
+        stage.insert(prior, enemy, Kind::Enemy(side, generation), data)?;
+        stage.enemies[side] += 1;
+        previous = node;
+        node = u32_at(data, ENEMY_NODE + 4);
+    }
+    Ok(())
 }
 
 fn capture_stage(
@@ -284,26 +334,7 @@ fn capture_stage(
                 stage.bullets[side] = bullet_count(data, address)?;
             }
             if priority == 35 {
-                let mut previous = address + 0x4b4c;
-                let mut node = u32_at(data, 0x4b50);
-                while node != 0 {
-                    let enemy = node.checked_sub(ENEMY_NODE).ok_or("invalid enemy node")?;
-                    let data = &mut buffer[..ENEMY_LEN];
-                    if stage.enemies[side] >= MAX_ENEMIES
-                        || !memory.read(enemy, data)
-                        || u32_at(data, ENEMY_NODE) != enemy
-                        || u32_at(data, ENEMY_NODE + 8) != previous
-                        || u32_at(data, 0x68dc) != side
-                        || u32_at(data, 0x68e0) != root
-                    {
-                        return Err("inconsistent enemy list");
-                    }
-                    let generation = u32_at(data, 0x6858);
-                    stage.insert(prior, enemy, Kind::Enemy(side, generation), data)?;
-                    stage.enemies[side] += 1;
-                    previous = node;
-                    node = u32_at(data, ENEMY_NODE + 4);
-                }
+                capture_enemies(&mut stage, prior, memory, base, side, address, buffer)?;
             }
         }
     }

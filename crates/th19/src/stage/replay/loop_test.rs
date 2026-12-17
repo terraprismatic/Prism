@@ -11,22 +11,35 @@ pub(super) struct Progress {
     completed: usize,
     last: Option<(Round, u32)>,
     pending: bool,
+    stream: bool,
 }
 
 impl Progress {
+    pub(super) fn stream() -> Self {
+        Self {
+            stream: true,
+            ..Self::default()
+        }
+    }
+
+    fn goal(&self) -> usize {
+        if self.stream { 36 } else { GOAL }
+    }
+
     pub(super) fn depth(&self) -> usize {
         4 + self.completed % 4
     }
 
     pub(super) fn ready(&self, frame: u32) -> bool {
+        let spacing = if self.stream { LIVE_TICKS } else { SPACING };
         !self.pending
             && self
                 .last
-                .is_none_or(|(prev, _)| frame.saturating_sub(prev.frame) >= SPACING)
+                .is_none_or(|(prev, _)| frame.saturating_sub(prev.frame) >= spacing)
     }
 
     pub(super) fn arm(&mut self, round: Round, draws: u32) -> Result<()> {
-        if !self.ready(round.frame) || self.completed >= GOAL {
+        if !self.ready(round.frame) || self.completed >= self.goal() {
             return Err("invalid correction order");
         }
         self.last = Some((round, draws));
@@ -61,7 +74,7 @@ impl Progress {
     }
 
     pub(super) fn done(&self) -> bool {
-        self.completed == GOAL
+        self.completed == self.goal()
     }
 }
 
@@ -75,6 +88,27 @@ mod tests {
             inputs: [0; 2],
             flags: layout::ROUND_ACTIVE,
         }
+    }
+
+    #[test]
+    fn stream_queues_at_first_verified_handoff() {
+        let mut progress = Progress::stream();
+        let mut frame = 420;
+        for i in 0..36 {
+            assert!(progress.ready(frame));
+            frame += progress.depth() as u32;
+            progress.arm(round(frame), i).unwrap();
+            frame += LIVE_TICKS;
+            assert!(
+                progress
+                    .advance(Some(round(frame)), i + 1)
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(progress.done(), i == 35);
+        }
+        assert_eq!(frame, 726);
+        assert!(progress.arm(round(frame + 4), 38).is_err());
     }
 
     #[test]

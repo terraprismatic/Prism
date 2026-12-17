@@ -1,5 +1,5 @@
-//! Reuse enemy storage only when every intervening allocator event is
-//! accounted for by a newly linked, still-live enemy. Never repurpose a
+//! Reuse storage only when every intervening allocator event is
+//! accounted for by a newly linked, still-live object. Never repurpose a
 //! released address. This is exclusive to offline replay tests.
 use super::*;
 use std::collections::BTreeSet;
@@ -17,6 +17,9 @@ struct Birth {
 struct Tape {
     entries: VecDeque<Birth>,
     pending: Option<VecDeque<u64>>,
+    // Only the first pass of offline-late may record new allocations
+    // during resimulation. Repeating that pass must consume them exactly.
+    fresh: Option<u64>,
     predicting: bool,
     created: BTreeSet<usize>,
     speculative: BTreeSet<usize>,
@@ -25,9 +28,57 @@ struct Tape {
     // Never return a speculative object to a later constructor, or invoke
     // a destructor against restored animation and enemy lists.
     discarded: BTreeSet<usize>,
+    discarded_bytes: usize,
 }
 
 thread_local! {static TAPE:RefCell<Tape>=RefCell::default();}
+
+pub(super) fn start_fresh(serial: u64) -> Result<()> {
+    TAPE.with_borrow_mut(|t| {
+        if t.predicting || t.fresh.is_some() || t.pending.is_some() {
+            return Err("nested allocation recording");
+        }
+        t.fresh = Some(serial);
+        Ok(())
+    })
+}
+
+pub(super) fn expected(fixed: u64) -> u64 {
+    TAPE.with_borrow(|t| t.fresh.unwrap_or(fixed))
+}
+
+pub(super) fn finish_fresh(serial: u64) -> Result<()> {
+    TAPE.with_borrow_mut(|t| {
+        if t.pending.is_some() || t.fresh.take() != Some(serial) {
+            return Err("lost correction allocation");
+        }
+        Ok(())
+    })
+}
+
+// A predicted object which never existed on the corrected branch did
+// not run its destructor. Never free or reuse its storage in this lab.
+pub(super) fn quarantine(addresses: BTreeSet<usize>, live: &Allocations) -> Result<()> {
+    TAPE.with_borrow_mut(|t| {
+        let mut bytes = t.discarded_bytes;
+        for &addr in &addresses {
+            let len = live.size(addr).ok_or("lost rejected allocation")?;
+            bytes = bytes.checked_add(len).ok_or("discarded byte overflow")?;
+        }
+        // Keep the same memory budget as pressure mode even when the
+        // branch allocates many small world objects or effect arrays.
+        if bytes > MAX_PENDING * ENEMY_LEN || !t.discarded.is_disjoint(&addresses) {
+            return Err("discarded allocation limit or reuse");
+        }
+        t.discarded_bytes = bytes;
+        t.discarded.extend(addresses);
+        Ok(())
+    })
+}
+
+pub(super) fn discarded(address: usize) -> bool {
+    TAPE.with_borrow(|t| t.discarded.contains(&address))
+}
 
 impl Tape {
     fn extra(&mut self, address: usize, len: usize) -> bool {
@@ -46,6 +97,7 @@ impl Tape {
 pub(super) fn predict() -> Result<()> {
     TAPE.with_borrow_mut(|t| {
         if t.predicting
+            || t.fresh.is_some()
             || t.pending.is_some()
             || !t.speculative.is_empty()
             || !t.skipped.is_empty()
@@ -93,6 +145,7 @@ pub(super) fn end_prediction() -> Result<Branch> {
         }
         t.predicting = false;
         let extra = std::mem::take(&mut t.speculative);
+        t.discarded_bytes += extra.len() * ENEMY_LEN;
         t.discarded.extend(&extra);
         Ok(Branch {
             extra,
@@ -104,11 +157,15 @@ pub(super) fn end_prediction() -> Result<Branch> {
 /// # Safety
 /// This must be a fresh allocation with exactly len bytes of storage.
 pub(crate) unsafe fn record(ptr: *mut u8, len: usize, serial: u64) {
-    if len != ENEMY_LEN {
+    if !matches!(len, ENEMY_LEN | 0x78 | 0x6ec | 0xa0 | 0x1208 | 0x10 | 0x108) {
         return;
     }
     TAPE.with_borrow_mut(|t| {
-        if t.pending.is_some() {
+        if t.pending.as_ref().is_some_and(VecDeque::is_empty)
+            && t.fresh.and_then(|s| s.checked_add(1)) == Some(serial)
+        {
+            t.fresh = Some(serial);
+        } else if t.pending.is_some() {
             report(
                 json!({"event":"unexpected_enemy_spawn","predicting":t.predicting,
                 "callers":crate::native::spawn_trace()}),
@@ -132,14 +189,18 @@ pub(crate) unsafe fn record(ptr: *mut u8, len: usize, serial: u64) {
 // An unexpected allocation falls through to the regular allocator, advances
 // its sequence and cancels the trial before another task can run.
 pub(crate) fn take(len: usize, registry: &Mutex<Allocations>) -> Option<*mut u8> {
-    if len != ENEMY_LEN {
+    if !matches!(len, ENEMY_LEN | 0x78 | 0x6ec | 0xa0 | 0x1208 | 0x10 | 0x108) {
         return None;
     }
     TAPE.with_borrow_mut(|t| {
         let serial = *t.pending.as_ref()?.front()?;
         let b = t.entries.iter().find(|b| b.serial == serial)?;
         let live = registry.lock().ok()?;
-        if live.born(b.ptr.addr()) != Some(serial) || live.size(b.ptr.addr()) != Some(len) {
+        if b.bytes.len() != len
+            || live.is_array(b.ptr.addr()) != (len == 0x108)
+            || live.born(b.ptr.addr()) != Some(serial)
+            || live.size(b.ptr.addr()) != Some(len)
+        {
             return None;
         }
         t.pending.as_mut()?.pop_front()?;
@@ -147,7 +208,7 @@ pub(crate) fn take(len: usize, registry: &Mutex<Allocations>) -> Option<*mut u8>
             t.created.insert(b.ptr.addr());
         }
         // SAFETY: begin() is armed only with verified live, detached
-        // enemy slots from this thread. Each serial is consumed just once.
+        // object slots from this thread. Each serial is consumed just once.
         unsafe {
             std::ptr::copy_nonoverlapping(b.bytes.as_ptr(), b.ptr.cast(), len);
         }
@@ -160,13 +221,19 @@ pub(super) fn transition(
     after: &Stage,
     prior: u64,
     live: &Allocations,
-    deferred_releases: bool,
+    mode: Mode,
 ) -> Result<Vec<u64>> {
+    let allowed = |kind: Kind| {
+        matches!(kind, Kind::Enemy(..)) || mode.is_late() && kind.retained_len().is_some()
+    };
     if !before.same_roots(after)
         || before.regions.iter().any(|(addr, r)| {
-            after.regions.get(addr).map_or(!deferred_releases, |now| {
-                r.kind != now.kind || r.len != now.len
-            })
+            after
+                .regions
+                .get(addr)
+                .map_or(!mode.holds_enemies() || !allowed(r.kind), |now| {
+                    r.kind != now.kind || r.len != now.len
+                })
         })
     {
         return Err("removed or replaced stage object");
@@ -177,9 +244,10 @@ pub(super) fn transition(
             continue;
         }
         let serial = live.born(address).ok_or("missing birth")?;
-        if !matches!(r.kind, Kind::Enemy(..))
-            || r.len != ENEMY_LEN
-            || live.size(address) != Some(ENEMY_LEN)
+        if !allowed(r.kind)
+            || r.kind.retained_len() != Some(r.len)
+            || live.is_array(address) != (r.kind == Kind::Core("sprite_effect_5"))
+            || live.size(address) != Some(r.len)
             || !TAPE.with_borrow(|t| {
                 t.entries
                     .iter()
@@ -240,6 +308,46 @@ pub(super) fn finish() -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn corrected_birth_must_be_linked_and_repeat_in_its_own_slot() {
+        let before = Stage::empty(Round {
+            address: 1,
+            frame: 452,
+            flags: layout::ROUND_ACTIVE,
+            inputs: [1, 65],
+        });
+        let mut after = before.clone();
+        let mut live = Allocations::default();
+        let mut bytes = vec![0x9au8; 0x78];
+        let ptr = bytes.as_mut_ptr();
+        start_fresh(0).unwrap();
+        assert!(start_fresh(0).is_err());
+        assert!(predict().is_err());
+        begin(&[]).unwrap();
+        // SAFETY: The fresh allocation remains live through both passes.
+        unsafe {
+            live.register(ptr, bytes.len());
+            record(ptr, bytes.len(), live.sequence());
+        }
+        finish().unwrap();
+        assert_eq!(expected(0), 1);
+        assert!(transition(&before, &after, 0, &live, Mode::Late).is_err());
+        after
+            .insert(None, ptr.addr(), Kind::Core("world_1"), &bytes)
+            .unwrap();
+        assert!(transition(&before, &after, 0, &live, Mode::Pressure).is_err());
+        let serials = transition(&before, &after, 0, &live, Mode::Late).unwrap();
+        finish_fresh(live.sequence()).unwrap();
+        let registry = Mutex::new(live);
+        bytes.fill(0);
+        begin(&serials).unwrap();
+        assert!(take(0x10, &registry).is_none());
+        assert_eq!(take(0x78, &registry), Some(ptr));
+        assert!(bytes.iter().all(|&b| b == 0x9a));
+        finish().unwrap();
+        assert_eq!(registry.lock().unwrap().sequence(), 1);
+    }
+
+    #[test]
     fn prediction_only_consumes_extra_storage_after_recorded_births() {
         let mut t = Tape::default();
         assert!(!t.extra(1, ENEMY_LEN));
@@ -282,9 +390,9 @@ mod tests {
                 .insert(None, ptr.addr(), Kind::Enemy(0, i), data)
                 .unwrap();
         }
-        let serials = transition(&before, &after, 0, &live, false).unwrap();
+        let serials = transition(&before, &after, 0, &live, Mode::Spawn).unwrap();
         assert_eq!(serials, vec![1, 2]);
-        assert!(transition(&after, &before, 2, &live, false).is_err());
+        assert!(transition(&after, &before, 2, &live, Mode::Spawn).is_err());
         assert!(begin(&[1, 1]).is_err());
         let registry = Mutex::new(live);
         predict().unwrap();
@@ -311,7 +419,7 @@ mod tests {
             unsafe {
                 live.register(ptr, ENEMY_LEN);
             }
-            assert!(transition(&before, &after, 0, &live, false).is_err());
+            assert!(transition(&before, &after, 0, &live, Mode::Spawn).is_err());
         }
         bytes[0][20] = 0x99;
         assert_eq!(take(ENEMY_LEN, &registry), None);

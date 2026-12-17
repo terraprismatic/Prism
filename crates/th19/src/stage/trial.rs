@@ -10,6 +10,8 @@ pub(crate) struct Allocations {
     live: BTreeMap<usize, (usize, usize, u64)>,
     sequence: u64,
     #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    arrays: std::collections::BTreeSet<usize>,
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
     pub(super) last_change: Option<(&'static str, Option<usize>, u64)>,
 }
 
@@ -23,12 +25,25 @@ impl Allocations {
         unsafe { self.bind(address.addr(), address, len) };
     }
 
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    pub(crate) unsafe fn register_array(&mut self, address: *mut u8, len: usize) {
+        // SAFETY: The caller provides fresh storage from the game's array allocator.
+        unsafe { self.register(address, len) };
+        self.arrays.insert(address.addr());
+    }
+
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    pub(crate) fn is_array(&self, addr: usize) -> bool {
+        self.arrays.contains(&addr)
+    }
+
     pub(super) unsafe fn bind(&mut self, key: usize, address: *mut u8, len: usize) {
         self.sequence += 1;
         self.live
             .insert(key, (address.expose_provenance(), len, self.sequence));
         #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
         {
+            self.arrays.remove(&key);
             self.last_change = Some(("allocate", Some(len), self.sequence));
         }
     }
@@ -37,6 +52,7 @@ impl Allocations {
     pub(crate) fn remove(&mut self, address: *mut u8) {
         #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
         {
+            self.arrays.remove(&address.addr());
             self.last_change = Some((
                 "free",
                 self.size(address.addr()),

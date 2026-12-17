@@ -425,6 +425,7 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
     };
     #[cfg(feature = "offline-lab")]
     if track_births()
+        && size != 0x108
         && let Some(registry) = TRACKED.get()
         && let Some(address) = crate::stage::replay::spawns::take(size, registry)
     {
@@ -447,7 +448,10 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
             // passes the same registry before returning storage to the heap.
             unsafe { registry.register(address.cast(), size) };
             #[cfg(feature = "offline-lab")]
-            if track_births() {
+            if track_births()
+                && size != 0x108
+                && (size == crate::stage::ENEMY_LEN || lab::MODE.get().is_some_and(|m| m.is_late()))
+            {
                 // SAFETY: The game's allocator has just returned this buffer.
                 unsafe {
                     crate::stage::replay::spawns::record(address.cast(), size, registry.sequence());
@@ -502,13 +506,21 @@ pub(crate) fn discard_retired(registry: &Mutex<Allocations>) {
 }
 
 #[cfg(feature = "offline-lab")]
-pub(crate) unsafe fn release_retired(addresses: Vec<usize>) {
+pub(crate) unsafe fn release_retired(addresses: Vec<crate::stage::replay::retire::Release>) {
+    use crate::stage::replay::retire::Release;
     let Some(native) = CALLS.get() else {
         std::process::abort()
     };
     for address in addresses {
         // SAFETY: The registry exposed this allocation's provenance on
         // registration. Its original free was deferred exactly once.
-        unsafe { (native.free)(std::ptr::with_exposed_provenance_mut(address)) };
+        unsafe {
+            match address {
+                Release::Object(ptr) => (native.free)(std::ptr::with_exposed_provenance_mut(ptr)),
+                Release::Array(ptr) => {
+                    lab::release_array(std::ptr::with_exposed_provenance_mut(ptr))
+                }
+            }
+        };
     }
 }
