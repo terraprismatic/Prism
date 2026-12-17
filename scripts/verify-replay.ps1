@@ -1,6 +1,7 @@
 ﻿# Check one offline lab recording. A partial log must never count as a pass.
 param([Parameter(Mandatory)][string]$Log)
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/wave-checks.ps1"
 $events = @(Get-Content -LiteralPath $Log | ForEach-Object { ConvertFrom-Json -InputObject $_ })
 if (!$events.Count -or $events[0].event -ne 'offline_lab_loaded') { throw 'No lab session' }
 $failed = $events | Where-Object { $_.event -eq 'replay_end' -and $_.result.Err } | Select-Object -First 1
@@ -22,7 +23,7 @@ $results = do {
         throw 'Missing or overlapping live correction'
     }
     $depths = @(8)
-    if ($start.mode -in 'Hit','Life','Mixed','Loop','Waves') {
+    if ($start.mode -in 'Hit','Life','Mixed','Loop','Waves','Sequence') {
         if ($start.births.Count -ne $size -or $start.removals.Count -ne $size -or
             ($start.births | Measure-Object -Sum).Sum -ne $start.spawns) { throw 'Missing enemy timeline' }
         foreach ($count in ($start.births + $start.removals)) {
@@ -30,6 +31,24 @@ $results = do {
         }
     }
     switch ($start.mode) {
+        'Sequence' {
+            if ($start.waves.Count -ne 9) { throw 'Missing source wave history' }
+            $advance = $null
+            Assert-WaveRecord $start.waves[0]
+            foreach ($j in 1..8) {
+                $old = $start.waves[$j - 1]
+                $new = $start.waves[$j]
+                Assert-WaveRecord $new
+                $advanced = @(Get-WaveAdvances $old $new)
+                if (!$advance -and $j -le 4 -and $advanced.Count -eq 1) {
+                    $advance = $start.from + $j
+                    $player = $advanced[0] + 1
+                    $waveId = $new.selected
+                }
+            }
+            if (!$advance) { throw 'Missing independent wave advance in first four ticks' }
+            $depths = @(4,5,6,7,8)
+        }
         { $_ -in 'Hit','Life' } {
             if ($start.combat.Count -ne 9) {
                 throw 'Missing source combat history'
@@ -104,7 +123,7 @@ $results = do {
             $prediction.expected_x[1] -eq $prediction.predicted_x[1])) {
             throw "Both players must move and fire during the wrong prediction at depth $depth"
         }
-        if ($start.mode -in 'Remote','Retire','Mixed','Loop','Waves') {
+        if ($start.mode -in 'Remote','Retire','Mixed','Loop','Waves','Sequence') {
             $remote = [int]($start.mode -ne 'Remote')
             $local = 1 - $remote
             $held = if ($remote -eq 0) { $start.inputs[0][0] } else { 64 }
@@ -143,10 +162,19 @@ $results = do {
                     }
                 }
             }
-            if ($start.mode -in 'Hit','Life','Mixed','Loop','Waves' -and $tick.spawned -ne $start.births[$step-1]) {
+            if ($start.mode -eq 'Sequence') {
+                $source = $start.waves[$step]
+                Assert-WaveRecord $tick.wave
+                foreach ($field in 'cursor','next','active','selected') {
+                    if ($null -eq $tick.wave.$field -or ($tick.wave.$field -join ',') -ne ($source.$field -join ',')) {
+                        throw "Wrong wave $field at frame $frame"
+                    }
+                }
+            }
+            if ($start.mode -in 'Hit','Life','Mixed','Loop','Waves','Sequence' -and $tick.spawned -ne $start.births[$step-1]) {
                 throw "Wrong enemy spawn count at frame $frame"
             }
-            if ($start.mode -in 'Hit','Life','Retire','Mixed','Loop','Waves' -and $tick.removed -ne $start.removals[$step-1]) {
+            if ($start.mode -in 'Hit','Life','Retire','Mixed','Loop','Waves','Sequence' -and $tick.removed -ne $start.removals[$step-1]) {
                 throw "Wrong enemy removal count at frame $frame"
             }
             $trace = ConvertTo-Json -InputObject $tick.rng_updates -Compress -Depth 5
@@ -178,7 +206,12 @@ $results = do {
             throw "Incomplete correction at depth $depth"
         }
         $row = [ordered]@{ Depth=$depth; From=$start.from; RestoreUs=$corrected.restore_us; UpdateUs=$micros; DrawWords=$draw; Rotations=$wraps }
-        if ($start.mode -in 'Remote','Retire','Mixed','Loop','Waves') {
+        if ($start.mode -eq 'Sequence') {
+            $row.Wave = $waveId
+            $row.Player = $player
+            $row.AdvancedAt = $advance
+        }
+        if ($start.mode -in 'Remote','Retire','Mixed','Loop','Waves','Sequence') {
             $row.RemoteCorrectionPx = [Math]::Abs([long]$prediction.predicted_x[$remote] - $corrected.corrected_x[$remote]) / 128
         }
         if ($start.mode -in 'Hit','Life') {

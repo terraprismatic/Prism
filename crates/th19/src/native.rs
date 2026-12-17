@@ -49,9 +49,10 @@ mod lab;
 
 #[cfg(feature = "offline-lab")]
 fn track_births() -> bool {
+    use crate::stage::replay::Mode;
     lab::MODE
         .get()
-        .is_some_and(|mode| *mode != crate::stage::replay::Mode::Stable)
+        .is_some_and(|mode| !matches!(mode, Mode::Stable | Mode::Order))
 }
 
 const MAX_FRAME_REPORTS: u32 = 120;

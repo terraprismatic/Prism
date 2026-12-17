@@ -81,6 +81,8 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         "offline-mixed" => Some(Mode::Mixed),
         "offline-loop" => Some(Mode::Loop),
         "offline-waves" => Some(Mode::Waves),
+        "offline-order" => Some(Mode::Order),
+        "offline-sequence" => Some(Mode::Sequence),
         "offline-hit" => Some(Mode::Hit),
         "offline-life" => Some(Mode::Life),
         "offline-remote" => Some(Mode::Remote),

@@ -74,6 +74,8 @@ For a local development test use [th19loader at db097d8](https://github.com/prog
 | `offline-mixed` | Require both a spawn and a removal in the same eight ticks. Keep P1 inputs and predict P2 moving left. |
 | `offline-loop` | In one local round, correct 12 predictions at depths 4, 5, 6 and 7 in sequence. Leave P2 idle. |
 | `offline-waves` | Run the same loop with at least one original enemy spawn in every correction. Fire as P1 to increase activity. |
+| `offline-order` | Observe 1,200 consecutive updates without rewinding. Hold P1 fire and leave P2 idle, or leave both idle for a control. |
+| `offline-sequence` | Rewind across a wave advance by just one side in the first four ticks. Hold P1 fire and leave P2 idle. |
 | `offline-hit` | Require a player to go from ordinary movement to hit state in the first four ticks. |
 | `offline-life` | Require a player to lose one life in the first four ticks. |
 | `offline-angles` | Detect a visible child sprite whose local angle needs wrapping before the live draw. Require no enemy births and repeat at depths 4 through 8. |
@@ -86,6 +88,16 @@ Look for `replay_begin`, two different sets of X coordinates in `prediction`, on
 The optional PowerShell helper `./scripts/lab-menu.ps1` reports the current menu of a single version-checked game with a fresh lab log. Add `-Navigate` at the title screen to choose Human vs Human on Lunatic. Keep the game in the foreground. This assumes the lab keyboard layout where Z and Down confirm the two default characters. The helper stops on an unfamiliar menu or focus loss. Continue manually if your bindings differ.
 
 Run `./scripts/verify-replay.ps1 -Log path/to/prism-lab.jsonl` on a single session to check continuity, prediction divergence, corrected coordinates, per-task RNG changes, tick results and final completion. The script rejects incomplete logs and differences in RNG progress or angle wrap counts between passes of the same frame. For one-sided tests it also reports the horizontal correction in game pixels.
+
+For the passive `offline-order` test use `./scripts/verify-order.ps1 -Log path/to/prism-lab.jsonl`. Sampling starts once the wave table is populated at or after frame 60. The game exits after 1,200 samples. The script pairs selections by position in the sequence, so repeated wave IDs are separate events. Positive lead values mean P1 advanced earlier. A blank frame means that side had yet to reach the wave when recording stopped.
+
+### Enemy wave progress
+
+In v1.10c the selector at RVA `0xf110` uses shared tables at Versus globals offsets `0x1b4` and `0x5b4`, with a choice count at `0x9b4`. The cursor at offset `0x42ac` belongs to each side's priority 35 manager and wraps at 256. Offset `0x9d8` in the globals contains the most recent selection. Both cursors must be restored independently. The sequence test compares both next choices, cursors, enemy counts and the last selection on every corrected tick.
+
+In one Steam Lunatic run with only P1 firing, the two sides selected wave 5 on frames 479 and 569, then wave 17 on frames 876 and 1226. In a separate idle control both advanced on frame 569. These matches used different sequences, so this shows independent timing without isolating the exact trigger. In another run P1 advanced alone on frame 615, leaving the next choices at 15 and 3. All 30 corrected ticks matched at depths four through eight after deliberately predicting P2 moving left.
+
+### Native replay checks
 
 Starting at round frame 420, Prism verifies consecutive pre-update checkpoints, task order and ownership. It rewinds up to eight frames, runs a deliberately wrong prediction (by default P1 right and P2 left), then rewinds that altered state. It checks the restored bytes and runs the native update tasks again. Only the recorded held-button words and verified enemy allocation order enter the corrected updates. The game never polls physical input or draws during catch-up. The input model advances both sets of timers, and a second stage timer increment normally performed by a draw task is reproduced at normal game speed.
 

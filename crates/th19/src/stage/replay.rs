@@ -3,6 +3,7 @@
 use super::*;
 use crate::input::Poll;
 use crate::probe::report;
+use sequence::Sequence;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::sync::Mutex;
@@ -10,6 +11,7 @@ use trial::Allocations;
 mod animations;
 mod loop_test;
 pub(crate) mod retire;
+mod sequence;
 pub(crate) mod spawns;
 
 // The two sides occur in game dispatch order. The existing stage capture
@@ -92,6 +94,7 @@ fn schedule(memory: &impl GameMemory, base: usize, registry: &Allocations) -> Re
 
 #[derive(Default)]
 struct Run {
+    order: sequence::Observer,
     progress: loop_test::Progress,
     history: History,
     generation: u64,
@@ -119,6 +122,8 @@ pub(crate) enum Mode {
     Mixed,
     Loop,
     Waves,
+    Order,
+    Sequence,
     Remote,
     Hit,
     Life,
@@ -132,7 +137,13 @@ impl Mode {
     pub(crate) fn holds_enemies(self) -> bool {
         matches!(
             self,
-            Self::Retire | Self::Mixed | Self::Hit | Self::Life | Self::Loop | Self::Waves
+            Self::Retire
+                | Self::Mixed
+                | Self::Hit
+                | Self::Life
+                | Self::Loop
+                | Self::Waves
+                | Self::Sequence
         )
     }
 }
@@ -184,7 +195,16 @@ pub(crate) fn observe(
         let Ok(mut run) = cell.try_borrow_mut() else {
             return;
         };
-        let round = Round::human_versus(memory, base).filter(|r| r.frame >= 420);
+        let round = Round::human_versus(memory, base);
+        if mode == Mode::Order {
+            if let Some(round) = round.filter(|r| r.frame >= 60)
+                && let Err(reason) = run.order.sample(memory, base, round)
+            {
+                end(Err(reason));
+            }
+            return;
+        }
+        let round = round.filter(|r| r.frame >= 420);
         if mode.repeats() {
             match run.progress.advance(round, crate::native::draw_count()) {
                 Err(reason) => end(Err(reason)),
@@ -227,7 +247,7 @@ pub(crate) fn observe(
                 crate::native::discard_retired(registry);
             }
             run.history.clear();
-            if matches!(mode, Mode::Hit | Mode::Life) || round.frame.is_multiple_of(30) {
+            if matches!(mode, Mode::Hit | Mode::Life | Mode::Sequence) || round.frame.is_multiple_of(30) {
                 report(json!({"event":"replay_skipped","frame":round.frame,"reason":reason}));
             }
         }
@@ -465,6 +485,19 @@ impl Run {
                 return Ok(());
             }
         }
+        let mut waves = Vec::new();
+        if mode == Mode::Sequence {
+            for sample in &self.history.frames {
+                waves.push(Sequence::read(sample, base)?);
+            }
+            if !waves
+                .windows(2)
+                .take(4)
+                .any(|w| w[0].advancing_side(w[1]).is_some())
+            {
+                return Ok(());
+            }
+        }
         let mut combat = Vec::new();
         if matches!(mode, Mode::Hit | Mode::Life | Mode::Loop | Mode::Waves) {
             for sample in &self.history.frames {
@@ -578,7 +611,7 @@ impl Run {
         }
         report(json!({
             "event":"replay_begin", "mode":format!("{mode:?}"),
-            "combat":combat, "removals":removals, "spawns":spawn_count,
+            "combat":combat, "waves":waves, "removals":removals, "spawns":spawn_count,
             "births":self.births.iter().skip(1).map(Vec::len).collect::<Vec<_>>(),
             "script_changes":self.history.frames.iter().skip(1).filter(|f| {
                 !Arc::ptr_eq(&from.regions[&script_addr].pages[0], &f.regions[&script_addr].pages[0])
@@ -612,6 +645,7 @@ impl Run {
                 | Mode::Dual
                 | Mode::Retire
                 | Mode::Mixed
+                | Mode::Sequence
                 | Mode::Remote
                 | Mode::Hit
                 | Mode::Life
@@ -731,7 +765,9 @@ impl Run {
             let inputs = self.history.frames[index + 1].round.inputs;
             let words = match mode {
                 Mode::Remote => [first.round.inputs[0], inputs[1]],
-                Mode::Retire | Mode::Mixed | Mode::Loop | Mode::Waves => [inputs[0], 0x40],
+                Mode::Retire | Mode::Mixed | Mode::Loop | Mode::Waves | Mode::Sequence => {
+                    [inputs[0], 0x40]
+                }
                 _ => wrong,
             };
             predicted_words.push(words);
@@ -752,7 +788,7 @@ impl Run {
         );
         if matches!(
             mode,
-            Mode::Remote | Mode::Retire | Mode::Mixed | Mode::Loop | Mode::Waves
+            Mode::Remote | Mode::Retire | Mode::Mixed | Mode::Loop | Mode::Waves | Mode::Sequence
         ) {
             let remote = usize::from(mode != Mode::Remote);
             if actual[remote] == expected[remote] || actual[1 - remote] != expected[1 - remote] {
@@ -811,6 +847,19 @@ impl Run {
             total += micros;
             rotations += trace.rotations;
             let (diff, draw, visibility) = differences(memory, next, &mut buffer)?;
+            let wave = if mode == Mode::Sequence {
+                let actual = Sequence::read(memory, base)?;
+                let expected = Sequence::read(next, base)?;
+                if actual != expected {
+                    report(
+                        json!({"event":"sequence_mismatch","frame":next.frame(),"expected":expected,"actual":actual}),
+                    );
+                    return Err("incorrect wave progress");
+                }
+                Some(actual)
+            } else {
+                None
+            };
             let combat = Combat::read(memory, base).ok();
             if matches!(mode, Mode::Hit | Mode::Life | Mode::Loop | Mode::Waves)
                 && combat != Some(Combat::read(next, base)?)
@@ -819,7 +868,7 @@ impl Run {
                 return Err("incorrect hit or life state");
             }
             report(
-                json!({"event":"replayed","combat":combat,"spawned":births.len(),"removed":trace.removed,"frame":next.frame(),"us":micros,"differences":diff,"draw_words":draw,"visibility_bits":visibility,"rng_updates":trace.rng,"rotations":trace.rotations}),
+                json!({"event":"replayed","wave":wave,"combat":combat,"spawned":births.len(),"removed":trace.removed,"frame":next.frame(),"us":micros,"differences":diff,"draw_words":draw,"visibility_bits":visibility,"rng_updates":trace.rng,"rotations":trace.rotations}),
             );
             if !diff.is_empty() {
                 return Err("state diverged");
