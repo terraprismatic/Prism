@@ -73,6 +73,8 @@ For a local development test use [th19loader at db097d8](https://github.com/prog
 | `offline-retire` | Require enemy removals in the first four ticks. Keep P1 inputs and predict P2 moving left. |
 | `offline-mixed` | Require both a spawn and a removal in the same eight ticks. Keep P1 inputs and predict P2 moving left. |
 | `offline-loop` | In one local round, correct 12 predictions at depths 4, 5, 6 and 7 in sequence. Leave P2 idle. |
+| `offline-late` | Apply 12 simulated late P2 inputs to the running match. Start each prediction at least ten live frames after the last correction. |
+| `offline-stream` | Apply 36 corrections. Queue the next input as soon as three live updates and a draw confirm the previous correction. |
 | `offline-waves` | Run the same loop with at least one original enemy spawn in every correction. Fire as P1 to increase activity. |
 | `offline-pressure` | Require births in all 12 windows. Predict left and fire for idle P2 and allocate enemies independently. Fire as P1. |
 | `offline-order` | Observe 1,200 consecutive updates without rewinding. Hold P1 fire and leave P2 idle, or leave both idle for a control. |
@@ -82,15 +84,34 @@ For a local development test use [th19loader at db097d8](https://github.com/prog
 | `offline-angles` | Detect a visible child sprite whose local angle needs wrapping before the live draw. Require no enemy births and repeat at depths 4 through 8. |
 | `offline-rng` | Require the secondary random stream to advance in the first four ticks and repeat at depths 4 through 8 |
 
-**Replay tests close the game automatically.** The loop, waves and pressure tests resume play between corrections and close after 12 verified corrections. Other replay tests exit after one attempt. A failure after a rewind always terminates the test. Audio and presentation effects outside the checkpoint may be duplicated. The lab retries unsuitable windows until it has searched 1,800 eligible updates (3,600 for `offline-life`). At 60 FPS this takes about 37 seconds from round start, or 67 seconds for life loss, including the initial 420 frames. After the first loop correction, leaving active play ends the trial.
+**Replay tests close the game automatically.** The loop, waves, pressure and late tests resume play between corrections and close after 12 verified corrections. Stream closes after 36. Other replay tests exit after one attempt. A failure after a rewind always terminates the test. Audio and presentation effects outside the checkpoint may be duplicated. The lab retries unsuitable windows until it has searched 1,800 eligible updates (3,600 for `offline-life`). At 60 FPS this takes about 37 seconds from round start, or 67 seconds for life loss, including the initial 420 frames. After the first loop correction, leaving active play ends the trial.
 
-Look for `replay_begin`, two different sets of X coordinates in `prediction`, one `replayed` entry per corrected tick with empty `differences`, `corrected`, then a successful `replay_end`. The hit and life tests also log live state changes as `combat_observed` even during rejected windows. Those observations alone cannot establish a successful replay.
+For tests that replay recorded inputs, look for `replay_begin`, two different sets of X coordinates in `prediction`, one `replayed` entry per corrected tick with empty `differences`, `corrected`, then a successful `replay_end`. The hit and life tests also log live state changes as `combat_observed` even during rejected windows. Those observations alone cannot establish a successful replay.
 
 The optional PowerShell helper `./scripts/lab-menu.ps1` reports the current menu of a single version-checked game with a fresh lab log. Add `-Navigate` at the title screen to choose Human vs Human on Lunatic. Keep the game in the foreground. This assumes the lab keyboard layout where Z and Down confirm the two default characters. The helper stops on an unfamiliar menu or focus loss. Continue manually if your bindings differ.
 
 Run `./scripts/verify-replay.ps1 -Log path/to/prism-lab.jsonl` on a single session to check continuity, prediction divergence, corrected coordinates, per-task RNG changes, tick results and final completion. The script rejects incomplete logs and differences in RNG progress or angle wrap counts between passes of the same frame. For one-sided tests it also reports the horizontal correction in game pixels.
 
 For the passive `offline-order` test use `./scripts/verify-order.ps1 -Log path/to/prism-lab.jsonl`. Sampling starts once the wave table is populated at or after frame 60. The game exits after 1,200 samples. The script pairs selections by position in the sequence, so repeated wave IDs are separate events. Positive lead values mean P1 advanced earlier. A blank frame means that side had yet to reach the wave when recording stopped.
+
+### Committing late inputs to a live match
+
+Use a clean Steam v1.10c install in 640x480 windowed mode. The helper builds the development module, checks the executable and loader hashes, launches the game through Steam, then archives its temporary files and log under `target/lab-<mode>-<timestamp>/`. It refuses to replace existing mods. Use the external loader described above.
+
+```powershell
+./scripts/run-lab.ps1 -Loader C:\path\to\d3d9.dll -Mode stream -Navigate -Fire
+./scripts/verify-late.ps1 -Log path/to/prism-lab.jsonl -Stream -RequireNoCancellations -RequireFire
+```
+
+Keep the game in front during scripted input. If the title screen loses focus, run `./scripts/play-lab.ps1 -Fire` to resume menu navigation for the open lab. Omit both navigation switches for manual play. Leave P2 idle. Use `-Mode late` and omit `-Stream` in the verifier for the shorter test. A cancellation before rewind is logged and retried. The strict verifier rejects even one cancellation.
+
+Prism schedules P2 movement and fire before the prediction starts. The dispatcher plays and displays neutral P2 for four to seven updates. On delivery Prism restores the earlier checkpoint, keeps P1's actual inputs, advances both players' input timers and runs the native tasks without drawing. P2 alternates between left and right on successive corrections. This is a synthetic input source in a single game process.
+
+The corrected simulation requests fresh allocations from the game. Prism checks every tick against the enemy lists, the three priority 34 lists, secondary ECL scripts and active type 5 sprite effects. The latter use the game's separate array allocator. Link changes must agree with allocation and release events. A corrected survivor retains its storage even when it died during prediction. Verified corrected releases use the matching allocator. Discarded objects whose destructors never ran remain reserved until process exit, bounded by the storage of 64 enemies. Creation and destruction of one object within a single update remains unsupported.
+
+A diagnostic second pass reuses the first correction's constructor slots. It verifies the intermediate rosters, player states, lives, per-task RNG changes, angle wrap counts and active type 5 effect addresses. P2 must move in the commanded direction when both paths stay in ordinary movement state. Hit and recovery states can override movement. At the end, all captured bytes must match, including renderer scratch. No original positions or draw data are copied over the correction. The next dispatch must inherit the corrected P2 word, then the game must complete three live updates and at least one draw. This demonstrates repeatability within one process. It does not establish equivalence with a second game that received those inputs on time.
+
+`CorrectionUs` covers the first restore and replay loop. `ThroughReplayUs` starts at capture and includes the extra preflight, readback and input checks through that replay. Both exclude the diagnostic repeat, final comparison, cleanup, rendering and transport. `DifferentBirthTicks` counts ticks with different allocation counts. `DifferentEnemyTicks` compares the enemy counts on each side.
 
 ### Enemy wave progress
 
@@ -100,7 +121,7 @@ In one Steam Lunatic run with only P1 firing, the two sides selected wave 5 on f
 
 ### Native replay checks
 
-Starting at round frame 420, Prism verifies consecutive pre-update checkpoints, task order and ownership. It rewinds up to eight frames, runs a deliberately wrong prediction (by default P1 right and P2 left), then rewinds that altered state. It checks the restored bytes and runs the native update tasks again. Only the recorded held-button words and verified enemy allocation order enter the corrected updates. The game never polls physical input or draws during catch-up. The input model advances both sets of timers, and a second stage timer increment normally performed by a draw task is reproduced at normal game speed.
+For the recorded-input tests, starting at round frame 420, Prism verifies consecutive pre-update checkpoints, task order and ownership. It rewinds up to eight frames, runs a deliberately wrong prediction (by default P1 right and P2 left), then rewinds that altered state. It checks the restored bytes and runs the native update tasks again. Only the recorded held-button words and verified enemy allocation order enter the corrected updates. The game never polls physical input or draws during catch-up. The input model advances both sets of timers, and a second stage timer increment normally performed by a draw task is reproduced at normal game speed.
 
 Each tick compares the captured simulation state with the original run. The check includes linked stage objects, both players, RNG, enemy and item state, projectile pools, animation IDs and update lists. `draw_words` counts differences in renderer scratch data such as vertex transforms, background draw counters and the temporary draw list. The strict comparison still includes animation update links, free-list links and simulated positions. All captured bytes, including renderer data, must match immediately after each rewind. The game has 65,536 animation slots. The checkpoint follows four active lists and the first 224 free nodes. The 96 additional nodes allow for allocation during prediction while keeping 128 nodes available for validation. It copies groups of 256 slots wherever those nodes occur, up to 32 groups. The first build saved only 1,024 slots at either end of the pool. A multi-round match produced 634 logged rejections because links had crossed that cutoff. If a new group appears during capture, Prism starts a new window. Missing groups during prediction, invalid links, duplicate membership, missing owners, untracked releases and unexpected allocation order all fail the trial.
 
@@ -116,7 +137,7 @@ Repeated tests track the actual ordered list on each side after every predicted 
 
 The pressure test supplies no recorded enemy slots to the prediction. The game's own allocator provides fresh storage. `PredictionOnly` and `CorrectionOnly` count distinct allocations, even when both timelines spawn the same number of enemies. Extra allocations remain reserved until the bounded lab exits, with a maximum of 64 (about 1.64 MiB). An enemy created and released within a single tick still fails validation. Different release timings have unit coverage and need further live testing.
 
-The lab also captures secondary ECL scripts, including the linked 16-byte nodes and their 0x1208-byte execution contexts. An untracked script can run ahead and spawn enemies on the wrong tick. Active sprite effects have separate allocations too. For example, a type 5 effect expires when the timer at offset 0xf8 in its 264-byte buffer reaches 20. The lab checks owners and allocation sizes. Changes to the set of scripts or effects require a new capture window.
+The lab also captures secondary ECL scripts, including the linked 16-byte nodes and their 0x1208-byte execution contexts. An untracked script can run ahead and spawn enemies on the wrong tick. Active sprite effects have separate allocations too. For example, a type 5 effect expires when the timer at offset 0xf8 in its 264-byte buffer reaches 20. The lab checks owners and allocation sizes. In the recorded-input tests, changes to the set of scripts or effects require a new capture window.
 
 A delayed effect stores a temporary stack pointer at offset 4 of its 32-byte queue entry and copies the 16-byte payload inline. Both update paths use the copy. The comparison allows different pointer values only in this slot when both refer to the current thread's stack. Effect IDs, timers, parameters and the inline payload remain strict. On resume the original pointer bytes are restored along with renderer scratch data.
 
@@ -162,11 +183,13 @@ Earlier trials stopped on unexpected enemy allocations during prediction and cor
 
 A Steam Lunatic `offline-pressure` run passed 12 corrections at depths four through seven. The game allocated 16 separate enemies on the predicted path and recreated 16 on the corrected one. All 66 corrected ticks matched, followed by 36 verified live draws across the windows. Eleven windows included secondary ECL contexts and two included type 5 effects. Both paths removed the same two enemies. Rewind plus corrected updates ranged from 6.517 to 9.775 ms, excluding capture, checks, prediction and rendering.
 
+In a Steam Lunatic stream run with P1 firing, all 36 corrections completed without a cancellation. There were 198 corrected updates and 108 subsequent live draws. On nine ticks the two paths had different enemy counts. At frame 568 the correction put P2 into state 5 while prediction left P2 in state 1. Both paths retained two lives. The repeat matched through the state change and six windows involving a nonstandard P2 state. The first pass copied about 2 MB per correction from checkpoints of about 22 MB. Restore and replay took 1.74-4.61 ms, and capture through replay took 11.64-15.33 ms on this machine. These timings exclude the rest of the frame. Earlier stream tests also exercised different arrival times for new stage objects and the creation and release of parallel ECL scripts.
+
 ## Remaining native work
 
 The read-only observer can sample in the middle of an update. Its captures contain process-local pointers and cannot be used as portable saves. The standalone thcrap probe measures changes around the native update call. Its allocation counters cover only the instrumented call sites on the update thread.
 
-The next steps are to verify differences in enemy deaths in a live match, handle creation and retirement of parallel scripts and effects during replay, reclaim speculative storage for longer sessions and isolate audio and presentation effects. A playable implementation needs to run on delayed inputs without a known future reference. The test must also reproduce changes to all four RNG words under repeated corrections. Compare independent forward and resimulated runs through hits, respawns and round changes. Verify the initial state and checksums on two separate game processes before enabling online play. Balance profiles need separate in-game tests.
+The next steps are to reclaim discarded storage during longer sessions, handle other sprite effects and isolate audio and presentation effects. Real network inputs can arrive out of order or partially correct an earlier prediction. The current lab confirms a whole window at once and clears its history after each correction. Compare independent forward and resimulated runs through hits, respawns and round changes. Verify the initial state and checksums on two separate game processes before enabling online play. Balance profiles need separate in-game tests.
 
 ## Rules and roster
 

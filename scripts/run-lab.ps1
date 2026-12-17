@@ -1,0 +1,84 @@
+# Run a bounded offline test on a clean, windowed Steam installation.
+param(
+    [Parameter(Mandatory)][string]$Loader,
+    [ValidateSet('late','stream','pressure','waves','loop','sequence','order')][string]$Mode = 'late',
+    [string]$Steam = "${env:ProgramFiles(x86)}\Steam",
+    [string]$Game = "$Steam\steamapps\common\th19",
+    [switch]$Navigate,
+    [switch]$Fire
+)
+$ErrorActionPreference = 'Stop'
+if ($Fire -and !$Navigate) { throw 'Use -Navigate with -Fire' }
+$repo = Split-Path -Parent $PSScriptRoot
+$Loader = (Get-Item -LiteralPath $Loader).FullName
+$Game = (Get-Item -LiteralPath $Game).FullName
+$exe = Join-Path $Game 'th19.exe'
+$mods = Join-Path $Game 'modules'
+$logPath = Join-Path $mods 'prism-lab.jsonl'
+$proxy = Join-Path $Game 'd3d9.dll'
+$plugin = Join-Path $mods 'th19_prism.dll'
+$hash = 'D374D4B9FEE99052D74B2F1899BB9DFF540E891F205B9434DBB4A04320A39A3C'
+if ((Get-FileHash -LiteralPath $Loader).Hash -ne $hash -or
+    (Get-FileHash -LiteralPath $exe).Hash -ne 'fe8b1584420d3c2cca08d66f3ab54d0b7a0b383f18a2eae5b3c9607f67405b72') {
+    throw 'Expected the tested th19loader and Steam v1.10c'
+}
+$cfg = [IO.File]::ReadAllBytes("$env:APPDATA\ShanghaiAlice\th19\th19.cfg")
+if ($cfg[199] -ne 3 -or $cfg[197] -ne 1) { throw 'Set 640x480 windowed mode first' }
+Push-Location -LiteralPath $repo
+try {
+    cargo build --locked --release -p prism-th19 --target i686-pc-windows-msvc --features offline-lab
+    if ($LASTEXITCODE) { throw 'Lab build failed' }
+    $lab = (Get-Item 'target\i686-pc-windows-msvc\release\prism_th19.dll').FullName
+    $pluginHash = (Get-FileHash -LiteralPath $lab).Hash
+    $archive = (New-Item -ItemType Directory -Path "target\lab-$Mode-$(Get-Date -Format 'yyyyMMdd-HHmmss')").FullName
+} finally { Pop-Location }
+if ((Get-Process th19 -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath $mods) -or
+    (Test-Path -LiteralPath $proxy) -or (Get-Item -LiteralPath $Game).LinkType) {
+    throw 'Expected a closed game with no modules folder or d3d9.dll'
+}
+New-Item -ItemType Directory -Path $mods | Out-Null
+try {
+    [IO.File]::Copy($lab, $plugin)
+    Set-Content -LiteralPath "$mods\prism-lab.txt" -Encoding Ascii -Value "offline-$Mode"
+    [IO.File]::Copy($Loader, $proxy)
+    Start-Process -FilePath "$Steam\steam.exe" -ArgumentList '-applaunch','2400340' -WindowStyle Hidden
+    Start-Sleep -Seconds 8
+    $process = Get-Process th19
+    $session = Get-Content -LiteralPath $logPath -TotalCount 1 | ConvertFrom-Json
+    if ($process.Path -ne $exe -or $session.event -ne 'offline_lab_loaded' -or $session.pid -ne $process.Id) {
+        throw 'Unexpected game or loader'
+    }
+    try {
+        if ($Navigate) { & "$PSScriptRoot\play-lab.ps1" -Fire:$Fire }
+    } catch { Write-Warning $_.Exception.Message }
+    if (!$process.WaitForExit(120000)) {
+        Write-Warning 'Lab still open. Waiting for the game to close before archiving.'
+        $process.WaitForExit()
+    }
+} finally {
+    if (Get-Process th19 -ErrorAction SilentlyContinue) {
+        Write-Warning "Game still running. Leaving the lab in $Game until it closes."
+    } elseif ((Get-Item -LiteralPath $mods).LinkType -or
+        (Get-ChildItem -LiteralPath $mods -Force | Where-Object { $_.LinkType -or $_.PSIsContainer -or
+            $_.Name -notin 'prism-lab.jsonl','prism-lab.txt','th19_prism.dll' }) -or
+        ((Test-Path -LiteralPath $plugin) -and (Get-FileHash -LiteralPath $plugin).Hash -ne $pluginHash) -or
+        ((Test-Path -LiteralPath $proxy) -and (Get-FileHash -LiteralPath $proxy).Hash -ne $hash)) {
+        throw 'Unexpected files. Lab left in place.'
+    } else {
+        if (Test-Path -LiteralPath $proxy) { Move-Item -LiteralPath $proxy -Destination $archive }
+        Move-Item -LiteralPath $mods -Destination $archive
+        Write-Output $archive
+    }
+}
+$logPath = Join-Path $archive 'modules\prism-lab.jsonl'
+Get-Content -LiteralPath $logPath -Tail 2
+if ($null -ne $process.ExitCode -and $process.ExitCode -ne 0) { throw "Lab failed with exit code $($process.ExitCode)" }
+if ($Mode -in 'late','stream') {
+    $rows = & "$PSScriptRoot\verify-late.ps1" -Log $logPath -Stream:($Mode -eq 'stream') -RequireFire:$Fire
+    $rows | Measure-Object -Property Depth,Spawns,Removed,DifferentBirthTicks,DifferentEnemyTicks,
+        DifferentCombatTicks,Cancelled,LiveDraws,CorrectionUs,ThroughReplayUs -Sum -Minimum -Maximum | Format-Table Property,Count,Sum,Minimum,Maximum
+} elseif ($Mode -eq 'order') {
+    & "$PSScriptRoot\verify-order.ps1" -Log $logPath
+} else {
+    & "$PSScriptRoot\verify-replay.ps1" -Log $logPath
+}

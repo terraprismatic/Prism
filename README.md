@@ -79,6 +79,8 @@ For standalone v1.10c, `prism-check rollback-layout GAME_FOLDER` checks the on-d
 
 The experimental `stage-probe` command is for offline development on stock **standalone** v1.10c. It temporarily changes selected player and enemy data inside the staged game. It can terminate that game if it cannot verify restoration. It has been tested with private buffers only. See the [probe details](docs/rollback.md#standalone-restore-probe) before use.
 
+On **Steam v1.10c**, the separate [offline rollback lab](docs/rollback.md#committing-late-inputs-to-a-live-match) can apply simulated late movement and fire to a running local match and check that the game continues from the correction. The preview package excludes this experimental module. Online matches remain unavailable.
+
 ## Host a signaling endpoint
 
 Run `prism-room-server` behind a TLS reverse proxy and give both players the `wss://YOUR_HOST/v1/signal` URL. The server binds to `127.0.0.1:7341` by default. Set `PRISM_BIND` to select a different address.
