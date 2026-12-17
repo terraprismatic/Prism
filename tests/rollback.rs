@@ -218,3 +218,60 @@ fn supports_each_delay_and_live_changes_with_different_peer_settings() {
         }
     }
 }
+
+#[test]
+fn long_ack_history_does_not_expand_the_game_prediction_ring() {
+    use prism_netplay::rollback::MAX_PREDICTION;
+    let link = Arc::new(Mutex::new(Link::default()));
+    let peer = |seat, id| {
+        Rollback::start(
+            Model::default(),
+            seat,
+            1 - id,
+            0,
+            Socket {
+                seat: id,
+                link: link.clone(),
+                sent: 0,
+            },
+        )
+        .unwrap()
+    };
+    let mut host = peer(Seat::Host, 0);
+    let mut guest = peer(Seat::Guest, 1);
+    for _ in 0..32 {
+        let ready = [
+            host.poll_synchronization().unwrap(),
+            guest.poll_synchronization().unwrap(),
+        ];
+        if ready == [true; 2] {
+            break;
+        }
+    }
+    // No guest gameplay packets at all. Keep polling the host well
+    // beyond its limit, then let the missing inputs arrive together.
+    let mut next = 0;
+    for _ in 0..40 {
+        match host.tick(input(next)[0]).unwrap() {
+            Tick::Advanced { frame, .. } => next = frame as u16,
+            Tick::Waiting { .. } => assert_eq!(usize::from(next), MAX_PREDICTION),
+            _ => panic!("handshake incomplete"),
+        }
+    }
+    assert_eq!(usize::from(next), MAX_PREDICTION);
+    for i in 0..next {
+        assert!(matches!(
+            guest.tick(input(i)[1]).unwrap(),
+            Tick::Advanced { .. }
+        ));
+    }
+    assert!(
+        matches!(host.tick(input(next)[0]).unwrap(),Tick::Advanced{rewound,..} if usize::from(rewound)==MAX_PREDICTION)
+    );
+    let mut reference = Model::default();
+    for i in 0..next {
+        reference.step(i.into(), input(i)).unwrap();
+        assert_eq!(host.game().confirmed[&i32::from(i)], reference.state);
+        assert_eq!(guest.game().confirmed[&i32::from(i)], reference.state);
+    }
+}

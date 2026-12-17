@@ -159,3 +159,15 @@ fn put(root: &Path, relative: &str, contents: &[u8]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, contents).unwrap();
 }
+
+#[test]
+fn peers_before_the_neutral_start_barrier_are_incompatible() {
+    let mut current = sample();
+    current.protocol = prism_netplay::compatibility::PROTOCOL_REVISION;
+    let mut previous = current.clone();
+    previous.protocol = 2;
+    assert!(matches!(
+        current.compare(&previous),
+        Err(Mismatch::Protocol { .. })
+    ));
+}

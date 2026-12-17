@@ -7,6 +7,7 @@ use std::time::Duration;
 use bincode::Options;
 use futures_util::{SinkExt, StreamExt};
 use ggrs::{Message, NonBlockingSocket};
+use prism_rollback::{MAX_INPUT_PACKET, packet_codec};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::{
@@ -30,7 +31,6 @@ use std::time::Instant;
 pub const DEFAULT_SIGNAL_URL: &str = "ws://127.0.0.1:7341/v1/signal";
 pub const ROOM_WAIT: Duration = Duration::from_secs(15 * 60);
 pub const MAX_SIGNAL: usize = 32 * 1024;
-const MAX_INPUT_PACKET: usize = 4096;
 const CONNECT_WAIT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -669,13 +669,6 @@ impl Drop for RoomSocket {
     fn drop(&mut self) {
         self.active.store(false, Ordering::Release);
     }
-}
-
-fn packet_codec() -> impl Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_limit(MAX_INPUT_PACKET as u64)
-        .reject_trailing_bytes()
 }
 
 impl NonBlockingSocket<usize> for RoomSocket {

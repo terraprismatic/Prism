@@ -6,9 +6,14 @@ rust-version = "1.91"
 license = "MIT"
 
 [features]
-offline-lab = []
+simulation = ["dep:prism-rollback", "dep:ggrs", "dep:sha2"]
+offline-lab = ["simulation", "dep:bincode"]
 
 [dependencies]
+prism-rollback = { path = "../rollback", optional = true }
+ggrs = { version = "0.13", optional = true }
+sha2 = { version = "0.10", optional = true }
+bincode = { version = "1.3", optional = true }
 serde = { version = "1", features = ["derive"] }
 
 [lib]

@@ -1,6 +1,7 @@
 use std::marker::PhantomData;
 use std::time::Duration;
 
+use bincode::Options;
 use ggrs::{
     Config, DesyncDetection, Frame, GgrsError, GgrsEvent, GgrsRequest, InputStatus,
     NonBlockingSocket, P2PSession, PlayerType, PredictRepeatLast, SessionBuilder, SessionState,
@@ -133,6 +134,7 @@ pub struct Rollback<S: Simulation, A: Clone + Eq + std::hash::Hash + std::fmt::D
     confirmed: Frame,
     pace_until: Frame,
     ended: bool,
+    initial_delay: Option<u8>,
 }
 
 impl<S, A> Rollback<S, A>
@@ -150,8 +152,11 @@ where
         if delay > MAX_DELAY {
             return Err(RollbackError::InvalidDelay);
         }
+        // GGRS retains twice this many received inputs for delta decoding.
+        // An ACK round trip includes local delay as well as prediction.
+        // Bound actual game speculation independently in advance().
         let session = builder()?
-            .with_input_delay(usize::from(delay))
+            .with_max_prediction_window(MAX_PREDICTION + usize::from(MAX_DELAY))
             .with_desync_detection_mode(DesyncDetection::On { interval: 60 })
             .with_disconnect_notify_delay(Duration::from_millis(500))
             .with_disconnect_timeout(Duration::from_secs(5))
@@ -166,12 +171,17 @@ where
             confirmed: -1,
             pace_until: 0,
             ended: false,
+            initial_delay: Some(delay),
         })
     }
 
     pub fn set_delay(&mut self, delay: u8) -> Result<(), RollbackError> {
         if delay > MAX_DELAY {
             return Err(RollbackError::InvalidDelay);
+        }
+        if self.initial_delay.is_some() {
+            self.initial_delay = Some(delay);
+            return Ok(());
         }
         self.session
             .set_input_delay(self.seat.local(), delay.into())?;
@@ -210,7 +220,18 @@ where
         result
     }
 
-    fn advance(&mut self, local: Buttons) -> Result<Tick, RollbackError> {
+    /// Exchange neutral wire inputs before gameplay. The peers can wait
+    /// for the start barrier without sampling either player's first input.
+    pub fn poll_synchronization(&mut self) -> Result<bool, RollbackError> {
+        if self.ended {
+            return Err(RollbackError::Disconnected);
+        }
+        let result = self.poll();
+        self.ended = result.is_err();
+        result
+    }
+
+    fn poll(&mut self) -> Result<bool, RollbackError> {
         self.session.poll_remote_clients();
         let stats = self.session.network_stats(1 - self.seat.local()).ok();
         for event in self.session.events() {
@@ -223,7 +244,7 @@ where
                     ..
                 } => {
                     return Err(RollbackError::Desync {
-                        frame,
+                        frame: frame - 1,
                         local: local_checksum,
                         peer: remote_checksum,
                     });
@@ -239,7 +260,58 @@ where
             }
         }
         if self.session.current_state() == SessionState::Synchronizing {
+            return Ok(false);
+        }
+        // GGRS delta-decodes an unacknowledged batch against the input
+        // preceding its first frame. Starting directly at nonzero delay D
+        // leaves frame D-1 missing until a full acknowledgment round trip.
+        // Send an explicit neutral wire frame 0, then let GGRS transmit its
+        // delay fills. Both peers skip this frame in the game.
+        if let Some(delay) = self.initial_delay.take() {
+            self.session
+                .add_local_input(self.seat.local(), Buttons::default())?;
+            let mut advanced = false;
+            for request in self.session.advance_frame()? {
+                match request {
+                    GgrsRequest::SaveGameState { cell, frame: 0 } => {
+                        let (state, hash) =
+                            self.game.capture().map_err(RollbackError::Simulation)?;
+                        cell.save(0, Some(state), Some(hash));
+                    }
+                    GgrsRequest::AdvanceFrame { inputs }
+                        if !advanced
+                            && inputs.len() == 2
+                            && inputs.iter().all(|&(word, status)| {
+                                word == Buttons::default() && status != InputStatus::Disconnected
+                            }) =>
+                    {
+                        advanced = true;
+                    }
+                    _ => {
+                        return Err(RollbackError::Simulation(
+                            "invalid initial sync frame".into(),
+                        ));
+                    }
+                }
+            }
+            if !advanced {
+                return Err(RollbackError::Simulation(
+                    "missing initial sync frame".into(),
+                ));
+            }
+            self.set_delay(delay)?;
+        }
+        Ok(self.session.confirmed_frame() >= 0)
+    }
+
+    fn advance(&mut self, local: Buttons) -> Result<Tick, RollbackError> {
+        if !self.poll()? {
             return Ok(Tick::Synchronizing);
+        }
+        // Wire frame zero is neutral. At most eight unconfirmed game
+        // frames may exist after this tick, even on an asymmetric link.
+        if self.session.current_frame() - self.session.confirmed_frame() > MAX_PREDICTION as Frame {
+            return Ok(Tick::Waiting { rewound: 0 });
         }
         let before = self.frame;
         self.session.add_local_input(self.seat.local(), local)?;
@@ -249,8 +321,8 @@ where
             Err(GgrsError::NotSynchronized) => return Ok(Tick::Synchronizing),
             Err(error) => return Err(error.into()),
         };
-        let rewound = process(&mut self.game, &mut self.frame, requests)?;
-        let confirmed = self.session.confirmed_frame().min(self.frame - 1);
+        let rewound = process(&mut self.game, &mut self.frame, requests, 1)?;
+        let confirmed = (self.session.confirmed_frame() - 1).min(self.frame - 1);
         if confirmed > self.confirmed {
             self.game
                 .confirm_through(confirmed)
@@ -274,6 +346,7 @@ fn process<S, A>(
     game: &mut S,
     current_frame: &mut Frame,
     requests: Vec<GgrsRequest<Rules<S::Snapshot, A>>>,
+    wire_offset: Frame,
 ) -> Result<u8, RollbackError>
 where
     S: Simulation,
@@ -283,16 +356,20 @@ where
     for request in requests {
         match request {
             GgrsRequest::SaveGameState { cell, frame } => {
-                if frame != *current_frame {
+                if frame - wire_offset != *current_frame {
                     return Err(RollbackError::FrameOrder {
                         expected: *current_frame,
-                        actual: frame,
+                        actual: frame - wire_offset,
                     });
                 }
                 let (state, hash) = game.capture().map_err(RollbackError::Simulation)?;
                 cell.save(frame, Some(state), Some(hash));
             }
             GgrsRequest::LoadGameState { cell, frame } => {
+                let frame = frame - wire_offset;
+                if frame < 0 {
+                    return Err(RollbackError::MissingFrame(frame));
+                }
                 let snapshot = cell.load().ok_or(RollbackError::MissingFrame(frame))?;
                 game.restore(&snapshot).map_err(RollbackError::Simulation)?;
                 rewound = (*current_frame - frame).clamp(0, i32::from(u8::MAX)) as u8;
@@ -330,7 +407,15 @@ pub fn sync_test<S: Simulation>(
     for [left, right] in input_log {
         session.add_local_input(0, left)?;
         session.add_local_input(1, right)?;
-        process(game, &mut frame, session.advance_frame()?)?;
+        process(game, &mut frame, session.advance_frame()?, 0)?;
     }
     Ok(())
+}
+
+pub const MAX_INPUT_PACKET: usize = 4096;
+pub fn packet_codec() -> impl Options {
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(MAX_INPUT_PACKET as u64)
+        .reject_trailing_bytes()
 }

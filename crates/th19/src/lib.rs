@@ -4,10 +4,15 @@ pub mod input;
 pub mod layout;
 pub mod movement;
 pub mod observe;
+#[cfg(feature = "simulation")]
+pub mod simulation;
 pub mod stage;
 pub mod versus;
 
 mod checkpoint;
+
+#[cfg(all(feature = "offline-lab", any(test, all(windows, target_arch = "x86"))))]
+mod netlab;
 
 #[cfg(all(windows, target_arch = "x86"))]
 mod native;

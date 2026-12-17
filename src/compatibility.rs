@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize, de};
 
-pub const PROTOCOL_REVISION: u16 = 2;
+pub const PROTOCOL_REVISION: u16 = 3;
 pub const SIMULATION_REVISION: u16 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]

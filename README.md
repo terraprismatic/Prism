@@ -6,7 +6,7 @@ A [separate offline development module](docs/rollback.md#native-offline-replay-l
 
 ## Try a room
 
-1. Use the launcher and room server from the same release. This preview uses protocol 2. Run `prism-room-server.exe` for a local test with two launchers on `ws://127.0.0.1:7341/v1/signal`. Remote players need the same hosted `wss://` endpoint.
+1. Use the launcher and room server from the same release. This preview uses protocol 3. Both peers exchange a neutral startup frame before applying input delay. Older peers are incompatible. Run `prism-room-server.exe` for a local test with two launchers on `ws://127.0.0.1:7341/v1/signal`. Remote players need the same hosted `wss://` endpoint.
 2. Open `prism-netplay.exe`, choose the folder containing `th19.exe`, select Stock or a thcrap profile and enter your player name. Prism checks the executable, archives, patch engine, settings and ordered patch contents. Th19Balance and Th19BalanceTest are distinct.
 3. Expand **Host rules** to edit difficulty, time limit, wins required, ability cards, lives and barrier settings. Both sides confirm the host's settings and the requirement for all 19 characters over the peer link. Guests can export the agreed rules. This agreement describes the intended match. Use the separate running-game check below to compare the actual settings.
 
