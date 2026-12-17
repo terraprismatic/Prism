@@ -9,7 +9,10 @@ const FREE: usize = 0x64c076c;
 const COUNT: usize = 65536;
 const BLOCK: usize = 256;
 const MAX_BLOCKS: usize = 32;
-const RESERVE: usize = 128;
+// Leave room for prediction to consume free slots while retaining the
+// full 128-node validation horizon at the end of the branch.
+const VALIDATE_FREE: usize = 128;
+const RESERVE: usize = VALIDATE_FREE + 96;
 const ACTIVE: [usize; 4] = [0x714, 0x71c, 0x734, 0x73c];
 
 fn block_address(manager: usize, index: usize) -> usize {
@@ -56,6 +59,7 @@ pub(super) fn capture(
     prior: Option<&Stage>,
     memory: &impl GameMemory,
     manager: usize,
+    live: &Allocations,
     buffer: &mut [u8],
 ) -> Result<()> {
     manager.checked_add(LEN).ok_or("animation base overflow")?;
@@ -100,26 +104,42 @@ pub(super) fn capture(
             ensure(stage, address)?;
         }
     }
-    walk(stage, manager, |s, addr| ensure(s, addr))
+    let sprites = walk(stage, manager, RESERVE, |s, addr| ensure(s, addr))?;
+    effects(
+        stage,
+        prior,
+        memory,
+        sprites.into_iter(),
+        live,
+        buffer,
+        "sprite_effect",
+    )
 }
 
 fn walk<M: GameMemory>(
     memory: &mut M,
     manager: usize,
+    reserve: usize,
     mut ensure: impl FnMut(&mut M, usize) -> Result<()>,
-) -> Result<()> {
+) -> Result<Vec<usize>> {
+    let mut effects = Vec::new();
     let mut seen = [0u64; COUNT / 64];
     for list in ACTIVE.into_iter().chain([FREE + 4]) {
         let mut node = word(memory, manager + list).ok_or("missing animation list")? as usize;
         let free = list == FREE + 4;
         let link = if free { 0x634 } else { 0x50c };
-        let mut remaining = if free { RESERVE } else { BLOCK * MAX_BLOCKS };
+        let mut remaining = if free { reserve } else { BLOCK * MAX_BLOCKS };
         while node != 0 && remaining > 0 {
             let index = index_of(manager, node, link)?;
             mark(&mut seen, index)?;
             ensure(memory, block_address(manager, index))?;
             if word(memory, node) != Some((node - link) as u32) {
                 return Err("inconsistent animation link");
+            }
+            // A type 5 effect expires at timer 20 (0xdc250). Its timer
+            // is at +0xf8 in a private buffer, outside the sprite pool.
+            if !free && word(memory, node - link + 0x570).ok_or("missing sprite effect")? != 0 {
+                effects.push(node - link);
             }
             node = word(memory, node + 4).ok_or("missing animation link")? as usize;
             remaining -= 1;
@@ -128,7 +148,7 @@ fn walk<M: GameMemory>(
             return Err("invalid animation population");
         }
     }
-    Ok(())
+    Ok(effects)
 }
 
 fn covered(stage: &Stage, address: usize) -> Result<()> {
@@ -147,7 +167,30 @@ pub(super) fn validate(memory: &impl GameMemory, manager: usize, stage: &Stage) 
             self.0.read(address, data)
         }
     }
-    walk(&mut Reader(memory), manager, |_, addr| covered(stage, addr))
+    let sprites = walk(&mut Reader(memory), manager, VALIDATE_FREE, |_, addr| {
+        covered(stage, addr)
+    })?;
+    if sprites.len()
+        != stage
+            .regions
+            .values()
+            .filter(|r| r.kind == Kind::Core("sprite_effect"))
+            .count()
+    {
+        return Err("prediction changed active sprite effects");
+    }
+    for sprite in sprites {
+        verify_effect_owners(memory, stage, sprite, 1)?;
+        let address = word(stage, sprite + 0x570).ok_or("missing sprite effect")? as usize;
+        if !stage
+            .regions
+            .get(&address)
+            .is_some_and(|r| r.kind == Kind::Core("sprite_effect"))
+        {
+            return Err("untracked sprite effect");
+        }
+    }
+    Ok(())
 }
 
 // v1.10c 0x4a70 uses repeated single-precision operations. Taking a
@@ -263,6 +306,7 @@ fn effects(
     sprites: impl Iterator<Item = usize>,
     live: &Allocations,
     scratch: &mut [u8],
+    name: &'static str,
 ) -> Result<()> {
     for sprite in sprites {
         let ptr = word(stage, sprite + 0x570).ok_or("missing effect pointer")? as usize;
@@ -273,13 +317,13 @@ fn effects(
         let size = word(stage, sprite + 0x574).ok_or("missing effect length")? as usize;
         if size == 0 || EFFECT_LENGTHS.get(callback) != Some(&size) || live.size(ptr) != Some(size)
         {
-            return Err("unverified background effect");
+            return Err("unverified animation effect");
         }
         let bytes = scratch.get_mut(..size).ok_or("short effect scratch")?;
         if !memory.read(ptr, bytes) {
-            return Err("unreadable background effect");
+            return Err("unreadable animation effect");
         }
-        stage.insert(prior, ptr, Kind::Core("background_effect"), bytes)?;
+        stage.insert(prior, ptr, Kind::Core(name), bytes)?;
     }
     Ok(())
 }
@@ -295,7 +339,7 @@ pub(super) fn verify_effect_owners(
             let at = address + i * 0x634 + field;
             let original = word(expected, at).ok_or("missing original animation")?;
             if word(memory, at) != Some(original) {
-                return Err("prediction changed background effect");
+                return Err("prediction changed animation effect");
             }
         }
     }
@@ -342,7 +386,15 @@ pub(super) fn background(
     stage.insert(prior, address, Kind::Core("background_sprites"), bytes)?;
     let quads = (0..count).map(|i| address + i * 0x634);
     let overlay = (0..8).map(|i| owner + 0x3c4 + i * 0x634);
-    effects(stage, prior, memory, quads.chain(overlay), live, scratch)
+    effects(
+        stage,
+        prior,
+        memory,
+        quads.chain(overlay),
+        live,
+        scratch,
+        "background_effect",
+    )
 }
 
 // The STD loader sets manager + 0x35f4 to header + header[4] (0xec0d9).
@@ -513,7 +565,15 @@ mod tests {
         };
         let mut original = sprite(7, 0x418);
         let load = |stage: &mut Stage, registry: &Allocations, temp: &mut [u8]| {
-            effects(stage, None, &memory, [0x10000].into_iter(), registry, temp)
+            effects(
+                stage,
+                None,
+                &memory,
+                [0x10000].into_iter(),
+                registry,
+                temp,
+                "background_effect",
+            )
         };
         load(&mut original, &live, &mut scratch).unwrap();
         assert_eq!(word(&original, ptr.addr() + 0x408), Some(3));
@@ -597,6 +657,15 @@ mod tests {
         };
         let first = COUNT - 1024;
         let middle = COUNT / 2;
+        let mut live = Allocations::default();
+        let mut effect = vec![0u8; 0x108];
+        let ptr = effect.as_mut_ptr();
+        // SAFETY: The effect buffer stays allocated throughout both captures.
+        unsafe { live.register(ptr, effect.len()) };
+        put(&mut effect, 0xf8, 19);
+        memory
+            .insert(None, ptr.addr(), Kind::Core("source"), &effect)
+            .unwrap();
         put(&mut heads, 0, pool + middle * STRIDE + 0x50c);
         memory
             .insert(None, manager + 0x714, Kind::Core("sprite_lists"), &heads)
@@ -619,6 +688,9 @@ mod tests {
             if group == middle {
                 put(&mut bytes, 0x50c, pool + middle * STRIDE);
                 put(&mut bytes, 0x510, pool + (first + RESERVE) * STRIDE + 0x50c);
+                put(&mut bytes, 0x570, ptr.addr());
+                put(&mut bytes, 0x574, effect.len());
+                put(&mut bytes, 0x5f8, 5);
             } else {
                 if group == first {
                     put(
@@ -640,13 +712,33 @@ mod tests {
                 .unwrap();
         }
         let mut stage = Stage::empty(round);
-        capture(&mut stage, None, &memory, manager, &mut scratch).unwrap();
+        capture(&mut stage, None, &memory, manager, &live, &mut scratch).unwrap();
+        assert_eq!(word(&stage, ptr.addr() + 0xf8), Some(19));
         assert_eq!(block_count(&stage), 3);
         validate(&memory, manager, &stage).unwrap();
         let mut next = Stage::empty(round);
-        capture(&mut next, Some(&stage), &memory, manager, &mut scratch).unwrap();
+        capture(
+            &mut next,
+            Some(&stage),
+            &memory,
+            manager,
+            &live,
+            &mut scratch,
+        )
+        .unwrap();
         assert!(stage.same_roots(&next));
         assert_eq!(next.fresh_bytes, 0);
+        let mut branch = memory.clone();
+        let head = branch.regions.get_mut(&(manager + FREE)).unwrap();
+        put(
+            Arc::make_mut(&mut head.pages[0]),
+            4,
+            pool + (first - 1 + RESERVE - VALIDATE_FREE) * STRIDE + 0x634,
+        );
+        validate(&branch, manager, &stage).unwrap();
+        let block = branch.regions.get_mut(&(pool + middle * STRIDE)).unwrap();
+        put(Arc::make_mut(&mut block.pages[0]), 0x570, 0);
+        assert!(validate(&branch, manager, &stage).is_err());
         stage.regions.remove(&(pool + middle * STRIDE));
         assert!(!stage.same_roots(&next));
         assert!(validate(&memory, manager, &stage).is_err());
@@ -669,7 +761,7 @@ mod tests {
                     if self.corrupt {
                         put(0x510, pool + STRIDE * COUNT + 0x50c);
                     }
-                    for i in 1..=128 {
+                    for i in 1..=RESERVE {
                         let node = STRIDE * i + 0x634;
                         put(node, pool + STRIDE * i);
                         put(node + 4, pool + node + STRIDE);
@@ -695,7 +787,14 @@ mod tests {
                 inputs: [0; 2],
                 flags: layout::ROUND_ACTIVE,
             });
-            let result = capture(&mut stage, None, &mem, mem.manager, &mut scratch);
+            let result = capture(
+                &mut stage,
+                None,
+                &mem,
+                mem.manager,
+                &Allocations::default(),
+                &mut scratch,
+            );
             assert_eq!(result.is_err(), corrupt);
         }
     }

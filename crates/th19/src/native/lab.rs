@@ -81,6 +81,7 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         "offline-mixed" => Some(Mode::Mixed),
         "offline-loop" => Some(Mode::Loop),
         "offline-waves" => Some(Mode::Waves),
+        "offline-pressure" => Some(Mode::Pressure),
         "offline-order" => Some(Mode::Order),
         "offline-sequence" => Some(Mode::Sequence),
         "offline-hit" => Some(Mode::Hit),
@@ -131,6 +132,12 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
             (0x10b375, "enemy_free"),
             (0x10ab40, "enemy_child_free"),
             (0x10b47a, "enemy_manager_free"),
+            // Secondary ECL contexts are freed directly on completion
+            // or when the enemy resets all running scripts.
+            (0x16b571, "ecl_context_free"),
+            (0x16b5e7, "ecl_node_free"),
+            (0x0f327, "ecl_context_reset"),
+            (0x0f357, "ecl_node_reset"),
         ] {
             let mut site = layout::FREE;
             site.rva = rva;

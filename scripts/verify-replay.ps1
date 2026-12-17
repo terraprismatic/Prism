@@ -12,7 +12,7 @@ $discarded = 0
 $results = do {
     while ($i -lt $events.Count -and $events[$i].event -in 'replay_search','replay_skipped','combat_observed') { $i++ }
     $start = $events[$i++]
-    $loop = $start.mode -in 'Loop','Waves'
+    $loop = $start.mode -in 'Loop','Waves','Pressure'
     if (!$windows) { $mode = $start.mode }
     if ($mode -ne $start.mode) { throw 'Mixed lab modes' }
     $size = if ($loop) { 4 + ($windows % 4) } else { 8 }
@@ -23,7 +23,7 @@ $results = do {
         throw 'Missing or overlapping live correction'
     }
     $depths = @(8)
-    if ($start.mode -in 'Hit','Life','Mixed','Loop','Waves','Sequence') {
+    if ($start.mode -in 'Hit','Life','Mixed','Loop','Waves','Pressure','Sequence') {
         if ($start.births.Count -ne $size -or $start.removals.Count -ne $size -or
             ($start.births | Measure-Object -Sum).Sum -ne $start.spawns) { throw 'Missing enemy timeline' }
         foreach ($count in ($start.births + $start.removals)) {
@@ -68,8 +68,9 @@ $results = do {
             if (!$found) { throw 'No qualifying hit or life loss in first four ticks' }
             $depths = @(4,5,6,7,8)
         }
-        { $_ -in 'Loop','Waves' } {
-            if ($start.mode -eq 'Waves' -and $start.spawns -lt 1) { throw 'No enemy spawn in wave' }
+        { $_ -in 'Loop','Waves','Pressure' } {
+            if ($start.mode -in 'Waves','Pressure' -and $start.spawns -lt 1) { throw 'No enemy spawn in wave' }
+            if ($start.mode -eq 'Pressure' -and ($start.inputs | Where-Object { $_[1] -ne 0 })) { throw 'Expected idle P2' }
             if ($start.combat.Count -ne ($size + 1)) { throw 'Missing live combat records' }
             $depths = @($size)
         }
@@ -123,16 +124,24 @@ $results = do {
             $prediction.expected_x[1] -eq $prediction.predicted_x[1])) {
             throw "Both players must move and fire during the wrong prediction at depth $depth"
         }
-        if ($start.mode -in 'Remote','Retire','Mixed','Loop','Waves','Sequence') {
+        if ($start.mode -in 'Remote','Retire','Mixed','Loop','Waves','Pressure','Sequence') {
             $remote = [int]($start.mode -ne 'Remote')
             $local = 1 - $remote
-            $held = if ($remote -eq 0) { $start.inputs[0][0] } else { 64 }
+            $held = if ($remote -eq 0) { $start.inputs[0][0] } elseif ($start.mode -eq 'Pressure') { 65 } else { 64 }
             if ($prediction.predicted_words.Count -ne $depth -or
                 $prediction.expected_x[$remote] -eq $prediction.predicted_x[$remote] -or
                 $prediction.expected_x[$local] -ne $prediction.predicted_x[$local]) {
                 throw "Expected only the remote X coordinate to change at depth $depth"
             }
             $removed = 0
+            $extraRemoved = 0
+            $skippedRemoved = 0
+            $trackRemovals = $loop -and ($start.mode -eq 'Pressure' -or
+                $null -ne $prediction.extra_removals -or $null -ne $prediction.skipped_removals)
+            if ($trackRemovals) {
+                Assert-WaveNumbers $prediction.extra_removals $depth 512
+                Assert-WaveNumbers $prediction.skipped_removals $depth 512
+            }
             $directionChanged = $false
             for ($j=0; $j -lt $depth; $j++) {
                 $words = $prediction.predicted_words[$j]
@@ -140,9 +149,14 @@ $results = do {
                     throw "Wrong remote prediction or changed local inputs at step $j"
                 }
                 if ($remote -eq 1) { $removed += $start.removals[$j] }
+                if ($trackRemovals) {
+                    if ($prediction.skipped_removals[$j] -gt $start.removals[$j]) { throw 'Invalid skipped removal count' }
+                    $extraRemoved += $prediction.extra_removals[$j]
+                    $skippedRemoved += $prediction.skipped_removals[$j]
+                }
                 if (($start.inputs[$j+1][$remote] -band 192) -ne ($held -band 192)) { $directionChanged = $true }
             }
-            if ($prediction.removed -ne $removed) { throw "Wrong predicted removal count at depth $depth" }
+            if ($prediction.removed -ne ($removed + $extraRemoved - $skippedRemoved)) { throw "Wrong predicted removal count at depth $depth" }
             if ($start.mode -eq 'Remote' -and !$directionChanged) { throw 'Missing direction change in remote inputs' }
         }
         $micros = 0
@@ -154,7 +168,7 @@ $results = do {
             $tick = $events[$i++]
             $frame = $start.from + $step
             if ($tick.event -ne 'replayed' -or $tick.frame -ne $frame) { throw "Missing tick $frame at depth $depth" }
-            if ($start.mode -in 'Hit','Life','Loop','Waves') {
+            if ($start.mode -in 'Hit','Life','Loop','Waves','Pressure') {
                 $source = $start.combat[$step]
                 foreach ($name in 'state','lives') {
                     if ($tick.combat.$name.Count -ne 2 -or ($tick.combat.$name -join ',') -ne ($source.$name -join ',')) {
@@ -171,10 +185,10 @@ $results = do {
                     }
                 }
             }
-            if ($start.mode -in 'Hit','Life','Mixed','Loop','Waves','Sequence' -and $tick.spawned -ne $start.births[$step-1]) {
+            if ($start.mode -in 'Hit','Life','Mixed','Loop','Waves','Pressure','Sequence' -and $tick.spawned -ne $start.births[$step-1]) {
                 throw "Wrong enemy spawn count at frame $frame"
             }
-            if ($start.mode -in 'Hit','Life','Retire','Mixed','Loop','Waves','Sequence' -and $tick.removed -ne $start.removals[$step-1]) {
+            if ($start.mode -in 'Hit','Life','Retire','Mixed','Loop','Waves','Pressure','Sequence' -and $tick.removed -ne $start.removals[$step-1]) {
                 throw "Wrong enemy removal count at frame $frame"
             }
             $trace = ConvertTo-Json -InputObject $tick.rng_updates -Compress -Depth 5
@@ -211,7 +225,7 @@ $results = do {
             $row.Player = $player
             $row.AdvancedAt = $advance
         }
-        if ($start.mode -in 'Remote','Retire','Mixed','Loop','Waves','Sequence') {
+        if ($start.mode -in 'Remote','Retire','Mixed','Loop','Waves','Pressure','Sequence') {
             $row.RemoteCorrectionPx = [Math]::Abs([long]$prediction.predicted_x[$remote] - $corrected.corrected_x[$remote]) / 128
         }
         if ($start.mode -in 'Hit','Life') {
@@ -226,6 +240,19 @@ $results = do {
             # Early loop builds did not allow any additional predicted enemies.
             $row.PredictionOnly = [int]$prediction.extra_spawns
             $row.CorrectionOnly = [int]$prediction.skipped_spawns
+            if ($start.mode -eq 'Pressure') {
+                if ($prediction.independent_spawns -isnot [bool] -or !$prediction.independent_spawns -or
+                    $prediction.skipped_spawns -ne 0 -or $null -eq $prediction.extra_spawns) {
+                    throw 'Missing independent prediction'
+                }
+                $row.CorrectionOnly = $start.spawns
+            }
+            if ($trackRemovals) {
+                $row.ExtraRemovals = $extraRemoved
+                $row.SkippedRemovals = $skippedRemoved
+                $maxRemovals = $start.enemies[0] + $start.enemies[1] + $start.spawns - $row.CorrectionOnly + $row.PredictionOnly
+                if ($prediction.removed -gt $maxRemovals) { throw 'Too many predicted removals' }
+            }
             if ($row.CorrectionOnly -lt 0 -or $row.CorrectionOnly -gt $start.spawns) { throw 'Invalid skipped spawn count' }
             $discarded += $row.PredictionOnly
             if ($row.PredictionOnly -lt 0 -or $discarded -gt 64) { throw 'Invalid speculative spawn count' }

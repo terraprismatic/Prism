@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::sync::Mutex;
 use trial::Allocations;
 mod animations;
+mod ecl;
 mod loop_test;
 pub(crate) mod retire;
 mod sequence;
@@ -122,6 +123,7 @@ pub(crate) enum Mode {
     Mixed,
     Loop,
     Waves,
+    Pressure,
     Order,
     Sequence,
     Remote,
@@ -131,7 +133,7 @@ pub(crate) enum Mode {
 
 impl Mode {
     pub(crate) fn repeats(self) -> bool {
-        matches!(self, Self::Loop | Self::Waves)
+        matches!(self, Self::Loop | Self::Waves | Self::Pressure)
     }
 
     pub(crate) fn holds_enemies(self) -> bool {
@@ -143,6 +145,7 @@ impl Mode {
                 | Self::Life
                 | Self::Loop
                 | Self::Waves
+                | Self::Pressure
                 | Self::Sequence
         )
     }
@@ -315,6 +318,7 @@ impl Run {
         let prior = self.history.frames.back();
         let capture_start = Instant::now();
         let mut stage = capture_stage(memory, base, round, prior, &mut self.history.scratch)?;
+        ecl::capture(&mut stage, prior, memory, &live)?;
         // The stage script stores a 41-entry wave table at 0x104c30.
         // 0x104921 loads from it into the first shared variable. ECL
         // resolves all four variable addresses at 0xfd63b..0xfd659.
@@ -334,6 +338,7 @@ impl Run {
                     prior,
                     memory,
                     t.owner,
+                    &live,
                     &mut self.history.scratch,
                 )?;
                 continue;
@@ -457,7 +462,10 @@ impl Run {
         let spawn_count: usize = self.births.iter().skip(1).map(Vec::len).sum();
         if self.history.frames.len() != rewind + 1
             || (mode.repeats() && !self.progress.ready(round.frame))
-            || (matches!(mode, Mode::Spawn | Mode::Mixed | Mode::Waves) && spawn_count == 0)
+            || (matches!(
+                mode,
+                Mode::Spawn | Mode::Mixed | Mode::Waves | Mode::Pressure
+            ) && spawn_count == 0)
             || (matches!(
                 mode,
                 Mode::Angles | Mode::Dual | Mode::Remote | Mode::Retire
@@ -499,11 +507,16 @@ impl Run {
             }
         }
         let mut combat = Vec::new();
-        if matches!(mode, Mode::Hit | Mode::Life | Mode::Loop | Mode::Waves) {
+        if matches!(mode, Mode::Hit | Mode::Life) || mode.repeats() {
             for sample in &self.history.frames {
                 combat.push(Combat::read(sample, base)?);
             }
             if mode.repeats() {
+                if mode == Mode::Pressure
+                    && self.history.frames.iter().any(|s| s.round.inputs[1] != 0)
+                {
+                    return Ok(());
+                }
                 // Predict only P2 moving left. Avoid windows where P2 is
                 // immobilised or already moving in the predicted direction.
                 if combat.iter().any(|c| c.state[1] != 1)
@@ -618,6 +631,8 @@ impl Run {
             }).count(),
             "frame":round.frame, "from":from.frame(), "sprite_groups":animations::block_count(from),
             "effect_bytes":from.regions.values().filter(|r|r.kind==Kind::Core("background_effect")).map(|r|r.len).collect::<Vec<_>>(),
+            "sprite_effect_bytes":from.regions.values().filter(|r|r.kind==Kind::Core("sprite_effect")).map(|r|r.len).collect::<Vec<_>>(),
+            "ecl_contexts":ecl::count(from),
             "bytes":from.bytes, "enemies":from.enemies, "bullets":from.bullets,
             "inputs":self.history.frames.iter().map(|f|f.round.inputs).collect::<Vec<_>>()
         }));
@@ -667,7 +682,7 @@ impl Run {
                     base,
                     &self.history.frames[depths[index - 1]],
                     self.tasks[0].owner,
-                    Default::default(),
+                    None,
                 )?;
                 // SAFETY: Each pass starts from the same verified checkpoint.
                 unsafe {
@@ -700,13 +715,7 @@ impl Run {
         if live.sequence() != self.generation || schedule(memory, base, &live)? != self.tasks {
             return Err("stage changed before resume");
         }
-        check_prediction(
-            memory,
-            base,
-            present,
-            self.tasks[0].owner,
-            Default::default(),
-        )?;
+        check_prediction(memory, base, present, self.tasks[0].owner, None)?;
         // Every replayed tick has already passed the simulation comparison.
         // The original renderer's scratch values are only valid for this
         // exact verified timeline. Reject any new simulation difference.
@@ -758,13 +767,21 @@ impl Run {
         };
         let mut predicted_removals = 0;
         let mut predicted_words = Vec::with_capacity(depth);
-        if mode.repeats() {
+        let mut prediction = if mode.repeats() {
             spawns::predict()?;
-        }
+            let live = registry.lock().map_err(|_| "registry unavailable")?;
+            retire::begin(first, &live)?;
+            Some(retire::Prediction::new(first, base)?)
+        } else {
+            None
+        };
+        let mut predicted_only = Vec::new();
+        let mut corrected_only = Vec::new();
         for (index, births) in self.births.iter().skip(1).take(depth).enumerate() {
             let inputs = self.history.frames[index + 1].round.inputs;
             let words = match mode {
                 Mode::Remote => [first.round.inputs[0], inputs[1]],
+                Mode::Pressure => [inputs[0], 0x41],
                 Mode::Retire | Mode::Mixed | Mode::Loop | Mode::Waves | Mode::Sequence => {
                     [inputs[0], 0x40]
                 }
@@ -772,9 +789,26 @@ impl Run {
             };
             predicted_words.push(words);
             predicted.advance(words);
-            predicted_removals += self
-                .step(base, registry, &predicted, births, index, mode)?
-                .removed;
+            if let Some(roster) = &mut prediction {
+                // Pressure tests run the prediction without any knowledge
+                // of the original constructor sequence or storage slots.
+                let tape: &[u64] = if mode == Mode::Pressure { &[] } else { births };
+                self.tick(base, registry, &predicted, tape)?;
+                let live = registry.lock().map_err(|_| "registry unavailable")?;
+                if live.sequence() != self.generation {
+                    return Err("prediction changed enemy storage");
+                }
+                let removed = roster.advance(memory, base, &live)?;
+                let expected =
+                    retire::removed(&self.history.frames[index], &self.history.frames[index + 1])?;
+                predicted_only.push(removed.difference(&expected).count());
+                corrected_only.push(expected.difference(&removed).count());
+                predicted_removals += removed.len();
+            } else {
+                predicted_removals += self
+                    .step(base, registry, &predicted, births, index, mode)?
+                    .removed;
+            }
         }
         let branch = if mode.repeats() {
             spawns::end_prediction()?
@@ -784,11 +818,20 @@ impl Run {
         let actual = positions(&|addr| word(memory, addr));
         let held = [layout::P1_INPUT, layout::P2_INPUT].map(|rva| word(memory, base + rva));
         report(
-            json!({"event":"prediction","extra_spawns":branch.extra.len(),"skipped_spawns":branch.skipped.len(),"combat":Combat::read(memory,base).ok(),"predicted_words":predicted_words,"removed":predicted_removals,"depth":depth,"predicted_x":actual,"expected_x":expected,"predicted_inputs":held}),
+            json!({"event":"prediction","extra_spawns":branch.extra.len(),"skipped_spawns":branch.skipped.len(),
+                "independent_spawns":mode == Mode::Pressure,
+                "extra_removals":predicted_only,"skipped_removals":corrected_only,
+                "combat":Combat::read(memory,base).ok(),"predicted_words":predicted_words,"removed":predicted_removals,"depth":depth,"predicted_x":actual,"expected_x":expected,"predicted_inputs":held}),
         );
         if matches!(
             mode,
-            Mode::Remote | Mode::Retire | Mode::Mixed | Mode::Loop | Mode::Waves | Mode::Sequence
+            Mode::Remote
+                | Mode::Retire
+                | Mode::Mixed
+                | Mode::Loop
+                | Mode::Waves
+                | Mode::Pressure
+                | Mode::Sequence
         ) {
             let remote = usize::from(mode != Mode::Remote);
             if actual[remote] == expected[remote] || actual[1 - remote] != expected[1 - remote] {
@@ -819,7 +862,13 @@ impl Run {
         {
             return Err("missing detached spawn storage");
         }
-        check_prediction(memory, base, present, self.tasks[0].owner, branch)?;
+        check_prediction(
+            memory,
+            base,
+            present,
+            self.tasks[0].owner,
+            prediction.as_ref(),
+        )?;
         let start = Instant::now();
         // SAFETY: All original allocations and task identities are still live.
         let restored_bytes = unsafe { restore_current(memory, first, &mut buffer)? };
@@ -861,7 +910,7 @@ impl Run {
                 None
             };
             let combat = Combat::read(memory, base).ok();
-            if matches!(mode, Mode::Hit | Mode::Life | Mode::Loop | Mode::Waves)
+            if (matches!(mode, Mode::Hit | Mode::Life) || mode.repeats())
                 && combat != Some(Combat::read(next, base)?)
             {
                 report(json!({"event":"combat_mismatch","frame":next.frame(),"actual":combat}));
@@ -1016,16 +1065,19 @@ fn check_prediction(
     base: usize,
     expected: &Stage,
     animation: usize,
-    branch: spawns::Branch,
+    prediction: Option<&retire::Prediction>,
 ) -> Result<()> {
     let current = Round::human_versus(memory, base).ok_or("prediction left local Versus")?;
     if current.address != expected.round.address || current.frame != expected.frame() {
         return Err("prediction crossed a round boundary");
     }
     animations::validate(memory, animation, expected)?;
-    let validated = spawns::extra_links(memory, base, expected, &branch)?;
+    ecl::validate(memory, expected)?;
+    if let Some(roster) = prediction {
+        roster.validate(memory, base)?;
+    }
     for (&address, region) in &expected.regions {
-        if branch.skipped.contains(&address) {
+        if prediction.is_some() && matches!(region.kind, Kind::Enemy(..) | Kind::Manager(_, 35)) {
             continue;
         }
         // Check intrusive list membership, generation and owner, including
@@ -1059,9 +1111,6 @@ fn check_prediction(
             _ => continue,
         };
         for &offset in links {
-            if validated.contains(&(address + offset)) {
-                continue;
-            }
             let expected = word(expected, address + offset).ok_or("missing captured link")?;
             if word(memory, address + offset) != Some(expected) {
                 return Err("prediction changed object identity");
@@ -1140,6 +1189,35 @@ unsafe fn apply_input(base: usize, poll: &Poll) {
 // Draw functions 0x146080 and 0x0f49xx copy world coordinates into
 // embedded sprites. Report the rendered vertices, transform matrix, origin,
 // rotation and tint separately. Never exclude physics at +0x68c or +0x650.
+// The delayed effect queue saves a temporary source pointer (0x105cc4)
+// and copies all 16 bytes inline. Both consumers (0x105d40, 0x105df0)
+// use the inline copy only. Replaying deeper on the same thread changes
+// that stack address. Keep the ID, delay, parameters and copy strict.
+fn effect_source(kind: Kind, offset: usize, current: &[u8], original: &[u8]) -> bool {
+    if !matches!(kind, Kind::Manager(_, 40))
+        || !(0x103c..0x9038).contains(&offset)
+        || !(offset - 0x103c).is_multiple_of(0x20)
+        || !matches!(u32_at(current, offset - 4), 4 | 0xffff_ffff)
+    {
+        return false;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
+    }
+    let (mut low, mut high) = (0, 0);
+    // SAFETY: Both outputs are valid pointer-sized locals. Neither
+    // recorded source pointer is ever dereferenced.
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    [u32_at(current, offset), u32_at(original, 0)]
+        .into_iter()
+        .all(|addr| {
+            addr.is_multiple_of(4)
+                && addr >= low
+                && addr.checked_add(16).is_some_and(|end| end <= high)
+        })
+}
+
 fn render_word(kind: Kind, offset: usize) -> bool {
     // The background draw pass clears these three counters at 0xec7ff
     // and counts rendered/culled geometry and sprite draws at 0xebc1f,
@@ -1236,7 +1314,8 @@ fn compare(
                         continue;
                     }
                     // Only the renderer's two dirty bytes reset at draw time.
-                    if render_word(region.kind, offset)
+                    if effect_source(region.kind, offset, data, b)
+                        || render_word(region.kind, offset)
                         || (sprite_offset(region.kind, offset) == Some(0x4b8)
                             && a.len() == 4
                             && a[2..] == b[2..])
@@ -1308,6 +1387,30 @@ mod tests {
         assert!(!hit.event(lost, Mode::Hit));
         assert!(!hit.event(moving, Mode::Life));
         assert!(!lost.event(moving, Mode::Hit));
+    }
+
+    #[test]
+    fn delayed_effect_source_must_be_two_stack_addresses_in_the_pointer_slot() {
+        let source = [0u32; 8];
+        let mut queue = vec![0; 0x9038];
+        let start = source.as_ptr().addr();
+        let before = (start + 16).to_le_bytes();
+        let kind = Kind::Manager(1, 40);
+        for offset in [0x103c, 0x901c] {
+            queue[offset - 4] = 4;
+            queue[offset..offset + 4].copy_from_slice(&start.to_le_bytes());
+            assert!(effect_source(kind, offset, &queue, &before));
+            assert!(!effect_source(kind, offset, &queue, &[0; 4]));
+            assert!(!effect_source(kind, offset + 4, &queue, &before));
+            assert!(!effect_source(
+                Kind::Manager(1, 37),
+                offset,
+                &queue,
+                &before
+            ));
+            queue[offset - 4] = 3;
+            assert!(!effect_source(kind, offset, &queue, &before));
+        }
     }
 
     #[test]

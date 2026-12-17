@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 struct Retirements {
     // Address -> original allocation serial, derived from the last capture.
     watched: BTreeMap<usize, u64>,
+    speculative: BTreeSet<usize>,
     // A free is a notification from the game, not an instruction to replay.
     observed: BTreeSet<usize>,
     held: BTreeMap<usize, u64>,
@@ -19,6 +20,7 @@ thread_local! {static STATE: RefCell<Retirements> = RefCell::default();}
 impl Retirements {
     fn watch(&mut self, stage: &Stage, live: &Allocations) -> Result<()> {
         self.watched.clear();
+        self.speculative.clear();
         for (&address, region) in &stage.regions {
             if matches!(region.kind, Kind::Enemy(..)) {
                 if region.len != ENEMY_LEN || live.size(address) != Some(ENEMY_LEN) {
@@ -35,6 +37,13 @@ impl Retirements {
         if self.observed.contains(&address) || (!self.replaying && self.held.contains_key(&address))
         {
             return Err("duplicate enemy release");
+        }
+        if self.replaying && spawns::speculative(address) {
+            if !self.speculative.contains(&address) || live.size(address).is_some() {
+                return Err("unverified speculative release");
+            }
+            self.observed.insert(address);
+            return Ok(true);
         }
         let Some(&serial) = self.watched.get(&address) else {
             if self.held.contains_key(&address) {
@@ -210,6 +219,160 @@ pub(super) fn finish(before: &Stage, after: &Stage, live: &Allocations) -> Resul
     STATE.with_borrow_mut(|s| s.compare(before, after, live))
 }
 
+// Predictions can kill a different enemy or leave one alive. Keep the
+// prediction's ordered lists separate from both the original checkpoints
+// and the set of storage held on behalf of the live timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Actor {
+    address: usize,
+    generation: u32,
+}
+
+pub(super) struct Prediction {
+    heads: [usize; 2],
+    actors: [Vec<Actor>; 2],
+}
+
+impl Prediction {
+    pub(super) fn new(first: &Stage, base: usize) -> Result<Self> {
+        let mut prediction = Self {
+            heads: [0; 2],
+            actors: Default::default(),
+        };
+        let mut initial = BTreeSet::new();
+        for (&addr, region) in &first.regions {
+            match region.kind {
+                Kind::Manager(side, 35) => prediction.heads[side] = addr + 0x4b50,
+                Kind::Enemy(..) => {
+                    initial.insert(addr);
+                }
+                _ => {}
+            }
+        }
+        prediction.actors = prediction.transition(first, base, initial, &BTreeSet::new())?;
+        Ok(prediction)
+    }
+
+    // Constructor 0x10d5cc prepends actors. After that prefix, every
+    // surviving node must remain in order. Check the address against the
+    // allowed set before following any intrusive link.
+    fn transition(
+        &self,
+        memory: &impl GameMemory,
+        base: usize,
+        mut created: BTreeSet<usize>,
+        released: &BTreeSet<usize>,
+    ) -> Result<[Vec<Actor>; 2]> {
+        let mut result: [Vec<Actor>; 2] = Default::default();
+        let mut unlinked = 0;
+        for (side, list) in result.iter_mut().enumerate() {
+            let head = self.heads[side];
+            let root = base + ROOT + side * STRIDE;
+            if head < 0x4b50 || word(memory, root + 8) != Some((head - 0x4b50) as u32) {
+                return Err("predicted enemy manager changed");
+            }
+            let mut prev = head - 4;
+            let mut node = word(memory, head).ok_or("missing enemy head")? as usize;
+            let mut survivors = self.actors[side].iter().filter(|actor| {
+                let removed = released.contains(&actor.address);
+                unlinked += usize::from(removed);
+                !removed
+            });
+            let mut prefix = true;
+            while node != 0 {
+                let address = node
+                    .checked_sub(ENEMY_NODE)
+                    .ok_or("invalid predicted node")?;
+                let expected = if prefix && created.remove(&address) {
+                    None
+                } else {
+                    prefix = false;
+                    let actor = survivors.next().ok_or("unexpected predicted enemy")?;
+                    if address != actor.address {
+                        return Err("predicted enemy order changed");
+                    }
+                    Some(actor.generation)
+                };
+                if list.len() >= MAX_ENEMIES
+                    || address.checked_add(ENEMY_LEN).is_none()
+                    || word(memory, node) != Some(address as u32)
+                    || word(memory, node + 8) != Some(prev as u32)
+                    || word(memory, address + 0x68dc) != Some(side as u32)
+                    || word(memory, address + 0x68e0) != Some(root as u32)
+                {
+                    return Err("invalid predicted enemy links");
+                }
+                let generation =
+                    word(memory, address + 0x6858).ok_or("missing predicted generation")?;
+                if expected.is_some_and(|old| old != generation) {
+                    return Err("predicted enemy replaced");
+                }
+                list.push(Actor {
+                    address,
+                    generation,
+                });
+                prev = node;
+                node = word(memory, node + 4).ok_or("missing predicted link")? as usize;
+            }
+            if survivors.next().is_some() {
+                return Err("missing predicted survivor");
+            }
+        }
+        if !created.is_empty() || unlinked != released.len() {
+            return Err("predicted links disagree with allocation events");
+        }
+        Ok(result)
+    }
+
+    pub(super) fn validate(&self, memory: &impl GameMemory, base: usize) -> Result<()> {
+        self.transition(memory, base, BTreeSet::new(), &BTreeSet::new())
+            .map(|_| ())
+    }
+
+    pub(super) fn advance(
+        &mut self,
+        memory: &impl GameMemory,
+        base: usize,
+        live: &Allocations,
+    ) -> Result<BTreeSet<usize>> {
+        let created = spawns::created()?;
+        STATE.with_borrow_mut(|s| {
+            if !s.replaying {
+                return Err("prediction outside retirement replay");
+            }
+            let actors = self.transition(memory, base, created.clone(), &s.observed)?;
+            for &address in &s.observed {
+                if s.speculative.remove(&address) {
+                    if !spawns::speculative(address) || live.size(address).is_some() {
+                        return Err("lost speculative enemy storage");
+                    }
+                    continue;
+                }
+                let serial = s
+                    .watched
+                    .remove(&address)
+                    .ok_or("unknown predicted release")?;
+                if live.born(address) != Some(serial) || live.size(address) != Some(ENEMY_LEN) {
+                    return Err("predicted release lost storage");
+                }
+            }
+            for address in created {
+                if let Some(serial) = live.born(address) {
+                    if live.size(address) != Some(ENEMY_LEN)
+                        || s.watched.insert(address, serial).is_some()
+                    {
+                        return Err("invalid predicted birth");
+                    }
+                } else if !spawns::speculative(address) || !s.speculative.insert(address) {
+                    return Err("invalid predicted birth");
+                }
+            }
+            self.actors = actors;
+            Ok(std::mem::take(&mut s.observed))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,6 +384,145 @@ mod tests {
             flags: layout::ROUND_ACTIVE,
             inputs: [0; 2],
         })
+    }
+
+    fn linked(lists: [&[usize]; 2]) -> Stage {
+        let mut snapshot = stage();
+        let mut roots = [0; 2 * STRIDE];
+        let put = |data: &mut [u8], offset: usize, value: usize| {
+            data[offset..offset + 4].copy_from_slice(&(value as u32).to_le_bytes())
+        };
+        for (side, list) in lists.into_iter().enumerate() {
+            let manager = (side + 1) * 0x10000;
+            put(&mut roots, side * STRIDE + 8, manager);
+            let mut data = vec![0; 0x4c88];
+            if let Some(first) = list.first() {
+                put(&mut data, 0x4b50, first + ENEMY_NODE);
+            }
+            snapshot
+                .insert(None, manager, Kind::Manager(side, 35), &data)
+                .unwrap();
+            let mut previous = manager + 0x4b4c;
+            for (i, &addr) in list.iter().enumerate() {
+                let mut data = vec![0; ENEMY_LEN];
+                put(&mut data, ENEMY_NODE, addr);
+                if let Some(next) = list.get(i + 1) {
+                    put(&mut data, ENEMY_NODE + 4, next + ENEMY_NODE);
+                }
+                put(&mut data, ENEMY_NODE + 8, previous);
+                put(&mut data, 0x6858, addr);
+                put(&mut data, 0x68dc, side);
+                put(&mut data, 0x68e0, ROOT + side * STRIDE);
+                snapshot
+                    .insert(None, addr, Kind::Enemy(side, addr), &data)
+                    .unwrap();
+                previous = addr + ENEMY_NODE;
+            }
+        }
+        snapshot
+            .insert(None, ROOT, Kind::Core("roots"), &roots)
+            .unwrap();
+        snapshot
+    }
+
+    #[test]
+    fn predicted_births_and_interior_removals_require_exact_notifications_and_order() {
+        let [a, b, c, d, e] = [0x30000, 0x40000, 0x50000, 0x60000, 0x70000];
+        let old = linked([&[a, b, c], &[d]]);
+        let mut predicted = Prediction::new(&old, 0).unwrap();
+        let step =
+            |next: &Stage| predicted.transition(next, 0, BTreeSet::from([e]), &BTreeSet::from([b]));
+        for bad in [
+            linked([&[e, a, b, c], &[d]]),
+            linked([&[e, a], &[d]]),
+            linked([&[e, c, a], &[d]]),
+            linked([&[e, a, d], &[c]]),
+            linked([&[a, e, c], &[d]]),
+            linked([&[a, c], &[d]]),
+        ] {
+            assert!(step(&bad).is_err());
+        }
+        let valid = linked([&[e, a, c], &[d]]);
+        for (actor, offset) in [(e, ENEMY_NODE + 8), (a, 0x6858), (e, 0x68dc), (c, 0x68e0)] {
+            let mut bad = valid.clone();
+            let pages = &mut bad.regions.get_mut(&actor).unwrap().pages;
+            Arc::make_mut(&mut pages[offset / PAGE])[offset % PAGE] ^= 1;
+            assert!(step(&bad).is_err());
+        }
+        predicted.actors = step(&valid).unwrap();
+        predicted.validate(&valid, 0).unwrap();
+        assert!(predicted.validate(&old, 0).is_err());
+    }
+
+    #[test]
+    fn release_prediction_only_storage_without_changing_the_live_registry() {
+        let mut live = Allocations::default();
+        let first = linked([&[], &[]]);
+        let history = VecDeque::from([first.clone(), first.clone()]);
+        capture(None, &first, &live).unwrap();
+        start(&history, &live).unwrap();
+        begin(&first, &live).unwrap();
+        spawns::predict().unwrap();
+        let mut prediction = Prediction::new(&first, 0).unwrap();
+        let extra = 0x40000;
+        spawns::begin(&[]).unwrap();
+        assert!(spawns::extra(extra, ENEMY_LEN));
+        assert!(defer(extra, &live).is_err());
+        spawns::finish().unwrap();
+        let born = linked([&[], &[extra]]);
+        assert!(prediction.advance(&born, 0, &live).unwrap().is_empty());
+        spawns::begin(&[]).unwrap();
+        assert!(defer(extra, &live).unwrap());
+        assert!(defer(extra, &live).is_err());
+        spawns::finish().unwrap();
+        assert_eq!(
+            prediction.advance(&first, 0, &live).unwrap(),
+            BTreeSet::from([extra])
+        );
+        assert_eq!(
+            spawns::end_prediction().unwrap().extra,
+            BTreeSet::from([extra])
+        );
+        resume(&history, &live).unwrap();
+        assert!(collect(&mut live, None).unwrap().is_empty());
+        assert_eq!(live.sequence(), 0);
+    }
+
+    #[test]
+    fn prediction_can_release_a_different_actor_then_replay_original_release() {
+        let mut live = Allocations::default();
+        let mut storage = [vec![0u8; ENEMY_LEN], vec![0u8; ENEMY_LEN]];
+        let [a, b] = storage.each_mut().map(|bytes| {
+            let ptr = bytes.as_mut_ptr();
+            // SAFETY: The two distinct buffers outlive both timelines.
+            unsafe { live.register(ptr, ENEMY_LEN) };
+            ptr.addr()
+        });
+        let history = VecDeque::from([linked([&[a], &[b]]), linked([&[], &[b]])]);
+        capture(None, &history[0], &live).unwrap();
+        assert!(defer(a, &live).unwrap());
+        capture(Some(&history[0]), &history[1], &live).unwrap();
+        start(&history, &live).unwrap();
+        begin(&history[0], &live).unwrap();
+        let mut prediction = Prediction::new(&history[0], 0).unwrap();
+        spawns::predict().unwrap();
+        assert!(defer(b, &live).unwrap());
+        assert_eq!(
+            prediction.advance(&linked([&[a], &[]]), 0, &live).unwrap(),
+            BTreeSet::from([b])
+        );
+        assert!(defer(a, &live).unwrap());
+        assert_eq!(
+            prediction.advance(&linked([&[], &[]]), 0, &live).unwrap(),
+            BTreeSet::from([a])
+        );
+        spawns::end_prediction().unwrap();
+        begin(&history[0], &live).unwrap();
+        assert!(defer(a, &live).unwrap());
+        assert_eq!(finish(&history[0], &history[1], &live), Ok(1));
+        resume(&history, &live).unwrap();
+        assert_eq!(collect(&mut live, None).unwrap(), vec![a]);
+        assert_eq!(live.size(b), Some(ENEMY_LEN));
     }
     #[test]
     fn deferred_enemy_release_rewinds_without_reusing_or_freeing_storage() {
