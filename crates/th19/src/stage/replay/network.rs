@@ -11,6 +11,7 @@ use std::net::{Ipv4Addr, TcpListener};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Settings {
+    pub human: bool,
     pub seat: usize,
     pub audit: bool,
     pub script: Script,
@@ -36,6 +37,7 @@ pub(crate) fn listen() -> Result<u16> {
 }
 
 pub(crate) struct Config<'a> {
+    pub human: bool,
     pub tape: Option<Vec<[u32; 2]>>,
     pub mode: &'a str,
     pub script: Script,
@@ -48,6 +50,7 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
     let mode = lines.next()?;
     let mut config = Config {
         mode,
+        human: false,
         tape: None,
         script: Script::Short,
         seed: None,
@@ -64,7 +67,9 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
         ) {
             return None;
         }
-        if line == "long" && config.script == Script::Short {
+        if line == "human" && mode == "offline-reference-auto" && !config.human {
+            config.human = true;
+        } else if line == "long" && config.script == Script::Short {
             config.script = Script::Long;
         } else if let Some(raw) = line.strip_prefix("duel=") {
             if config.script != Script::Short {
@@ -117,6 +122,9 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
         && ((config.seed.is_none() && !mode.starts_with("offline-guest"))
             || (mode != "offline-reference-auto" && config.tape.is_none()))
     {
+        return None;
+    }
+    if config.human && !matches!(config.script, Script::Duel(_)) {
         return None;
     }
     Some(config)
@@ -177,10 +185,15 @@ pub(crate) fn prepare(base: usize, settings: Settings) {
 }
 
 struct Pending {
+    human: bool,
     prior: Poll,
     words: [u32; 2],
 }
 thread_local! {
+    // Sample the real device poll for the next simulation tick. This
+    // gives P1 the same one-frame delay as the replay and logs exactly
+    // the pair sent through the normal device and gameplay clocks.
+    static HUMAN_INPUT: std::cell::Cell<u32> = const {std::cell::Cell::new(0)};
     static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
 }
 
@@ -198,10 +211,16 @@ pub(crate) fn after_poll(base: usize) {
         let prior = &pending.prior.current[id];
         let mut bytes = [0; layout::INPUT_BLOCK_LEN];
         let memory = &crate::native::LocalMemory;
+        if pending.human && id == 0 {
+            let Some(buttons) = word(memory, base + input) else {
+                end(Err("missing P1 poll"))
+            };
+            HUMAN_INPUT.set(buttons & 255);
+        }
         if !prior.enabled()
             || !memory.read(base + previous, &mut bytes)
             || InputBlock::decode(&bytes).as_ref() != Some(prior)
-            || word(memory, base + input) != Some(0)
+            || (!pending.human && word(memory, base + input) != Some(0))
         {
             end(Err(
                 "device input changed or manual control during network test",
@@ -285,7 +304,7 @@ impl Run {
                 json!({"event":"network_start","frame":now.frame,"seat":seat,"base_rtt_ms":BASE_RTT_MS,
                 "seed":START.get(),"seed_override":settings.seed.is_some() || (settings.pair.is_some() && seat==1),
                 "paired":settings.pair.is_some(),"pipeline":if settings.pair.is_some() {PIPELINE} else {0},"reference":reference,
-                "rules":rules,"initial":initial,"duel":duel,"tape":crate::netlab::TAPE.get(),
+                "rules":rules,"initial":initial,"duel":duel,"human_p1":settings.human,"tape":crate::netlab::TAPE.get(),
                 "delay":delay,"ticks":script.ticks(),"single_pass":!audit}),
             );
             let driver = if settings.pair.is_some() {
@@ -375,7 +394,13 @@ impl Run {
             Driver::Live(pair) => pair.advance()?,
             Driver::Reference if matches!(script, Script::Duel(_)) => {
                 let next = match session.ticks.checked_sub(session.delay) {
-                    Some(t) if t < script.ticks() => bots::input(present, base, t)?,
+                    Some(t) if t < script.ticks() => {
+                        let mut words = bots::input(present, base, t)?;
+                        if settings.human {
+                            words[0] = HUMAN_INPUT.get();
+                        }
+                        words
+                    }
                     _ => [0; 2],
                 };
                 crate::netlab::reference_plan(session.ticks, next)
@@ -479,6 +504,7 @@ impl Run {
         session.poll = prior.clone();
         session.poll.advance(plan.next);
         PENDING.set(Some(Pending {
+            human: settings.human,
             prior,
             words: plan.next,
         }));
@@ -499,6 +525,9 @@ mod tests {
     fn duel_recordings_require_bounded_input_pairs_and_a_seed() {
         let reference = "offline-reference-auto\nduel=300\nseed=[1,0,42,0]";
         assert_eq!(parse_marker(reference).unwrap().script, Script::Duel(300));
+        assert!(parse_marker(&format!("{reference}\nhuman")).unwrap().human);
+        assert!(parse_marker("offline-reference-auto\nhuman\nseed=[1,0,42,0]").is_none());
+        assert!(parse_marker("offline-host-auto\nhuman").is_none());
         let host = reference.replace("reference", "host");
         assert!(parse_marker(&host).is_none());
         let tape = serde_json::to_string(&vec![[1, 255]; 300]).unwrap();

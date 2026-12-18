@@ -108,6 +108,7 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
     let seed = config.seed;
     let network = |seat, audit| {
         Some(Mode::Network(crate::stage::replay::network::Settings {
+            human: config.human,
             seat,
             audit,
             seed,

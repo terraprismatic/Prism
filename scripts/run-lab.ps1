@@ -9,6 +9,7 @@ param(
     [switch]$SinglePass,
     [switch]$Long,
     [ValidateRange(300,18000)][int]$DuelTicks,
+    [switch]$HumanP1,
     [string]$DuelLog,
     [switch]$WithReference,
     [switch]$Fire
@@ -16,6 +17,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($WithReference -and $Mode -ne 'pair') { throw 'Use -WithReference with -Mode pair' }
 if ($Mode -eq 'pair') { $Navigate = $true }
+if ($HumanP1 -and (!$DuelTicks -or $Mode -ne 'reference')) { throw 'Use -HumanP1 with -Mode reference -DuelTicks N' }
 if ($DuelTicks -and ($Long -or $Mode -ne 'reference')) { throw 'Duel recording requires reference mode without -Long' }
 if ($DuelLog) {
     if ($Mode -ne 'pair' -or $RoundSeed -or $DuelTicks -or $WithReference -or $Long) {
@@ -82,6 +84,7 @@ try {
     if ($SinglePass) { $marker += '-single' }
     if ($auto) { $marker += '-auto' }
     if ($DuelTicks) { $marker += "`nduel=$DuelTicks" }
+    if ($HumanP1) { $marker += "`nhuman" }
     if ($DuelLog) { $marker += "`ntape=[$($tape -join ',')]" }
     if ($Long) { $marker += "`nlong" }
     if ($Mode -eq 'pair') {
