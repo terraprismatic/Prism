@@ -64,14 +64,23 @@ pub fn update_tasks(memory: &impl GameMemory, app: usize) -> Option<Vec<(u32, us
     let mut node = word(memory, app + layout::UPDATE_LIST)? as usize;
     let mut result = Vec::new();
     while node != 0 && result.len() < 96 {
-        let entry = word(memory, node)? as usize;
-        node = word(memory, node + 4)? as usize;
+        let mut link = [0; 8];
+        let read = |bytes: &[u8], at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        if !memory.read(node, &mut link) {
+            return None;
+        }
+        let entry = read(&link, 0) as usize;
+        node = read(&link, 4) as usize;
         if entry == 0 {
             break;
         }
-        let priority = word(memory, entry)?;
-        let callback = word(memory, entry + 8)? as usize;
-        let argument = word(memory, entry + 0x24)? as usize;
+        let mut fields = [0; 0x28];
+        if !memory.read(entry, &mut fields) {
+            return None;
+        }
+        let priority = read(&fields, 0);
+        let callback = read(&fields, 8) as usize;
+        let argument = read(&fields, 0x24) as usize;
         result.push((priority, callback, argument));
     }
     Some(result)

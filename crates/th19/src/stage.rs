@@ -9,6 +9,8 @@ use std::time::Instant;
 pub(crate) mod replay;
 mod restore;
 pub(crate) mod trial;
+#[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+pub(crate) mod watch;
 pub use restore::{Audit, Changes, StageImage};
 
 use crate::layout;
@@ -111,6 +113,10 @@ struct Region {
 
 #[derive(Clone)]
 pub struct Stage {
+    // A cloned checkpoint shares this identity. A different branch can
+    // have the same frame number and entirely different pool contents.
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    watch_id: Arc<()>,
     round: Round,
     regions: BTreeMap<usize, Region>,
     pub bullets: [usize; 2],
@@ -142,6 +148,8 @@ impl GameMemory for Stage {
 impl Stage {
     fn empty(round: Round) -> Self {
         Self {
+            #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+            watch_id: Arc::new(()),
             round,
             regions: BTreeMap::new(),
             bullets: [0; 2],

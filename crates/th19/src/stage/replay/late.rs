@@ -152,6 +152,8 @@ fn roster(
 
 #[derive(Default)]
 struct Correction {
+    tick_us: u64,
+    stage_us: u64,
     retain: bool,
     frames: VecDeque<Stage>,
     births: Vec<Vec<u64>>,
@@ -223,10 +225,21 @@ impl Run {
             branch.combat.push(Combat::read(first, base)?);
             spawns::start_fresh(branch.generation)?;
         }
-        drop(live);
-        if !check_pages(memory, first, recording.then_some(present), buffer) {
+        if !verify_pages(
+            memory,
+            first,
+            recording.then_some(present),
+            buffer,
+            PoolCheck::Compare(&live, self.tasks[0].owner),
+        ) {
             return Err("late restore mismatch");
         }
+        if branch.retain && recording {
+            rebase_pools(first, &live)?;
+        }
+        // The repeat does not capture. Its writes accumulate against the
+        // final recording, which is the next live capture's predecessor.
+        drop(live);
         let started = Instant::now();
         for (index, &words) in inputs.iter().enumerate() {
             let predicted = self.history.frames[index + 1].round;
@@ -243,7 +256,9 @@ impl Run {
             } else {
                 &branch.births[index]
             };
+            let tick = Instant::now();
             let trace = self.tick(base, registry, &poll, births, branch.generation)?;
+            branch.tick_us += tick.elapsed().as_micros() as u64;
             let current = Round::human_versus(memory, base).ok_or("late input crossed round")?;
             if current.address != first.round.address
                 || current.frame != predicted.frame
@@ -255,6 +270,7 @@ impl Run {
             let combat = Combat::read(memory, base)?;
             if recording {
                 branch.combat.push(combat);
+                let capture = Instant::now();
                 let after = if branch.retain {
                     // A later packet can invalidate any tick after the last
                     // confirmation, including a tick in this very replay.
@@ -270,6 +286,7 @@ impl Run {
                 } else {
                     roster(memory, base, current, first, &live, buffer, &trace.effects)?
                 };
+                branch.stage_us += capture.elapsed().as_micros() as u64;
                 let events =
                     spawns::transition(before, &after, branch.generation, &live, Mode::Late)?;
                 retire::finish(before, &after, &live)?;
@@ -292,7 +309,13 @@ impl Run {
                 }
                 let after = &branch.frames[index + 1];
                 retire::finish(before, after, &live)?;
-                if !verify_pages(memory, after, None, buffer, Some(&live)) {
+                if !verify_pages(
+                    memory,
+                    after,
+                    None,
+                    buffer,
+                    PoolCheck::Compare(&live, self.tasks[0].owner),
+                ) {
                     return Err("corrected checkpoint diverged during repeat");
                 }
             }
@@ -360,6 +383,7 @@ impl Run {
         let (corrected, restore_us, update_us) =
             self.late_pass(memory, base, registry, inputs, &mut buffer, &mut branch)?;
         let first_pass_us = capture_start.elapsed().as_micros() as u64;
+        let tick_us = branch.tick_us;
         let corrected_x = positions(memory, base)?;
         if let Some((packet, predicted_combat)) = check {
             // Hit stun and respawn can override P2 movement even when the
@@ -415,9 +439,11 @@ impl Run {
         }
         // Compare persistent owner links, excluding the lists whose
         // membership is verified independently on the corrected branch.
-        animations::validate(memory, self.tasks[0].owner, &audit)?;
+        let manager = self.tasks[0].owner;
+        animations::validate(&live.reader(manager, animations::LEN)?, manager, &audit)?;
         check_links(memory, present, true, true)?;
         drop(live);
+        let validated_us = capture_start.elapsed().as_micros() as u64;
         let (repeated, _, _) =
             self.late_pass(memory, base, registry, inputs, &mut buffer, &mut branch)?;
         let (diff, draw, visibility) = differences(memory, &audit, &mut buffer)?;
@@ -454,6 +480,7 @@ impl Run {
             report(json!({"event":"network_corrected","frame":corrected.frame,
                 "predicted":predicted,"applied":inputs,"discarded":discarded,
                 "combat":branch.combat,"matched_bytes":audit.bytes,
+                "tick_us":tick_us,"stage_us":branch.stage_us,"validated_us":validated_us,
                 "restore_us":restore_us,"update_us":update_us,"capture_through_replay_us":first_pass_us,
                 "predicted_x":predicted_x,"x":corrected_x}));
             return Ok(());

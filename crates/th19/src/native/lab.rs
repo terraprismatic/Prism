@@ -145,6 +145,24 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         (layout::FREE, prism_free as *const ()),
     ];
     if selected.is_some_and(|m| m.seat().is_some()) {
+        // Managers 37 and 38 also have scalar deleting destructors
+        // calling sized delete. Its verified thunk forwards just the
+        // first argument to the same cdecl free as the normal wrapper.
+        for (rva, name) in [(0xdcc1, "bullet_delete"), (0x1468b, "laser_delete")] {
+            let target = 0x6338c;
+            let mut instruction = [0xe8, 0, 0, 0, 0];
+            instruction[1..].copy_from_slice(&((target - rva - 5) as u32).to_le_bytes());
+            sites.push((
+                layout::CallSite {
+                    name,
+                    rva,
+                    instruction,
+                    target,
+                    target_prefix: &[0x55, 0x8b, 0xec, 0xff, 0x75, 0x08],
+                },
+                delete_pool as *const (),
+            ));
+        }
         sites.push((
             layout::CallSite {
                 name: "lab_device_poll",
@@ -262,6 +280,12 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
     }
     report(json!({"event":"offline_lab_loaded","pid":std::process::id()}));
     true
+}
+
+unsafe extern "C" fn delete_pool(ptr: *mut c_void, _len: usize) {
+    // SAFETY: Exact two-argument caller above. Non-watched addresses
+    // still reach the game's original unsized free.
+    unsafe { prism_free(ptr) }
 }
 
 // The poll at 0x13459f returns before the gameplay input task runs.

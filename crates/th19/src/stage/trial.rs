@@ -7,6 +7,8 @@ use std::ptr;
 
 #[derive(Default)]
 pub(crate) struct Allocations {
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    pub(crate) pools: BTreeMap<usize, watch::Pool>,
     live: BTreeMap<usize, (usize, usize, u64)>,
     sequence: u64,
     #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
@@ -16,6 +18,36 @@ pub(crate) struct Allocations {
 }
 
 impl Allocations {
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    pub(super) fn reader(&self, key: usize, len: usize) -> Result<impl GameMemory + '_> {
+        let entry = self.live.get(&key).ok_or("unregistered local reader")?;
+        if entry.1 != len || key.checked_add(len).is_none() {
+            return Err("local allocation changed");
+        }
+        Ok(Reader { key, entry })
+    }
+
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    pub(crate) fn allocate_pool(&mut self, len: usize) -> Option<*mut u8> {
+        let pool = watch::Pool::new(len)?;
+        let ptr = pool.ptr();
+        // SAFETY: pools owns the mapping until the matching free. Never
+        // route one of these addresses to the game's heap.
+        unsafe { self.register(ptr, len) };
+        self.pools.insert(ptr.addr(), pool);
+        Some(ptr)
+    }
+
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    pub(crate) fn release_pool(&mut self, ptr: *mut u8) -> bool {
+        if let Some(pool) = self.pools.remove(&ptr.addr()) {
+            self.remove(ptr);
+            drop(pool);
+            return true;
+        }
+        false
+    }
+
     /// # Safety
     /// The caller must register only a live game allocation and remove it
     /// before its storage can be freed or repurposed.
@@ -116,6 +148,38 @@ impl Allocations {
 
     pub(crate) fn sequence(&self) -> u64 {
         self.sequence
+    }
+}
+
+#[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+struct Reader<'a> {
+    key: usize,
+    entry: &'a (usize, usize, u64),
+}
+
+#[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+impl GameMemory for Reader<'_> {
+    fn read(&self, address: usize, bytes: &mut [u8]) -> bool {
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn RtlMoveMemory(dst: *mut u8, src: *const u8, len: usize);
+        }
+        let &(ptr, len, _) = self.entry;
+        let offset = address.wrapping_sub(self.key);
+        if offset > len || bytes.len() > len - offset {
+            return false;
+        }
+        // SAFETY: Registration guarantees a live object of this size.
+        // The reader borrows the locked entry and only copies bytes from
+        // this allocation. Do not form Rust references to native padding.
+        unsafe {
+            RtlMoveMemory(
+                bytes.as_mut_ptr(),
+                std::ptr::with_exposed_provenance::<u8>(ptr).add(offset),
+                bytes.len(),
+            );
+        }
+        true
     }
 }
 

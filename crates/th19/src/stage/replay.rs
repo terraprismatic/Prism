@@ -56,15 +56,17 @@ fn schedule(memory: &impl GameMemory, base: usize, registry: &Allocations) -> Re
         if node == 0 {
             break;
         }
-        let entry = word(memory, node).ok_or("unreadable task")? as usize;
-        node = word(memory, node + 4).ok_or("unreadable next task")? as usize;
-        let priority = word(memory, entry).ok_or("missing priority")?;
+        let mut link = [0; 8];
+        let mut task = [0; 0x28];
+        if !memory.read(node, &mut link) || !memory.read(u32_at(&link, 0), &mut task) {
+            return Err("unreadable task");
+        }
+        node = u32_at(&link, 4);
+        let priority = u32_at(&task, 0) as u32;
         if !(14..=42).contains(&priority) {
             continue;
         }
-        if ORDER.get(tasks.len()) != Some(&priority)
-            || word(memory, entry + 4).is_none_or(|f| f & 2 == 0)
-        {
+        if ORDER.get(tasks.len()) != Some(&priority) || u32_at(&task, 4) & 2 == 0 {
             return Err("different or disabled task");
         }
         let (_, rva, len) = EXTRA
@@ -74,8 +76,8 @@ fn schedule(memory: &impl GameMemory, base: usize, registry: &Allocations) -> Re
             .find(|&(p, _, _)| p == priority)
             .ok_or("unknown priority")?;
         let callback = base + rva;
-        let owner = word(memory, entry + 0x24).ok_or("missing task argument")? as usize;
-        if word(memory, entry + 8) != Some(callback as u32)
+        let owner = u32_at(&task, 0x24);
+        if u32_at(&task, 8) != callback
             || registry.size(owner) != Some(len)
             || (priority == 42 && tasks.first().is_none_or(|t: &Task| t.owner != owner))
             || (priority != 42 && tasks.iter().any(|t: &Task| t.owner == owner))
@@ -403,17 +405,31 @@ fn read_stage(
             stage.check_region(addr, len)?;
             let mut region = old.clone();
             let mut data = [0; PAGE];
-            for (i, page) in region.pages.iter_mut().enumerate() {
+            let mut changed = 0;
+            let mut compare = |i: usize| -> Result<()> {
+                let page = &mut region.pages[i];
                 if !live.same_bytes(addr, len, i * PAGE, page)? {
                     let bytes = &mut data[..page.len()];
                     if !memory.read(addr + i * PAGE, bytes) {
                         return Err("unreadable changed projectile page");
                     }
                     *page = Arc::from(&*bytes);
-                    stage.fresh_bytes += bytes.len();
+                    changed += bytes.len();
+                }
+                Ok(())
+            };
+            if let Some(pool) = live.pools.get(&addr) {
+                let prior = prior.ok_or("missing watched checkpoint")?;
+                for i in pool.changes(prior, stage)? {
+                    compare(i)?;
+                }
+            } else {
+                for i in 0..len.div_ceil(PAGE) {
+                    compare(i)?;
                 }
             }
             stage.bytes += len;
+            stage.fresh_bytes += changed;
             stage.regions.insert(addr, region);
             Ok(true)
         },
@@ -476,6 +492,22 @@ fn read_stage(
     Ok(stage)
 }
 
+fn rebase_pools(stage: &Stage, live: &Allocations) -> Result<usize> {
+    let mut count = 0;
+    for (&addr, region) in &stage.regions {
+        if matches!(region.kind, Kind::Manager(_, 37 | 38))
+            && let Some(pool) = live.pools.get(&addr)
+        {
+            if live.size(addr) != Some(region.len) {
+                return Err("invalid watched allocation");
+            }
+            pool.rebase(stage)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 impl Run {
     fn sample(
         &mut self,
@@ -509,6 +541,9 @@ impl Run {
             &mut self.history.scratch,
         )?;
         if prior.is_none() && mode.seat().is_some() {
+            if rebase_pools(&stage, &live)? != 4 {
+                return Err("expected four dedicated projectile pools");
+            }
             animations::reserve_session(
                 &mut stage,
                 memory,
@@ -1190,7 +1225,7 @@ impl Run {
         }
         let mut effects = Vec::new();
         let rotations = animations::rotations(
-            &crate::native::LocalMemory,
+            &live.reader(manager, animations::LEN)?,
             manager,
             self.history.frames.front().ok_or("missing initial frame")?,
             &mut self.rotation_scratch.borrow_mut(),
@@ -1450,29 +1485,57 @@ fn check_pages(
     verified: Option<&Stage>,
     buffer: &mut Vec<u8>,
 ) -> bool {
-    verify_pages(memory, expected, verified, buffer, None)
+    verify_pages(memory, expected, verified, buffer, PoolCheck::Read)
 }
 
-// The lab holds the registry lock across this comparison. For the two
-// large pool types it can check pages directly. The final byte audit
+enum PoolCheck<'a> {
+    Read,
+    Compare(&'a Allocations, usize),
+    Preflight(&'a Allocations, usize),
+}
+
+// The lab holds the registry lock across this comparison. For
+// registered game objects it can check pages directly. The final byte audit
 // remains a separate full read through GameMemory.
 fn verify_pages(
     memory: &impl GameMemory,
     expected: &Stage,
     verified: Option<&Stage>,
     buffer: &mut Vec<u8>,
-    live: Option<&Allocations>,
+    pools: PoolCheck<'_>,
 ) -> bool {
     const CHUNK: usize = 32 * PAGE;
     for (&addr, r) in &expected.regions {
-        if let Some(live) = live
-            && matches!(r.kind, Kind::Manager(_, 37 | 38))
+        let known = verified.and_then(|stage| stage.regions.get(&addr));
+        if let PoolCheck::Compare(live, manager) | PoolCheck::Preflight(live, manager) = pools
+            && matches!(
+                r.kind,
+                Kind::Manager(..) | Kind::Enemy(..) | Kind::Core("sprites")
+            )
         {
-            if r.pages
-                .iter()
-                .enumerate()
-                .any(|(i, page)| live.same_bytes(addr, r.len, i * PAGE, page) != Ok(true))
+            let (key, len) = if r.kind == Kind::Core("sprites") {
+                (manager, animations::LEN)
+            } else {
+                (addr, r.len)
+            };
+            let offset = addr.wrapping_sub(key);
+            if live.size(key) != Some(len) || offset > len || r.len > len - offset {
+                return false;
+            }
+            if matches!(pools, PoolCheck::Preflight(..))
+                && live
+                    .pools
+                    .get(&addr)
+                    .is_some_and(|pool| pool.untouched(expected))
             {
+                continue;
+            }
+            if r.pages.iter().enumerate().any(|(i, page)| {
+                !known
+                    .and_then(|old| old.pages.get(i))
+                    .is_some_and(|p| Arc::ptr_eq(p, page))
+                    && live.same_bytes(key, len, offset + i * PAGE, page) != Ok(true)
+            }) {
                 return false;
             }
             continue;
@@ -1481,7 +1544,6 @@ fn verify_pages(
         if buffer.len() < extent {
             buffer.resize(extent, 0);
         }
-        let known = verified.and_then(|stage| stage.regions.get(&addr));
         for offset in (0..r.len).step_by(CHUNK) {
             let start = offset / PAGE;
             let end = (start + CHUNK / PAGE).min(r.pages.len());

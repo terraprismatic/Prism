@@ -65,6 +65,31 @@ pub(super) fn capture(
     manager.checked_add(LEN).ok_or("animation base overflow")?;
     let mut copy = |stage: &mut Stage, address, len, name| {
         let data = buffer.get_mut(..len).ok_or("short animation scratch")?;
+        if name == "sprites"
+            && let Some(old) = prior.and_then(|s| s.regions.get(&address))
+            && live.size(manager) == Some(LEN)
+        {
+            if old.kind != Kind::Core(name) || old.len != len {
+                return Err("animation block changed");
+            }
+            stage.check_region(address, len)?;
+            let reader = live.reader(manager, LEN)?;
+            let mut region = old.clone();
+            for (i, page) in region.pages.iter_mut().enumerate() {
+                let offset = address - manager + i * PAGE;
+                if !live.same_bytes(manager, LEN, offset, page)? {
+                    let bytes = &mut data[..page.len()];
+                    if !reader.read(address + i * PAGE, bytes) {
+                        return Err("animation page outside manager");
+                    }
+                    *page = Arc::from(&*bytes);
+                    stage.fresh_bytes += bytes.len();
+                }
+            }
+            stage.bytes += len;
+            stage.regions.insert(address, region);
+            return Ok(());
+        }
         if !memory.read(address, data) {
             return Err("animation allocation unreadable");
         }
@@ -279,8 +304,8 @@ pub(super) fn rotations(
 ) -> Result<usize> {
     let pool = manager.checked_add(POOL).ok_or("animation base overflow")?;
     let mut seen = [0u64; COUNT / 64];
-    // Read each referenced group once per tick. Windows validates the
-    // source range on each read. Reuse storage, never cached native bytes.
+    // Read each referenced group once per tick. The reader enforces the
+    // source bounds. Reuse storage, never cached native bytes.
     let mut offsets = [usize::MAX; COUNT / BLOCK];
     let mut filled = 0;
     let mut writes = 0;

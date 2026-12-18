@@ -153,7 +153,7 @@ impl Run {
                 present,
                 None,
                 &mut self.history.scratch,
-                Some(&live),
+                PoolCheck::Preflight(&live, self.tasks[0].owner),
             ) {
                 return Err("network prediction changed before rewind");
             }

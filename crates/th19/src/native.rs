@@ -424,6 +424,15 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
         return std::ptr::null_mut();
     };
     #[cfg(feature = "offline-lab")]
+    if lab::MODE.get().is_some_and(|m| m.seat().is_some())
+        && crate::stage::watch::supported(size)
+        && let Some(registry) = TRACKED.get()
+        && let Ok(mut live) = registry.lock()
+        && let Some(ptr) = live.allocate_pool(size)
+    {
+        return ptr.cast();
+    }
+    #[cfg(feature = "offline-lab")]
     if track_births()
         && size != 0x108
         && let Some(registry) = TRACKED.get()
@@ -470,9 +479,16 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
 pub unsafe extern "C" fn prism_free(address: *mut c_void) {
     let Some(native) = CALLS.get() else { return };
     if !address.is_null() {
-        if let Some(registry) = TRACKED.get()
-            && let Ok(mut registry) = registry.lock()
-        {
+        if let Some(registry) = TRACKED.get() {
+            // A poisoned registry can no longer identify the matching
+            // allocator. Never pass a dedicated pool to the CRT.
+            let Ok(mut registry) = registry.lock() else {
+                std::process::abort()
+            };
+            #[cfg(feature = "offline-lab")]
+            if registry.release_pool(address.cast()) {
+                return;
+            }
             #[cfg(feature = "offline-lab")]
             if lab::MODE.get().is_some_and(|mode| mode.holds_enemies()) {
                 match crate::stage::replay::retire::defer(address.addr(), &registry) {
