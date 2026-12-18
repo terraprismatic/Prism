@@ -134,6 +134,10 @@ To check CPU determinism, pass the archived recording as `-Mode cpu -CpuLog path
 
 Run `scripts/compare-cpu.ps1 -Loader target/lab-30/d3d9.dll -CpuLog PATH` for three sequential 1,200-update tests. The first restores the seed with native CPUs. The next two use `-CpuCompare` to drive Human vs Human from the device buttons and collect differences beyond the first mismatch. Python 3.10+ checks the saved logs. The verifier requires both Human vs Human runs to agree on every captured field, including individual shot and actor records. It reports CPU differences separately. In the first Seiran/Sanae test, the two Human vs Human runs agreed for 1,200 updates. Their first enemy position difference from CPU mode occurred at update 86 and their first bullet count difference at 358.
 
+Use `-Mode cpu -CpuLog PATH -CpuRounds` for a knockout-based first-to-two playback test. The original device stream restarts at each new round (and loops if exhausted). TH19 owns the result sequence, next stage and RNG. Prism stops injecting during the transition and requires frame 1 and both lives restored before resuming. The lab counts knockouts locally. A draw or timeout is unsupported. The passive comparison mode does not rewind the game.
+
+Run `python scripts/verify-rounds.py FIRST_LOG SECOND_LOG` with the two archived playback JSONL paths. The verifier checks the inputs against each adjacent cpu-source.jsonl, clocks, populations, round boundaries and score, then compares both runs. The first test matched 10,530 updates across rounds lasting 3,137, 2,012 and 5,381 updates. No attack freeze occurred in this workload.
+
 ### Record and replay an automated duel
 
 On clean Steam v1.10c, close the game and select 640x480 windowed mode before testing. Leave both players idle. The first command records an on-time reference. The second reads the verified button pairs, starts two games and compares their confirmed worlds against each other and the recording.

@@ -10,6 +10,7 @@ static SOURCE: OnceLock<Trace> = OnceLock::new();
 struct Trace {
     control: bool,
     diagnostic: bool,
+    rounds: bool,
     seed: [u32; 4],
     rules: Rules,
     ticks: Vec<Value>,
@@ -66,6 +67,7 @@ fn parse(text: &str) -> Option<Trace> {
     Some(Trace {
         control: false,
         diagnostic: false,
+        rounds: false,
         seed: seed?,
         rules: rules?,
         ticks,
@@ -73,7 +75,7 @@ fn parse(text: &str) -> Option<Trace> {
     })
 }
 
-pub(super) fn load(path: &std::path::Path, control: bool, diagnostic: bool) -> bool {
+pub(super) fn load(path: &std::path::Path, control: bool, diagnostic: bool, rounds: bool) -> bool {
     if !path.metadata().is_ok_and(|m| m.len() <= 16 * 1024 * 1024) {
         return false;
     }
@@ -83,6 +85,7 @@ pub(super) fn load(path: &std::path::Path, control: bool, diagnostic: bool) -> b
         .is_some_and(|mut trace| {
             trace.control = control;
             trace.diagnostic = diagnostic;
+            trace.rounds = rounds;
             SOURCE.set(trace).is_ok()
         })
 }
@@ -130,7 +133,15 @@ pub(super) fn poll(base: usize) {
     {
         return;
     }
+    if WAITING.load(Ordering::Relaxed) {
+        return;
+    }
     let index = UPDATES.load(Ordering::Relaxed) as usize;
+    let index = if trace.rounds {
+        index % trace.buttons.len()
+    } else {
+        index
+    };
     let Some(words) = trace.buttons.get(index) else {
         fail("input exhausted")
     };
@@ -218,7 +229,7 @@ fn detail(base: usize, side: usize) -> Option<Value> {
 pub(super) fn details(base: usize, index: u32) {
     if !SOURCE
         .get()
-        .is_some_and(|trace| trace.control || trace.diagnostic)
+        .is_some_and(|trace| trace.control || trace.diagnostic || trace.rounds)
     {
         return;
     }
@@ -283,4 +294,70 @@ mod tests {
         assert!(parse(valid.rsplit_once('\n').unwrap().0).is_none());
         assert!(parse(&valid.replace(r#""index":0"#, r#""index":1"#)).is_none());
     }
+}
+
+// Separate the simulated input index from the native counter. After a
+// knockout, leave the dispatcher alone until lives and clock have reset.
+static WAITING: AtomicBool = AtomicBool::new(false);
+static WINS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+fn score() -> [u32; 2] {
+    WINS.each_ref().map(|v| v.load(Ordering::Relaxed))
+}
+
+pub(super) fn started() -> bool {
+    UPDATES.load(Ordering::Relaxed) > 0 || score() != [0, 0]
+}
+
+pub(super) fn between_rounds(frame: u32, lives: [Option<u32>; 2]) -> bool {
+    if !WAITING.load(Ordering::Relaxed) {
+        return false;
+    }
+    if frame > 60 || lives != [Some(2); 2] {
+        return true;
+    }
+    if frame != 1 {
+        fail("missed new round boundary");
+    }
+    UPDATES.store(0, Ordering::Relaxed);
+    WAITING.store(false, Ordering::Relaxed);
+    false
+}
+
+pub(super) fn round_tick(t: u32, frame: u32, lives: [Option<u32>; 2], row: &Value) -> bool {
+    let Some(trace) = SOURCE.get().filter(|s| s.rounds) else {
+        return false;
+    };
+    let round = 1 + score().iter().sum::<u32>();
+    if t == 0 {
+        if frame != 1 || lives != [Some(2); 2] {
+            fail("invalid round start");
+        }
+        report(
+            json!({"event":"round_start","round":round,"frame":frame,"score":score(),"lives":lives}),
+        );
+    }
+    if t > 0 && (t as usize).is_multiple_of(trace.buttons.len()) {
+        report(json!({"event":"tape_loop","round":round}));
+    }
+    report(row.clone());
+    if frame > 420 && lives.contains(&Some(0)) {
+        let winner = match lives {
+            [Some(0), Some(1..=2)] => 1,
+            [Some(1..=2), Some(0)] => 0,
+            _ => fail("ambiguous knockout"),
+        };
+        WINS[winner].fetch_add(1, Ordering::Relaxed);
+        report(
+            json!({"event":"round_knockout","round":round,"updates":t+1,"frame":frame,"lives":lives,"score":score()}),
+        );
+        if score()[winner] == u32::from(trace.rules.wins) {
+            report(json!({"event":"rounds_complete","round":round,"score":score()}));
+            std::process::exit(0);
+        }
+        WAITING.store(true, Ordering::Relaxed);
+    }
+    if frame >= 18000 {
+        fail("round time limit reached");
+    }
+    true
 }

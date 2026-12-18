@@ -5,6 +5,7 @@ param(
     [string]$CpuLog,
     [switch]$CpuControl,
     [switch]$CpuCompare,
+    [switch]$CpuRounds,
     [string]$RoundSeed,
     [string]$Steam = "${env:ProgramFiles(x86)}\Steam",
     [string]$Game = "$Steam\steamapps\common\th19",
@@ -19,6 +20,7 @@ param(
     [switch]$Fire
 )
 $ErrorActionPreference = 'Stop'
+if ($CpuRounds -and (!$CpuLog -or $CpuControl -or $CpuCompare)) { throw 'Use -CpuRounds with -CpuLog alone' }
 if ($CpuCompare -and (!$CpuLog -or $CpuControl)) { throw 'Use -CpuCompare with -CpuLog only' }
 if ($CpuControl -and !$CpuLog) { throw '-CpuControl requires a CPU recording' }
 if ($CpuLog) {
@@ -113,7 +115,7 @@ try {
     $auto = $Navigate -and $Mode -in 'cpu','host','guest','pair','reference'
     $marker = if ($Mode -eq 'pair') { 'offline-host' } else { "offline-$Mode" }
     if ($CpuLog) {
-        $marker = if ($CpuControl) { 'offline-control' } elseif ($CpuCompare) { 'offline-compare' } else { 'offline-playback' }
+        $marker = if ($CpuRounds) { 'offline-rounds' } elseif ($CpuControl) { 'offline-control' } elseif ($CpuCompare) { 'offline-compare' } else { 'offline-playback' }
         [IO.File]::Copy($CpuLog, "$mods\cpu-source.jsonl")
     }
     if ($SinglePass) { $marker += '-single' }
@@ -165,7 +167,7 @@ try {
     try {
         if ($Navigate -and !$auto) { & "$PSScriptRoot\play-lab.ps1" -Fire:$Fire }
     } catch { Write-Warning $_.Exception.Message }
-    if (!$process.WaitForExit(120000 + 30 * $DuelTicks + 360000 * [int]($Mode -eq 'cpu'))) {
+    if (!$process.WaitForExit(120000 + 30 * $DuelTicks + 360000 * [int]($Mode -eq 'cpu') + 900000 * [int]$CpuRounds.IsPresent)) {
         Write-Warning 'Lab still open. Waiting for the game to close before archiving.'
         $process.WaitForExit()
     }
@@ -190,6 +192,12 @@ if ($null -ne $process.ExitCode -and $process.ExitCode -ne 0) { throw "Lab faile
 if ($Mode -eq 'cpu') {
     if ($CpuLog) {
         $end = Get-Content -LiteralPath $logPath -Tail 1 | ConvertFrom-Json
+        if ($CpuRounds) {
+            if ($end.event -ne 'rounds_complete' -or $end.score -notcontains 2) { throw 'Incomplete round transition' }
+            python "$PSScriptRoot/verify-rounds.py" $logPath
+            if ($LASTEXITCODE) { throw 'Invalid match recording' }
+            return
+        }
         if ($CpuCompare) {
             if ($end.event -ne 'comparison_complete' -or $end.updates -ne [math]::Min(1200,[int]$source.Updates)) { throw 'Incomplete CPU comparison' }
             return

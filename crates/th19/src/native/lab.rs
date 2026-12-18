@@ -130,12 +130,14 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         "offline-cpu-auto"
         | "offline-playback-auto"
         | "offline-control-auto"
+        | "offline-rounds-auto"
         | "offline-compare-auto" => {
             if marker != "offline-cpu-auto"
                 && !playback::load(
                     &folder.join("modules/cpu-source.jsonl"),
                     marker == "offline-control-auto",
                     marker == "offline-compare-auto",
+                    marker == "offline-rounds-auto",
                 )
             {
                 return false;
@@ -650,7 +652,7 @@ pub(super) fn cpu_update(base: usize) {
         report(json!({"event":"cpu_error","reason":why}));
         std::process::exit(2)
     };
-    if n > 25000 || (n > 2000 && playback::UPDATES.load(Ordering::Relaxed) == 0) {
+    if n > 75000 || (n > 2000 && !playback::started()) {
         fail("CPU timeout");
     }
     let Some(round) = read(base + layout::ROUND_ROOT).filter(|p| *p != 0) else {
@@ -659,8 +661,12 @@ pub(super) fn cpu_update(base: usize) {
     let Some(frame) = read(round as usize + layout::ROUND_FRAME).filter(|x| *x > 0) else {
         return;
     };
-    let t = playback::UPDATES.fetch_add(1, Ordering::Relaxed);
     let s = base + layout::VERSUS_GLOBALS;
+    let lives = [read(s + 0x54), read(s + 0xc8 + 0x54)];
+    if playback::between_rounds(frame, lives) {
+        return;
+    }
+    let t = playback::UPDATES.fetch_add(1, Ordering::Relaxed);
     if t == 0 {
         let rules = Rules::read(&LocalMemory, base);
         let chars = [read(s + 12), read(s + 212)];
@@ -675,13 +681,15 @@ pub(super) fn cpu_update(base: usize) {
             fail("wrong CPU match");
         }
     }
-    let lives = [read(s + 0x54), read(s + 0xc8 + 0x54)];
     let sides = [cpu_side(base, 0), cpu_side(base, 1)];
     if sides.iter().any(Option::is_none) {
         fail("unreadable CPU side");
     }
     let row = json!({"event":"cpu_tick","index":t,"frame":frame,"rng":Round::rng(&LocalMemory,base),"lives":lives,"sides":sides});
     playback::details(base, t);
+    if playback::round_tick(t, frame, lives, &row) {
+        return;
+    }
     report(row.clone());
     playback::compare(t as usize, &row);
     if (frame > 420 && lives.contains(&Some(0))) || frame >= 18000 {
