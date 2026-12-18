@@ -1,7 +1,8 @@
 # Run a bounded offline test on a clean, windowed Steam installation.
 param(
     [Parameter(Mandatory)][string]$Loader,
-    [ValidateSet('late','stream','host','guest','pressure','waves','loop','sequence','order')][string]$Mode = 'late',
+    [ValidateSet('late','stream','host','guest','reference','pressure','waves','loop','sequence','order')][string]$Mode = 'late',
+    [string]$RoundSeed,
     [string]$Steam = "${env:ProgramFiles(x86)}\Steam",
     [string]$Game = "$Steam\steamapps\common\th19",
     [switch]$Navigate,
@@ -9,8 +10,17 @@ param(
     [switch]$Fire
 )
 $ErrorActionPreference = 'Stop'
+if ($RoundSeed -and (!$Navigate -or $Mode -notin 'host','guest','reference')) { throw 'Round seeds require automated network navigation' }
+if ($Mode -eq 'reference' -and !$RoundSeed) { throw 'Reference requires a round seed' }
+if ($RoundSeed) {
+    if ($RoundSeed -notmatch '^[0-9]+(,[0-9]+){3}$') { throw 'Expected four unsigned decimal seed words' }
+    $values = [uint32[]]($RoundSeed.Split(','))
+    foreach ($id in 0,2) {
+        if ($values[$id] -eq 0 -or $values[$id] -ge 2147483647) { throw 'Invalid RNG state' }
+    }
+}
 if ($SinglePass -and $Mode -notin 'host','guest') { throw 'Use -SinglePass only with host or guest' }
-if ($Fire -and $Mode -in 'host','guest') { throw 'The network lab scripts both players. Omit -Fire.' }
+if ($Fire -and $Mode -in 'host','guest','reference') { throw 'The network lab scripts both players. Omit -Fire.' }
 if ($Fire -and !$Navigate) { throw 'Use -Navigate with -Fire' }
 $repo = Split-Path -Parent $PSScriptRoot
 $Loader = (Get-Item -LiteralPath $Loader).FullName
@@ -42,10 +52,11 @@ if ((Get-Process th19 -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath
 New-Item -ItemType Directory -Path $mods | Out-Null
 try {
     [IO.File]::Copy($lab, $plugin)
-    $auto = $Navigate -and $Mode -in 'host','guest'
+    $auto = $Navigate -and $Mode -in 'host','guest','reference'
     $marker = "offline-$Mode"
     if ($SinglePass) { $marker += '-single' }
     if ($auto) { $marker += '-auto' }
+    if ($RoundSeed) { $marker += "`nseed=[$($values -join ',')]" }
     Set-Content -LiteralPath "$mods\prism-lab.txt" -Encoding Ascii -Value $marker
     [IO.File]::Copy($Loader, $proxy)
     Start-Process -FilePath "$Steam\steam.exe" -ArgumentList '-applaunch','2400340' -WindowStyle Hidden
@@ -84,7 +95,7 @@ if ($Mode -in 'late','stream') {
     $rows = & "$PSScriptRoot\verify-late.ps1" -Log $logPath -Stream:($Mode -eq 'stream') -RequireFire:$Fire
     $rows | Measure-Object -Property Depth,Spawns,Removed,DifferentBirthTicks,DifferentEnemyTicks,
         DifferentCombatTicks,Cancelled,LiveDraws,CorrectionUs,ThroughReplayUs -Sum -Minimum -Maximum | Format-Table Property,Count,Sum,Minimum,Maximum
-} elseif ($Mode -in 'host','guest') {
+} elseif ($Mode -in 'host','guest','reference') {
     & "$PSScriptRoot\verify-network.ps1" -Log $logPath -Mode $Mode -SinglePass:$SinglePass
 } elseif ($Mode -eq 'order') {
     & "$PSScriptRoot\verify-order.ps1" -Log $logPath

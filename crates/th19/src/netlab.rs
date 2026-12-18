@@ -161,6 +161,18 @@ pub(crate) struct Plan {
     pub depths: [usize; 2],
 }
 
+// Separate control run. The game receives the original scheduled words
+// after input delay, with neither predictions nor any native rewind.
+pub(crate) fn on_time(frame: usize, delay: usize) -> Plan {
+    Plan {
+        frame,
+        redo: Vec::new(),
+        next: frame.checked_sub(delay).map(controls).unwrap_or_default(),
+        confirmed: [frame + 1; 2],
+        depths: [0; 2],
+    }
+}
+
 impl Match {
     pub fn new(rtt_ms: u64) -> Result<Self> {
         let delay = recommended_delay(Duration::from_millis(rtt_ms));

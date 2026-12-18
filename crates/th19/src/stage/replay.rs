@@ -17,6 +17,7 @@ pub(super) mod pages;
 pub(crate) mod retire;
 mod sequence;
 pub(crate) mod spawns;
+mod world;
 
 // The two sides occur in game dispatch order. The existing stage capture
 // already checks sizes, owners and roots for entries in MANAGERS.

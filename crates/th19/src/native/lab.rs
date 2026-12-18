@@ -96,13 +96,18 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         return false;
     };
     use crate::stage::replay::Mode;
+    let Some((marker, seed)) = crate::stage::replay::network::parse_marker(mode.trim()) else {
+        return false;
+    };
     let network = |seat, audit| {
         Some(Mode::Network(crate::stage::replay::network::Settings {
             seat,
             audit,
+            seed,
+            reference: marker == "offline-reference-auto",
         }))
     };
-    let selected = match mode.trim() {
+    let selected = match marker {
         "offline-versus" => None,
         "offline-replay" => Some(Mode::Stable),
         "offline-spawns" => Some(Mode::Spawn),
@@ -118,6 +123,7 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         "offline-guest" | "offline-guest-auto" => network(1, true),
         "offline-host-single" | "offline-host-single-auto" => network(0, false),
         "offline-guest-single" | "offline-guest-single-auto" => network(1, false),
+        "offline-reference-auto" if seed.is_some() => network(0, false),
         "offline-waves" => Some(Mode::Waves),
         "offline-pressure" => Some(Mode::Pressure),
         "offline-order" => Some(Mode::Order),
@@ -130,7 +136,7 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         "offline-rng" => Some(Mode::Rng),
         _ => return false,
     };
-    AUTO_MENU.store(mode.trim().ends_with("-auto"), Ordering::Relaxed);
+    AUTO_MENU.store(marker.ends_with("-auto"), Ordering::Relaxed);
     if CALLS.get().is_some() {
         return true;
     }
@@ -339,6 +345,11 @@ fn menu_input(base: usize) {
         (11, 0, 19, 2, 0, 1, 0) => [0, 1, 0],
         _ => return,
     };
+    if action == [0, 1, 0]
+        && let Some(settings) = MODE.get().and_then(|m| m.network())
+    {
+        crate::stage::replay::network::prepare(base, settings);
+    }
     for (side, mask) in action.into_iter().enumerate() {
         if mask == 0 {
             continue;

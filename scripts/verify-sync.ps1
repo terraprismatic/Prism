@@ -1,0 +1,75 @@
+# Verify each input transcript first. Then compare only checkpoints for
+# input prefixes that are final in both games.
+param(
+    [Parameter(Mandatory)][string]$HostLog,
+    [Parameter(Mandatory)][string]$GuestLog,
+    [string]$ReferenceLog,
+    [switch]$SinglePass
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+function Read-PrismRun([string]$Log, [string]$Mode) {
+    $summary = & "$PSScriptRoot\verify-network.ps1" -Log $Log -Mode $Mode -SinglePass:($SinglePass -and $Mode -ne 'reference')
+    $rows = @(Get-Content -LiteralPath $Log | ForEach-Object { ConvertFrom-Json -InputObject $_ })
+    $start = $rows | Where-Object event -eq network_start
+    if ($summary.States -lt 301 -or $start.seed.Count -ne 4 -or
+        ($Mode -ne 'host' -and !$start.seed_override)) { throw "Missing synchronized seed or states for $Mode" }
+    $worlds = @($start.initial) + @(foreach ($row in $rows) {
+        if ($row.event -in 'network_tick','network_complete') { $row.worlds }
+    })
+    if ($summary.States + 1 -ne $worlds.Count) { throw "Incomplete $Mode world history" }
+    [pscustomobject]@{ Mode=$Mode; Start=$start; Summary=$summary; Worlds=$worlds; Process=$rows[0].pid }
+}
+function Assert-PrismEqual($Left, $Right, [string]$Context) {
+    $a = ConvertTo-Json -InputObject $Left -Compress -Depth 8
+    $b = ConvertTo-Json -InputObject $Right -Compress -Depth 8
+    if ($a -cne $b) { throw "Desync in $Context ($a vs $b)" }
+}
+$a = Read-PrismRun $HostLog 'host'
+$b = Read-PrismRun $GuestLog 'guest'
+$runs = @($a,$b)
+if ($ReferenceLog) { $runs += Read-PrismRun $ReferenceLog 'reference' }
+$through = [math]::Min($a.Summary.States,$b.Summary.States)
+if ($through -ne $a.Summary.Confirmed -or $through -ne $b.Summary.Confirmed) { throw 'Peers disagree on the confirmed prefix' }
+foreach ($run in $runs) {
+    foreach ($field in 'seed','rules','frame','ticks','delay','base_rtt_ms') {
+        Assert-PrismEqual $a.Start.$field $run.Start.$field "$($run.Mode) setup $field"
+    }
+}
+$advances = @(0,0)
+$unequal = 0
+$active = 0
+for ($i=0; $i -le $through; $i++) {
+    $state = $a.Worlds[$i]
+    $frame = $i + $a.Start.frame
+    if ($state.frame -ne $frame -or $state.rng.Count -ne 4 -or $state.players.Count -ne 2 -or
+        $state.wave.cursor.Count -ne 2 -or $state.wave.next.Count -ne 2 -or $state.combat.lives.Count -ne 2 -or
+        $state.combat.state.Count -ne 2 -or $state.enemies.Count -ne 2 -or $state.bullets.Count -ne 2 -or
+        $state.actors.Count -ne 2 -or $state.shots.Count -ne 2) { throw "Incomplete native state at frame $frame" }
+    foreach ($hash in (@($state.table) + $state.actors + $state.shots)) {
+        if ($hash -cnotmatch '^[a-f0-9]{64}$') { throw "Invalid world hash at frame $frame" }
+    }
+    foreach ($run in $runs[1..($runs.Count-1)]) {
+        $other = $run.Worlds[$i]
+        foreach ($field in 'frame','inputs','rng','table','wave','players','combat','enemies','actors','bullets','shots') {
+            Assert-PrismEqual $state.$field $other.$field "$($run.Mode) frame $frame $field"
+        }
+    }
+    if ($state.bullets[0] + $state.bullets[1] -gt 0) { $active++ }
+    if ($state.wave.cursor[0] -ne $state.wave.cursor[1]) { $unequal++ }
+    foreach ($side in 0,1) {
+        if ($i -gt 0 -and $state.wave.cursor[$side] -ne $a.Worlds[$i-1].wave.cursor[$side]) { $advances[$side]++ }
+    }
+}
+[pscustomobject]@{
+    Seed = $a.Summary.RoundSeed
+    Processes = $runs.Process -join ','
+    FirstFrame = $a.Start.frame
+    LastFrame = $a.Start.frame + $through
+    ConfirmedUpdates = $through
+    Corrections = $a.Summary.Corrections + $b.Summary.Corrections
+    WaveChanges = $advances -join '/'
+    DifferentCursorFrames = $unequal
+    BulletFrames = $active
+    OnTimeReference = [bool]$ReferenceLog
+}

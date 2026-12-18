@@ -1,6 +1,6 @@
 # Reconstruct the displayed and corrected stream. Check both against the
 # independent button schedule once confirmations make inputs immutable.
-param([Parameter(Mandatory)][string]$Log, [Parameter(Mandatory)][ValidateSet('host','guest')][string]$Mode,
+param([Parameter(Mandatory)][string]$Log, [Parameter(Mandatory)][ValidateSet('host','guest','reference')][string]$Mode,
     [switch]$SinglePass)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -11,8 +11,14 @@ if ($events.Count -lt 4 -or $events[-1].event -ne 'replay_end' -or $events[-1].r
 }
 $seat = [int]($Mode -eq 'guest')
 $start = $events[1]
+$reference = $Mode -eq 'reference'
+$worldCheck = $start.PSObject.Properties.Name -contains 'initial'
+if (($reference -and !$worldCheck) -or ($worldCheck -and ($start.reference -isnot [bool] -or
+    $start.reference -ne $reference -or $start.initial.frame -ne $start.frame))) {
+    throw 'Wrong native comparison mode'
+}
 $timed = $start.PSObject.Properties.Name -contains 'single_pass'
-if (($timed -and ($start.single_pass -isnot [bool] -or $start.single_pass -ne $SinglePass.IsPresent)) -or
+if (($timed -and ($start.single_pass -isnot [bool] -or $start.single_pass -ne ($SinglePass.IsPresent -or $reference))) -or
     (!$timed -and $SinglePass)) { throw 'Wrong audit mode for this log' }
 if ($events[0].event -ne 'offline_lab_loaded' -or $start.event -ne 'network_start' -or
     $start.seat -ne $seat -or $start.base_rtt_ms -ne 166 -or $start.delay -ne 1 -or $start.ticks -ne 300) {
@@ -32,6 +38,7 @@ function Get-ReferencePair([int]$Frame) {
     return "$left,$right"
 }
 $history = @{}
+$states = 0
 $depths = @(0) * 9
 $i = 2
 $confirmed = @(0,0)
@@ -64,6 +71,10 @@ for ($n = 0; $n -lt $total; $n++) {
     Assert-NetworkPair $tick.confirmed
     Assert-NetworkPair $tick.next
     Assert-NetworkPair $tick.live
+    if ($reference -and (($tick.depths -join ',') -ne '0,0' -or
+        $tick.confirmed[0] -ne ($n+1) -or $tick.confirmed[1] -ne ($n+1))) {
+        throw "Reference predicted inputs at $frame"
+    }
     if ($n -gt 0 -and ($tick.live -join ',') -ne $history[($n-1)]) { throw "Wrong live handoff at $frame" }
     $depth = [int]$tick.depths[$seat]
     $from = $n - $depth
@@ -112,6 +123,15 @@ for ($n = 0; $n -lt $total; $n++) {
         if ($history[$k] -ne (Get-ReferencePair $k)) { throw "Confirmed input mismatch at $k" }
     }
     $confirmed = $tick.confirmed
+    if ($worldCheck) {
+        foreach ($world in $tick.worlds) {
+            if ($world.frame -ne ($start.frame + $states + 1) -or ($world.inputs -join ',') -ne $history[$states]) {
+                throw "Wrong confirmed native state after input $states"
+            }
+            $states++
+        }
+        if ($states -ne [math]::Min($n, [int]$confirmed[$seat])) { throw "Incomplete world confirmation at $frame" }
+    }
 }
 $finish = $events[$i++]
 $end = $events[$i++]
@@ -119,9 +139,18 @@ if ($events.Count -ne $i -or $end.event -ne 'replay_end' -or $end.result.PSObjec
     $finish.event -ne 'network_complete' -or $finish.frame -ne ($start.frame+$total) -or $finish.ticks -ne $total -or
     $finish.verified -ne [math]::Min($confirmed[0],$confirmed[1]) -or $finish.verified -lt ($start.ticks+$start.delay) -or
     ($finish.inputs -join ',') -ne '0,0' -or $history[($total-1)] -ne '0,0' -or
-    $finish.draws -lt $draws -or $draws -lt 1 -or $finish.stats.dropped -lt 1 -or $finish.stats.reordered -lt 1 -or
+    $finish.draws -lt $draws -or $draws -lt 1 -or (!$reference -and ($finish.stats.dropped -lt 1 -or $finish.stats.reordered -lt 1 -or
     $finish.stats.received -lt $total -or $changed -lt 1 -or $depths[4..7] -contains 0 -or
-    ($seat -eq 0 -and !$overlap)) { throw 'Incomplete network lab, missing depth or coverage' }
+    ($seat -eq 0 -and !$overlap)))) { throw 'Incomplete network lab, missing depth or coverage' }
+if ($worldCheck) {
+    foreach ($world in $finish.worlds) {
+        if (!$reference -or $world.frame -ne $finish.frame -or ($world.inputs -join ',') -ne $history[$states]) {
+            throw 'Invalid final world'
+        }
+        $states++
+    }
+    if ($finish.states -ne $states -or $states -ne $confirmed[$seat]) { throw 'Missing final confirmed state' }
+}
 $sorted = @($firstPass | Sort-Object)
 $work = @($corrections | Sort-Object)
 if ($timed) {
@@ -136,6 +165,9 @@ if ($timed) {
 }
 [pscustomobject]@{
     Seat = $Mode
+    Log = $Log
+    States = $states
+    RoundSeed = $(if ($worldCheck) { $start.seed -join ',' })
     SinglePass = $SinglePass.IsPresent
     Ticks = $total
     Confirmed = $finish.verified
@@ -149,12 +181,12 @@ if ($timed) {
     Draws = $finish.draws
     DiagnosticHz = [math]::Round(1000000 * $total / $finish.elapsed_us,2)
     DrawsPerSecond = [math]::Round(1000000 * $finish.draws / $finish.elapsed_us,2)
-    CorrectionMedianMs = $work[[math]::Floor($work.Count / 2)] / 1000
-    CorrectionMaxMs = $work[-1] / 1000
+    CorrectionMedianMs = $(if (!$reference) { $work[[math]::Floor($work.Count / 2)] / 1000 })
+    CorrectionMaxMs = $(if (!$reference) { $work[-1] / 1000 })
     CorrectionsOverBudget = @($work | Where-Object { $_ * 60 -gt 1000000 }).Count
     FrameP95Ms = $(if ($timed) { $intervals[[math]::Ceiling($total * 0.95) - 1] / 1000 })
     FrameMaxMs = $(if ($timed) { $intervals[-1] / 1000 })
     FramesOver20Ms = $(if ($timed) { @($intervals | Where-Object { $_ -gt 20000 }).Count })
-    FirstPassMedianMs = $sorted[[math]::Floor($sorted.Count / 2)] / 1000
-    FirstPassMaxMs = $sorted[-1] / 1000
+    FirstPassMedianMs = $(if (!$reference) { $sorted[[math]::Floor($sorted.Count / 2)] / 1000 })
+    FirstPassMaxMs = $(if (!$reference) { $sorted[-1] / 1000 })
 }
