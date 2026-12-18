@@ -45,6 +45,8 @@ use crate::stage::{
 };
 
 #[cfg(feature = "offline-lab")]
+pub(crate) mod hud;
+#[cfg(feature = "offline-lab")]
 mod lab;
 
 #[cfg(feature = "offline-lab")]

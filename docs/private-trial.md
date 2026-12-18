@@ -10,7 +10,7 @@ two lives per player, all cards and manual barriers are fixed for this trial.
 1. Both players need the same stock v1.10c edition, either standalone
    on both PCs or Steam on both PCs. Prism checks the exact executable
    and game archives. Modified and unpacked builds are unsupported.
-2. Set the game to 640x480 windowed and configure your P1 controls.
+2. Run TH19 once and configure your P1 controls.
    Close TH19. Steam players should also sign in to Steam.
    Leave the game directory free of d3d9.dll and the modules folder.
    Use a clean install if you have Junowen or another loader installed.
@@ -20,9 +20,26 @@ two lives per player, all cards and manual barriers are fixed for this trial.
    for the default Steam installation or type B and press Enter to
    select the folder containing th19.exe. Without a default installation,
    Prism opens the folder picker automatically. Check the detected edition.
-4. Keep the console open until Prism finishes cleanup. A normal test
+4. Check the displayed mode. Press D to change it in TH19's custom.exe.
+   Uncheck "Ask each startup time", set Frame skip to 0 for 60 FPS and
+   choose Save and Close. Prism reads the saved settings again.
+   These settings also apply to games you start outside Prism.
+5. Keep the console open until Prism finishes cleanup. A normal test
    temporarily installs th19loader and the Prism module. Prism checks
    the executable and game data before play. It never edits th19.exe.
+
+## Display choices
+
+Each player chooses independently. You can use different resolutions
+and one player can use fullscreen while the other plays in a window.
+
+- Windowed supports 640x480, 960x720, 1280x960, 1920x1440 and 2560x1920.
+- Fullscreen offers 640x480, 960x720 and 1280x960 on compatible displays.
+- Borderless offers DOT by DOT and maximized. Try borderless if exclusive
+  fullscreen switches monitors or the monitor rejects a resolution.
+
+Test your preferred mode in TH19 before connecting. Avoid Alt+Enter and
+switching windows during a round. A display reset can interrupt play.
 
 ## Connect privately
 
@@ -37,7 +54,10 @@ two lives per player, all cards and manual barriers are fixed for this trial.
    Delete both files after the attempt. Use new files for each retry.
 4. Prism starts TH19 automatically once both players agree. Leave all
    buttons released and let the menus navigate by themselves. Keep the
-   game focused. Play when the launcher says GO after the neutral intro.
+   game focused. Wait for GO! at the bottom left of the game after the
+   neutral intro. P1 means Reimu and P2 means Marisa. DELAY is your
+   agreed input delay in frames. ROLLBACK shows your peak rewind depth
+   in frames, updated every 60 game updates.
    The extra device poll adds about one frame even at delay zero.
    Do not pause, change focus, skip menus or try to start another round.
 5. The game closes after a confirmed knockout or the trial limit of
@@ -67,6 +87,7 @@ two lives per player, all cards and manual barriers are fixed for this trial.
   Keep unrelated files intact. The JSONL logs may still be in modules.
 - For a short two-window test without a friend, run
   prism-versus.exe --local-test
+  Use windowed or borderless mode so both games can render on one PC.
   Set PRISM_TH19 to your standalone folder if Steam is also installed.
   This uses automated inputs and 75 ms extra one-way input latency.
 

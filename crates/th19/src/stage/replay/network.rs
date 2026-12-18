@@ -287,6 +287,11 @@ pub(crate) fn prepare(base: usize, settings: Settings) {
     if Round::rng(memory, base) != Some(seed) || START.set(seed).is_err() {
         end(Err("failed to initialize round RNG"));
     }
+    if settings.bridge.is_some()
+        && let Some(delay) = settings.delay
+    {
+        crate::native::hud::start(settings.seat, delay);
+    }
 }
 
 struct Pending {
@@ -793,6 +798,7 @@ impl Run {
             return Err(reason);
         }
         if let Driver::Connected(link) = &mut session.driver {
+            crate::native::hud::advance(depth);
             for w in &worlds {
                 link.hashes.push(checksum(w));
                 if w.knockout() {

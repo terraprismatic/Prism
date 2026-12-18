@@ -1,4 +1,4 @@
-# Run a bounded offline test on a clean, windowed Steam installation.
+# Run a bounded offline test on a clean Steam installation.
 param(
     [Parameter(Mandatory)][string]$Loader,
     [ValidateSet('cpu','late','stream','host','guest','pair','reference','pressure','waves','loop','sequence','order')][string]$Mode = 'late',
@@ -112,7 +112,15 @@ if ((Get-FileHash -LiteralPath $Loader).Hash -ne $hash -or
     throw 'Expected the tested th19loader and Steam v1.10c'
 }
 $cfg = [IO.File]::ReadAllBytes("$env:APPDATA\ShanghaiAlice\th19\th19.cfg")
-if ($cfg[199] -ne 3 -or $cfg[197] -ne 1) { throw 'Set 640x480 windowed mode first' }
+if ($cfg.Length -ne 256 -or [BitConverter]::ToUInt32($cfg, 0) -ne 0x190006 -or
+    $cfg[196] -ge 2 -or $cfg[197] -ge 3 -or $cfg[198] -ge 2 -or
+    $cfg[199] -ge 10 -or $cfg[200] -ge 3 -or $cfg[201] -ge 3) {
+    throw 'Unrecognized th19.cfg. Save settings with v1.10c custom.exe.'
+}
+if ($cfg[209] -band 1) { throw "Uncheck 'Ask each startup time' in custom.exe before testing." }
+if ($Mode -eq 'pair' -and $cfg[199] -lt 3) {
+    throw 'The two-game lab needs windowed or borderless mode. Use custom.exe to change it.'
+}
 Push-Location -LiteralPath $repo
 try {
     cargo build --locked --release -p prism-th19 --target i686-pc-windows-msvc --features offline-lab

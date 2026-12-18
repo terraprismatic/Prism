@@ -16,6 +16,8 @@ use std::{
 };
 use tokio::{sync::oneshot, time::sleep};
 
+mod display;
+
 const LOADER: &str = "d374d4b9fee99052d74b2f1899bb9dff540e891f205b9434dbb4a04320a39a3c";
 const MODULE: &str = "modules/th19_prism.dll";
 const MARKER: &str = "modules/prism-lab.txt";
@@ -41,6 +43,8 @@ struct Setup {
     loader: Vec<u8>,
     adapter: Vec<u8>,
     manifest: Manifest,
+    display: display::Display,
+    role: Role,
 }
 impl Setup {
     fn read(local: bool) -> Result<Self> {
@@ -69,14 +73,6 @@ impl Setup {
                 .ok_or("No TH19 installation selected")?
         };
         let game = game.canonicalize()?;
-        let cfg = fs::read(
-            PathBuf::from(env::var_os("APPDATA").ok_or("Missing APPDATA")?)
-                .join("ShanghaiAlice/th19/th19.cfg"),
-        )
-        .map_err(|_| "Run TH19 once and select 640x480 windowed mode")?;
-        if cfg.get(199) != Some(&3) || cfg.get(197) != Some(&1) {
-            return Err("Set 640x480 windowed mode in TH19 and close the game first".into());
-        }
         if !running_games()?.is_empty() {
             return Err("Close TH19 first".into());
         }
@@ -110,6 +106,7 @@ impl Setup {
             "Detected {}. Both players must select the same build.",
             manifest.build_label()
         );
+        let (display, role) = display::select(&game, local)?;
         Ok(Self {
             dir,
             steam,
@@ -117,6 +114,8 @@ impl Setup {
             loader,
             adapter,
             manifest,
+            display,
+            role,
         })
     }
     fn digest(&self) -> [u8; 32] {
@@ -132,6 +131,9 @@ impl Setup {
         if !running_games()?.is_empty() {
             return Err("Close TH19 before the trial".into());
         }
+        if display::Display::read(second.is_some())? != self.display {
+            return Err("TH19 display settings changed. Restart the trial.".into());
+        }
         fs::create_dir(self.game.join("modules"))?;
         let mut staging = Staging {
             setup: self,
@@ -141,7 +143,13 @@ impl Setup {
         staging.create(MODULE, &self.adapter)?;
         staging.create(MARKER, first.marker()?.as_bytes())?;
         staging.create(PROXY, &self.loader)?;
-        println!("Starting TH19. Do not touch the menus or pause.");
+        if second.is_some() {
+            println!("Starting two games. Leave both players idle until the test finishes.");
+        } else {
+            println!(
+                "Starting TH19. Leave the menus alone. Play when GO! appears at the bottom left."
+            );
+        }
         if let Some(steam) = &self.steam {
             Command::new(steam.join("steam.exe"))
                 .args(["-applaunch", "2400340"])
@@ -361,17 +369,7 @@ pub async fn run() -> Result<()> {
         )?;
         (host, a, Some((guest, b)))
     } else {
-        println!(
-            "Play one round with a trusted friend. TH19 will close after the trial.\nEach player uses their own P1 controls. Keep Prism open for cleanup."
-        );
-        let role = match prompt("[H] Host as Reimu    [J] Join as Marisa")?
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "h" | "host" => Role::Host,
-            "j" | "join" => Role::Guest,
-            _ => return Err("Choose H or J".into()),
-        };
+        let role = setup.role;
         let delay = if role == Role::Host {
             let input = prompt("Delay 0-9 frames, or press Enter for Auto")?;
             if input.is_empty() {
@@ -408,6 +406,7 @@ pub async fn run() -> Result<()> {
         hex::encode(setup.digest())
     );
     println!("{info}\nLogs in {}", folder.display());
+    writeln!(log, "Display {}", setup.display)?;
     writeln!(log, "{info}")?;
     let mut started = false;
     let result: Result<usize> = async {

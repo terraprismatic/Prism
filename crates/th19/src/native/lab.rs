@@ -210,6 +210,9 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         (layout::ALLOCATE, prism_allocate as *const ()),
         (layout::FREE, prism_free as *const ()),
     ];
+    if config.bridge.is_some() {
+        sites.push((hud::TEXT_PASS, hud::draw as *const ()));
+    }
     if selected.is_some_and(|m| m.network().is_some()) {
         use crate::stage::replay::shake;
         if shake::enabled() {
@@ -365,7 +368,10 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
             ));
         }
     }
-    for &(site, _) in &sites {
+    // Verify the additional text routine we call directly as well as the
+    // calls we redirect. Leave the game's own glyph calls intact.
+    let extra = config.bridge.is_some().then_some(hud::TEXT_LINE);
+    for site in sites.iter().map(|(site, _)| *site).chain(extra) {
         let mut bytes = [0; 5];
         let mut prefix = [0u8; 6];
         let prefix = &mut prefix[..site.target_prefix.len()];

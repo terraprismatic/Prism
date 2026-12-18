@@ -109,7 +109,9 @@ Two local peers use the launcher's GGRS driver and room packet codec. The handsh
 
 Protocol 3 exchanges a neutral frame before either player enters gameplay. GGRS can then use that frame as the reference for compressed input batches, even before the first delayed input is acknowledged. Its packet history also covers the maximum delay. A separate limit keeps gameplay speculation at eight frames. Game tick zero and the chosen input delay retain their usual meaning.
 
-Run the same experiment inside a clean, 640x480 windowed Steam v1.10c installation with the loader described above. Each command launches one game and archives the files when it exits. No public room, remote player or network service is involved.
+Run the same experiment inside a clean Steam v1.10c installation with the loader described above. Each command launches one game and archives the files when it exits. No public room, remote player or network service is involved.
+
+The lab uses the display mode saved by TH19's `custom.exe`. Disable **Ask each startup time** so the menu driver can start, and use frame skip 0 for pacing tests. A single game can use fullscreen. For two games on one PC, use windowed or borderless mode. A 640x480 window is convenient for side-by-side tests.
 
 ```powershell
 ./scripts/run-lab.ps1 -Loader C:\path\to\d3d9.dll -Mode host -Navigate
@@ -126,7 +128,7 @@ The selected seat supplies both players' predicted inputs to the live device pol
 
 ### Observe native CPU pressure
 
-Run `./scripts/run-lab.ps1 -Loader target/lab-30/d3d9.dll -Mode cpu` with Steam v1.10c closed and configured for 640x480 windowed. The menu driver selects Seiran versus Sanae in CPU vs CPU on Lunatic with five minutes and two lives. After selection both players use TH19's AI. The lab ends at the first knockout or the 18,000 native frame limit. The launcher runs `scripts/verify-cpu.ps1` on the archived JSONL.
+Run `./scripts/run-lab.ps1 -Loader target/lab-30/d3d9.dll -Mode cpu` with Steam v1.10c closed. The menu driver selects Seiran versus Sanae in CPU vs CPU on Lunatic with five minutes and two lives. After selection both players use TH19's AI. The lab ends at the first knockout or the 18,000 native frame limit. The launcher runs `scripts/verify-cpu.ps1` on the archived JSONL.
 
 One round ended at native frame 12,895 with 13,831 recorded updates, 24 holds and 936 held updates. During holds the gameplay button words stayed constant while device buttons could change. The verifier checks that distinction and consecutive update numbers. Peak combined counts were 1,711 bullets, 146 enemies and 103 lasers at separate points. This observation log includes both input streams, RNG, positions and populations. It does not certify deterministic input playback, rollback support for these characters or performance during resimulation.
 
@@ -140,7 +142,7 @@ Run `python scripts/verify-rounds.py FIRST_LOG SECOND_LOG` with the two archived
 
 ### Record and replay an automated duel
 
-On clean Steam v1.10c, close the game and select 640x480 windowed mode before testing. Leave both players idle. The first command records an on-time reference. The second reads the verified button pairs, starts two games and compares their confirmed worlds against each other and the recording.
+On clean Steam v1.10c, close the game and select windowed or borderless mode before testing. Leave both players idle. The first command records an on-time reference. The second reads the verified button pairs, starts two games and compares their confirmed worlds against each other and the recording.
 
 ```powershell
 $loader = 'target/lab-30/d3d9.dll'
@@ -170,7 +172,7 @@ The i686 offline-lab test `dense_history_restores_both_full_pools_and_changing_a
 
 ### Two independent games
 
-Use a clean Steam v1.10c installation set to 640x480 windowed mode. Close the game first. Use the verified loader described above. Leave both windows idle during the test.
+Use a clean Steam v1.10c installation set to windowed or borderless mode. Close the game first. Use the verified loader described above. Leave both windows idle during the test.
 
 ```powershell
 ./scripts/run-lab.ps1 -Loader C:\path\to\d3d9.dll -Mode pair -WithReference
@@ -255,7 +257,7 @@ The timing table above uses one native game per run. For these single-game tests
 
 ### Committing late inputs to a live match
 
-Use a clean Steam v1.10c install in 640x480 windowed mode. The helper builds the development module, checks the executable and loader hashes, launches the game through Steam, then archives its temporary files and log under `target/lab-<mode>-<timestamp>/`. It refuses to replace existing mods. Use the external loader described above.
+Use a clean Steam v1.10c install. The helper builds the development module, checks the executable and loader hashes, launches the game through Steam, then archives its temporary files and log under `target/lab-<mode>-<timestamp>/`. It refuses to replace existing mods. Use the external loader described above.
 
 ```powershell
 ./scripts/run-lab.ps1 -Loader C:\path\to\d3d9.dll -Mode stream -Navigate -Fire
