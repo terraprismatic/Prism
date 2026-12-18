@@ -17,6 +17,11 @@ if (($reference -and !$worldCheck) -or ($worldCheck -and ($start.reference -isno
     $start.reference -ne $reference -or $start.initial.frame -ne $start.frame))) {
     throw 'Wrong native comparison mode'
 }
+$paired = $start.PSObject.Properties.Name -contains 'paired' -and $start.paired
+$pipeline = if ($start.PSObject.Properties.Name -contains 'pipeline') { $start.pipeline } else { 0 }
+if (($paired -and ($reference -or $pipeline -notin 0,4)) -or (!$paired -and $pipeline)) {
+    throw 'Invalid paired mode'
+}
 $timed = $start.PSObject.Properties.Name -contains 'single_pass'
 if (($timed -and ($start.single_pass -isnot [bool] -or $start.single_pass -ne ($SinglePass.IsPresent -or $reference))) -or
     (!$timed -and $SinglePass)) { throw 'Wrong audit mode for this log' }
@@ -135,6 +140,17 @@ for ($n = 0; $n -lt $total; $n++) {
 }
 $finish = $events[$i++]
 $end = $events[$i++]
+if ($paired) {
+    if ($pipeline) {
+        Assert-NetworkPair $finish.final_counts
+        if ($finish.final_counts[$seat] -ne $confirmed[$seat] -or
+            $finish.final_counts[1-$seat] -lt $confirmed[1-$seat] -or $finish.final_counts[1-$seat] -gt $total) {
+            throw 'Invalid paired confirmation drain'
+        }
+        $confirmed = $finish.final_counts
+    }
+    if ($finish.matched -ne $finish.verified) { throw 'Missing paired checksums' }
+}
 if ($events.Count -ne $i -or $end.event -ne 'replay_end' -or $end.result.PSObject.Properties.Name -notcontains 'Ok' -or
     $finish.event -ne 'network_complete' -or $finish.frame -ne ($start.frame+$total) -or $finish.ticks -ne $total -or
     $finish.verified -ne [math]::Min($confirmed[0],$confirmed[1]) -or $finish.verified -lt ($start.ticks+$start.delay) -or
@@ -168,7 +184,10 @@ if ($timed) {
     Log = $Log
     States = $states
     RoundSeed = $(if ($worldCheck) { $start.seed -join ',' })
-    SinglePass = $SinglePass.IsPresent
+    SinglePass = $SinglePass.IsPresent -or $reference
+    Paired = $paired
+    Pipeline = $pipeline
+    FinalCounts = $confirmed
     Ticks = $total
     Confirmed = $finish.verified
     Corrections = $firstPass.Count

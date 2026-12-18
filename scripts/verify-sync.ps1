@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][string]$HostLog,
     [Parameter(Mandatory)][string]$GuestLog,
     [string]$ReferenceLog,
+    [switch]$RequirePair,
     [switch]$SinglePass
 )
 $ErrorActionPreference = 'Stop'
@@ -18,7 +19,7 @@ function Read-PrismRun([string]$Log, [string]$Mode) {
         if ($row.event -in 'network_tick','network_complete') { $row.worlds }
     })
     if ($summary.States + 1 -ne $worlds.Count) { throw "Incomplete $Mode world history" }
-    [pscustomobject]@{ Mode=$Mode; Start=$start; Summary=$summary; Worlds=$worlds; Process=$rows[0].pid }
+    [pscustomobject]@{ Mode=$Mode; Ticks=@($rows | Where-Object event -eq network_tick); Start=$start; Summary=$summary; Worlds=$worlds; Process=$rows[0].pid }
 }
 function Assert-PrismEqual($Left, $Right, [string]$Context) {
     $a = ConvertTo-Json -InputObject $Left -Compress -Depth 8
@@ -28,6 +29,28 @@ function Assert-PrismEqual($Left, $Right, [string]$Context) {
 $a = Read-PrismRun $HostLog 'host'
 $b = Read-PrismRun $GuestLog 'guest'
 $runs = @($a,$b)
+if ($a.Summary.Paired -ne $b.Summary.Paired -or ($RequirePair -and !$a.Summary.Paired)) {
+    throw 'Expected a connected pair of games'
+}
+if ($a.Summary.Paired) {
+    if ($a.Process -eq $b.Process -or $a.Summary.Pipeline -ne $b.Summary.Pipeline) {
+        throw 'Inconsistent paired processes or delivery clocks'
+    }
+    Assert-PrismEqual $a.Summary.FinalCounts $b.Summary.FinalCounts 'peer confirmation drain'
+    # The remote counters in each trace must come from the actual opposite
+    # seat, at exactly the negotiated number of ticks behind.
+    foreach ($side in 0,1) {
+        $sender = $runs[$side]
+        $receiver = $runs[1-$side]
+        for ($n=0; $n -lt $receiver.Ticks.Count; $n++) {
+            $source = $n - $sender.Summary.Pipeline
+            foreach ($field in 'confirmed','depths') {
+                $expected = if ($source -ge 0) { $sender.Ticks[$source].$field[$side] } else { 0 }
+                if ($receiver.Ticks[$n].$field[$side] -ne $expected) { throw "Wrong peer $side $field at tick $n" }
+            }
+        }
+    }
+}
 if ($ReferenceLog) { $runs += Read-PrismRun $ReferenceLog 'reference' }
 $through = [math]::Min($a.Summary.States,$b.Summary.States)
 if ($through -ne $a.Summary.Confirmed -or $through -ne $b.Summary.Confirmed) { throw 'Peers disagree on the confirmed prefix' }
@@ -66,6 +89,10 @@ for ($i=0; $i -le $through; $i++) {
     Processes = $runs.Process -join ','
     FirstFrame = $a.Start.frame
     LastFrame = $a.Start.frame + $through
+    Paired = $a.Summary.Paired
+    HostGuestHz = $runs[0..1].Summary.DiagnosticHz -join '/'
+    HostGuestP95Ms = $runs[0..1].Summary.FrameP95Ms -join '/'
+    HostGuestOver20Ms = $runs[0..1].Summary.FramesOver20Ms -join '/'
     ConfirmedUpdates = $through
     Corrections = $a.Summary.Corrections + $b.Summary.Corrections
     WaveChanges = $advances -join '/'

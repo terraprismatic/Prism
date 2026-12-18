@@ -4,7 +4,7 @@ use super::*;
 use crate::input::InputBlock;
 use crate::netlab::{
     BASE_RTT_MS, GAME_TICKS, Match, Stats,
-    pair::{Pair, Wire, valid_seed},
+    pair::{PIPELINE, Pair, Wire, valid_seed},
 };
 use sha2::{Digest, Sha256};
 use std::net::{Ipv4Addr, TcpListener};
@@ -221,6 +221,13 @@ impl Run {
             }
             let rules = crate::versus::Rules::read(memory, base).ok_or("unsupported rules")?;
             let initial = world::World::read(present, base)?;
+            report(
+                json!({"event":"network_start","frame":now.frame,"seat":seat,"base_rtt_ms":BASE_RTT_MS,
+                "seed":START.get(),"seed_override":settings.seed.is_some() || (settings.pair.is_some() && seat==1),
+                "paired":settings.pair.is_some(),"pipeline":if settings.pair.is_some() {PIPELINE} else {0},"reference":reference,
+                "rules":rules,"initial":initial,
+                "delay":delay,"ticks":GAME_TICKS,"single_pass":!audit}),
+            );
             let driver = if settings.pair.is_some() {
                 let wire = WIRE
                     .lock()
@@ -235,13 +242,6 @@ impl Run {
             } else {
                 Driver::Local(Box::new(Match::new(BASE_RTT_MS)?))
             };
-            report(
-                json!({"event":"network_start","frame":now.frame,"seat":seat,"base_rtt_ms":BASE_RTT_MS,
-                "seed":START.get(),"seed_override":settings.seed.is_some() || (settings.pair.is_some() && seat==1),
-                "paired":settings.pair.is_some(),"reference":reference,
-                "rules":rules,"initial":initial,
-                "delay":delay,"ticks":GAME_TICKS,"single_pass":!audit}),
-            );
             self.network = Some(Session {
                 driver,
                 delay,
@@ -268,17 +268,17 @@ impl Run {
         let interval_us = capture_start.duration_since(session.last).as_micros() as u64;
         session.last = capture_start;
         if session.ticks >= GAME_TICKS + 18 {
-            let verified = if reference {
-                session.ticks
-            } else {
-                session.verified
+            let (stats, final_counts, matched) = match &mut session.driver {
+                Driver::Local(pair) => (pair.stats(), None, 0),
+                Driver::Live(pair) => {
+                    let counts = pair.finish().inspect_err(|_| {
+                        report(json!({"event":"paired_mismatch","after":pair.matched,"frame":now.frame}));
+                    })?;
+                    (pair.stats(), Some(counts), pair.matched)
+                }
+                Driver::Reference => (Stats::default(), None, 0),
             };
-            let (stats, matched) = match &session.driver {
-                Driver::Local(pair) => (pair.stats(), 0),
-                Driver::Live(pair) if pair.matched == verified => (pair.stats(), pair.matched),
-                Driver::Live(_) => return Err("missing paired worlds"),
-                Driver::Reference => (Stats::default(), 0),
-            };
+            let verified = final_counts.map_or(session.verified, |counts| counts[0].min(counts[1]));
             let mut tail = Vec::new();
             if reference {
                 session.worlds.collect(
@@ -297,7 +297,7 @@ impl Run {
             }
             report(
                 json!({"event":"network_complete","frame":now.frame,"inputs":now.inputs,
-                "verified":verified,"worlds":tail,"states":session.worlds.through,"stats":stats,"matched":matched,"ticks":session.ticks,
+                "verified":verified,"final_counts":final_counts,"worlds":tail,"states":session.worlds.through,"stats":stats,"matched":matched,"ticks":session.ticks,
                 "draws":draws.wrapping_sub(session.draws),"interval_us":interval_us,"elapsed_us":capture_start.duration_since(session.began).as_micros() as u64}),
             );
             end(Ok(()));
@@ -394,11 +394,12 @@ impl Run {
             &mut worlds,
         )?;
         if let Driver::Live(pair) = &mut session.driver
-            && let Err(reason) = pair.compare(plan.frame, worlds.iter().map(checksum)) {
-                report(
-                    json!({"event":"paired_mismatch","after":pair.matched,"through":session.verified,"frame":now.frame}),
-                );
-                return Err(reason);
+            && let Err(reason) = pair.compare(&plan, worlds.iter().map(checksum))
+        {
+            report(
+                json!({"event":"paired_mismatch","after":pair.matched,"through":session.verified,"frame":now.frame}),
+            );
+            return Err(reason);
         }
         session.poll = prior.clone();
         session.poll.advance(plan.next);

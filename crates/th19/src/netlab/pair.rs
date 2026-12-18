@@ -1,10 +1,16 @@
 //! A local, clocked lab cable. Each process runs one GGRS seat. TCP
-//! keeps both virtual clocks together, while GGRS sees only the delayed,
+//! bounds the clock skew, while GGRS sees only the delayed,
 //! lossy packets. Never use a remote process's state as a checkpoint.
 use super::*;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::time::Instant;
+
+// Leave room for both games to pace their own draws. A packet must be
+// queued by its earliest possible delivery tick, including zero jitter.
+pub(crate) const PIPELINE: usize = 4;
+const LATENCY: usize = (BASE_RTT_MS * 60).div_ceil(2000) as usize;
+const _: () = assert!(PIPELINE > 0 && PIPELINE <= LATENCY);
 
 const MAX_BATCH: usize = 16 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -42,27 +48,39 @@ impl Wire {
             .and_then(|_| stream.set_read_timeout(Some(TIMEOUT)))
             .map_err(|_| "local stream setup failed")?;
         let mut wire = Self(stream);
-        let expected = (1u32, !host, token);
-        if wire.exchange(&(1u32, host, token))? != expected {
+        let hello = (2u32, token);
+        if !host {
+            wire.send(&hello)?;
+        }
+        if wire.receive::<(u32, u128)>()? != hello {
             return Err("wrong local session");
+        }
+        if host {
+            wire.send(&hello)?;
         }
         Ok(wire)
     }
 
     fn exchange<T: Serialize + serde::de::DeserializeOwned>(&mut self, value: &T) -> Result<T> {
-        let codec = || {
-            bincode::DefaultOptions::new()
-                .with_limit(MAX_BATCH as u64)
-                .reject_trailing_bytes()
-        };
-        let bytes = codec()
+        self.send(value)?;
+        self.receive()
+    }
+
+    fn send(&mut self, value: &impl Serialize) -> Result<()> {
+        let bytes = bincode::DefaultOptions::new()
+            .with_limit(MAX_BATCH as u64)
             .serialize(value)
             .map_err(|_| "oversized local batch")?;
-        let mut header = [0; 2];
         self.0
             .write_all(&(bytes.len() as u16).to_le_bytes())
             .and_then(|_| self.0.write_all(&bytes))
-            .and_then(|_| self.0.read_exact(&mut header))
+            .map_err(|_| "local peer stopped")
+    }
+
+    fn receive<T: serde::de::DeserializeOwned>(&mut self) -> Result<T> {
+        let mut header = [0; 2];
+        self.0
+            .read_exact(&mut header)
             .map_err(|_| "local peer stopped")?;
         let len = u16::from_le_bytes(header) as usize;
         if len == 0 || len > MAX_BATCH {
@@ -72,7 +90,9 @@ impl Wire {
         self.0
             .read_exact(&mut incoming)
             .map_err(|_| "incomplete local batch")?;
-        codec()
+        bincode::DefaultOptions::new()
+            .with_limit(MAX_BATCH as u64)
+            .reject_trailing_bytes()
             .deserialize(&incoming)
             .map_err(|_| "invalid local batch")
     }
@@ -103,6 +123,7 @@ struct Batch {
     confirmed: usize,
     depth: usize,
     outgoing: Vec<Packet>,
+    worlds: Vec<[u8; 32]>,
 }
 
 pub(crate) struct Pair {
@@ -111,9 +132,10 @@ pub(crate) struct Pair {
     peer: Rollback<Timeline, usize>,
     link: Rc<RefCell<Link>>,
     pub delay: usize,
-    pub verified: usize,
+    remote_confirmed: usize,
+    remote_depth: usize,
     pub matched: usize,
-    hashes: Vec<[u8; 32]>,
+    hashes: [Vec<[u8; 32]>; 2],
 }
 
 impl Pair {
@@ -138,18 +160,19 @@ impl Pair {
             peer,
             link,
             delay: delay.into(),
-            verified: 0,
+            remote_confirmed: 0,
+            remote_depth: 0,
             matched: 0,
-            hashes: Vec::new(),
+            hashes: Default::default(),
         };
         for _ in 0..32 {
             let ready = session
                 .peer
                 .poll_synchronization()
                 .map_err(|_| "paired synchronization failed")?;
-            let remote = session.batch(ready, 0)?;
-            if ready && remote.ready {
-                session.link.borrow_mut().latency = (BASE_RTT_MS * 60).div_ceil(2000) as usize;
+            session.send(ready, 0, Vec::new())?;
+            if session.receive(0)? && ready {
+                session.link.borrow_mut().latency = LATENCY;
                 session.link.borrow_mut().stats = Stats::default();
                 return Ok(session);
             }
@@ -157,34 +180,55 @@ impl Pair {
         Err("paired synchronization timed out")
     }
 
-    fn batch(&mut self, ready: bool, depth: usize) -> Result<Batch> {
+    fn send(&mut self, ready: bool, depth: usize, worlds: Vec<[u8; 32]>) -> Result<()> {
         let mut link = self.link.borrow_mut();
-        let frame = link.clock;
-        let out = Batch {
-            frame,
+        if link.failed {
+            return Err("invalid paired packet");
+        }
+        self.wire.send(&Batch {
+            frame: link.clock,
             ready,
             depth,
             confirmed: self.peer.game().confirmed,
             outgoing: std::mem::take(&mut link.inbox[1 - self.seat]),
-        };
-        let mut other = self.wire.exchange(&out)?;
-        if link.failed
-            || other.frame != frame
+            worlds,
+        })
+    }
+
+    fn receive(&mut self, frame: usize) -> Result<bool> {
+        let mut link = self.link.borrow_mut();
+        let mut other: Batch = self.wire.receive()?;
+        let remote = 1 - self.seat;
+        if other.frame != frame
+            || (link.latency != 0 && !other.ready)
             || other.depth > 8
             || other.depth > frame
+            || other.confirmed < self.remote_confirmed
             || other.confirmed > frame + 1
-            || other.outgoing.iter().any(|p| {
-                p.sent != frame || Some(p.due) != delivery(1 - self.seat, frame, link.latency)
-            })
+            || other.worlds.len() + self.hashes[remote].len() != other.confirmed.min(frame)
+            || other
+                .outgoing
+                .iter()
+                .any(|p| p.sent != frame || Some(p.due) != delivery(remote, frame, link.latency))
         {
-            return Err("wrong paired packet clock");
+            return Err("wrong paired packet clock or world count");
         }
+        self.remote_confirmed = other.confirmed;
+        self.remote_depth = other.depth;
+        self.hashes[remote].append(&mut other.worlds);
         link.inbox[self.seat].append(&mut other.outgoing);
-        Ok(other)
+        Ok(other.ready)
     }
 
     pub fn advance(&mut self) -> Result<Plan> {
         let frame = self.link.borrow().clock;
+        if frame >= GAME_TICKS + 18 {
+            return Err("paired input limit exceeded");
+        }
+        if let Some(due) = frame.checked_sub(PIPELINE) {
+            self.receive(due)?;
+        }
+        let previous = self.peer.game().confirmed;
         let tick = self
             .peer
             .tick(from_native(controls(frame)[self.seat]))
@@ -201,19 +245,16 @@ impl Pair {
             return Err("nonconsecutive paired session");
         }
         let depth = usize::from(rewound);
-        let remote = self.batch(true, depth)?;
-        self.link.borrow_mut().clock += 1;
         let game = self.peer.game();
         let mut depths = [depth; 2];
         let mut confirmed = [game.confirmed; 2];
-        depths[1 - self.seat] = remote.depth;
-        confirmed[1 - self.seat] = remote.confirmed;
-        for i in self.verified..game.confirmed {
+        depths[1 - self.seat] = self.remote_depth;
+        confirmed[1 - self.seat] = self.remote_confirmed;
+        for i in previous..game.confirmed {
             if game.words[i] != i.checked_sub(self.delay).map(controls).unwrap_or_default() {
                 return Err("paired confirmation differs from script");
             }
         }
-        self.verified = confirmed[0].min(confirmed[1]);
         Ok(Plan {
             frame,
             depths,
@@ -229,24 +270,45 @@ impl Pair {
 
     // Counts differ in the two directions. Retain the faster seat's
     // fingerprints until that prefix is final and playable on both sides.
-    pub fn compare(&mut self, frame: usize, fresh: impl Iterator<Item = [u8; 32]>) -> Result<()> {
-        self.hashes.extend(fresh);
-        let through = self.verified.min(frame);
-        if through < self.matched
-            || through > self.hashes.len()
-            || self.hashes.len() > GAME_TICKS + 18
+    pub fn compare(&mut self, plan: &Plan, fresh: impl Iterator<Item = [u8; 32]>) -> Result<()> {
+        let worlds: Vec<_> = fresh.collect();
+        if plan.frame != self.link.borrow().clock
+            || self.hashes[self.seat].len() + worlds.len()
+                != self.peer.game().confirmed.min(plan.frame)
         {
             return Err("missing paired confirmation");
         }
-        if through > self.matched {
-            let batch = (self.matched, self.hashes[self.matched..through].to_vec());
-            let remote = self.wire.exchange(&batch)?;
-            if remote != batch {
+        self.hashes[self.seat].extend_from_slice(&worlds);
+        self.send(true, plan.redo.len(), worlds)?;
+        self.link.borrow_mut().clock += 1;
+        self.check_worlds()
+    }
+
+    fn check_worlds(&mut self) -> Result<()> {
+        while self.matched < self.hashes[0].len().min(self.hashes[1].len()) {
+            if self.hashes[0][self.matched] != self.hashes[1][self.matched] {
                 return Err("paired native world diverged");
             }
-            self.matched = through;
+            self.matched += 1;
         }
         Ok(())
+    }
+
+    pub fn finish(&mut self) -> Result<[usize; 2]> {
+        let end = self.link.borrow().clock;
+        if end != GAME_TICKS + 18 {
+            return Err("incomplete paired session");
+        }
+        for frame in end - PIPELINE..end {
+            self.receive(frame)?;
+        }
+        self.check_worlds()?;
+        let mut counts = [self.remote_confirmed; 2];
+        counts[self.seat] = self.peer.game().confirmed;
+        if self.matched != counts[0].min(counts[1]) || self.wire.exchange(&counts)? != counts {
+            return Err("missing paired worlds");
+        }
+        Ok(counts)
     }
 }
 
@@ -267,7 +329,7 @@ mod tests {
             let end = plan.confirmed[id].min(n);
             assert_eq!(plan.next[id], on_time(n, 1).next[id]);
             pair.compare(
-                n,
+                &plan,
                 (count..end).map(|i| {
                     let change = u8::from(corrupt && id == 1 && i == 42);
                     [(i as u8).wrapping_add(change); 32]
@@ -275,7 +337,8 @@ mod tests {
             )?;
             count = end;
         }
-        assert_eq!(pair.verified, pair.matched);
+        let counts = pair.finish()?;
+        assert_eq!(counts[0].min(counts[1]), pair.matched);
         Ok((pair.matched, pair.stats()))
     }
 
@@ -286,9 +349,17 @@ mod tests {
             let port = listener.local_addr().unwrap().port();
             let host = std::thread::spawn(move || play(Some(listener), port, corrupt));
             let guest = play(None, port, corrupt);
-            for result in [host.join().unwrap(), guest] {
+            let results = [host.join().unwrap(), guest];
+            if corrupt {
+                assert!(
+                    results
+                        .iter()
+                        .any(|r| matches!(r, Err("paired native world diverged")))
+                );
+            }
+            for result in results {
                 if corrupt {
-                    assert_eq!(result.unwrap_err(), "paired native world diverged");
+                    assert!(result.is_err());
                 } else {
                     let (frames, stats) = result.unwrap();
                     assert!(

@@ -7,9 +7,11 @@ param(
     [string]$Game = "$Steam\steamapps\common\th19",
     [switch]$Navigate,
     [switch]$SinglePass,
+    [switch]$WithReference,
     [switch]$Fire
 )
 $ErrorActionPreference = 'Stop'
+if ($WithReference -and $Mode -ne 'pair') { throw 'Use -WithReference with -Mode pair' }
 if ($Mode -eq 'pair') { $Navigate = $true }
 if ($RoundSeed -and (!$Navigate -or $Mode -notin 'host','guest','reference')) { throw 'Round seeds require automated network navigation' }
 if ($Mode -eq 'reference' -and !$RoundSeed) { throw 'Reference requires a round seed' }
@@ -65,7 +67,15 @@ try {
     Set-Content -LiteralPath "$mods\prism-lab.txt" -Encoding Ascii -Value $marker
     [IO.File]::Copy($Loader, $proxy)
     Start-Process -FilePath "$Steam\steam.exe" -ArgumentList '-applaunch','2400340' -WindowStyle Hidden
-    Start-Sleep -Seconds 8
+    if ($auto) {
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            Start-Sleep -Milliseconds 100
+            $startup = Get-Item -LiteralPath $logPath -ErrorAction SilentlyContinue
+        } until (($startup -and $startup.Length) -or $timer.Elapsed.TotalSeconds -ge 20)
+    } else {
+        Start-Sleep -Seconds 8
+    }
     $process = Get-Process th19
     $session = Get-Content -LiteralPath $logPath -TotalCount 1 | ConvertFrom-Json
     if ($process.Path -ne $exe -or $session.event -ne 'offline_lab_loaded' -or $session.pid -ne $process.Id) {
@@ -121,7 +131,17 @@ if ($Mode -in 'late','stream') {
     if ($guest.ExitCode -ne 0 -or (Get-Content -LiteralPath $guestLog -TotalCount 1 | ConvertFrom-Json).pid -ne $guest.Id) {
         throw 'Unexpected guest process or guest failure'
     }
-    & "$PSScriptRoot\verify-sync.ps1" -HostLog $logPath -GuestLog $guestLog -SinglePass:$SinglePass
+    $verify = @{ HostLog=$logPath; GuestLog=$guestLog; SinglePass=$SinglePass; RequirePair=$true }
+    $pair = & "$PSScriptRoot\verify-sync.ps1" @verify
+    if ($WithReference) {
+        $comparison = & $PSCommandPath -Loader $Loader -Steam $Steam -Game $Game -Mode reference -RoundSeed $pair.Seed -Navigate
+        $reference = $comparison[-1]
+        if ($reference.Seat -ne 'reference') { throw 'Missing on-time run' }
+        Write-Output $reference.Log
+        & "$PSScriptRoot\verify-sync.ps1" @verify -ReferenceLog $reference.Log
+    } else {
+        $pair
+    }
 } elseif ($Mode -in 'host','guest','reference') {
     & "$PSScriptRoot\verify-network.ps1" -Log $logPath -Mode $Mode -SinglePass:$SinglePass
 } elseif ($Mode -eq 'order') {
