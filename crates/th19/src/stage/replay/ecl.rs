@@ -130,7 +130,11 @@ mod tests {
         assert_eq!(word(&first, ptr.addr() + 8), Some(123));
         let mut detached = first.clone();
         let pages = &mut detached.regions.get_mut(&enemy).unwrap().pages;
-        put(Arc::make_mut(&mut pages[HEAD / PAGE]), (HEAD + 4) % PAGE, 0);
+        put(
+            SharedPage::make_mut(&mut pages[HEAD / PAGE]),
+            (HEAD + 4) % PAGE,
+            0,
+        );
         assert!(validate(&detached, &first).is_err());
         put(&mut link, 4, node.addr());
         assert!(snapshot(&link, &context, &live).is_err());

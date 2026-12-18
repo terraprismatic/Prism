@@ -5,9 +5,11 @@ param(
     [string]$Steam = "${env:ProgramFiles(x86)}\Steam",
     [string]$Game = "$Steam\steamapps\common\th19",
     [switch]$Navigate,
+    [switch]$SinglePass,
     [switch]$Fire
 )
 $ErrorActionPreference = 'Stop'
+if ($SinglePass -and $Mode -notin 'host','guest') { throw 'Use -SinglePass only with host or guest' }
 if ($Fire -and $Mode -in 'host','guest') { throw 'The network lab scripts both players. Omit -Fire.' }
 if ($Fire -and !$Navigate) { throw 'Use -Navigate with -Fire' }
 $repo = Split-Path -Parent $PSScriptRoot
@@ -41,7 +43,9 @@ New-Item -ItemType Directory -Path $mods | Out-Null
 try {
     [IO.File]::Copy($lab, $plugin)
     $auto = $Navigate -and $Mode -in 'host','guest'
-    $marker = if ($auto) { "offline-$Mode-auto" } else { "offline-$Mode" }
+    $marker = "offline-$Mode"
+    if ($SinglePass) { $marker += '-single' }
+    if ($auto) { $marker += '-auto' }
     Set-Content -LiteralPath "$mods\prism-lab.txt" -Encoding Ascii -Value $marker
     [IO.File]::Copy($Loader, $proxy)
     Start-Process -FilePath "$Steam\steam.exe" -ArgumentList '-applaunch','2400340' -WindowStyle Hidden
@@ -81,7 +85,7 @@ if ($Mode -in 'late','stream') {
     $rows | Measure-Object -Property Depth,Spawns,Removed,DifferentBirthTicks,DifferentEnemyTicks,
         DifferentCombatTicks,Cancelled,LiveDraws,CorrectionUs,ThroughReplayUs -Sum -Minimum -Maximum | Format-Table Property,Count,Sum,Minimum,Maximum
 } elseif ($Mode -in 'host','guest') {
-    & "$PSScriptRoot\verify-network.ps1" -Log $logPath -Mode $Mode
+    & "$PSScriptRoot\verify-network.ps1" -Log $logPath -Mode $Mode -SinglePass:$SinglePass
 } elseif ($Mode -eq 'order') {
     & "$PSScriptRoot\verify-order.ps1" -Log $logPath
 } else {

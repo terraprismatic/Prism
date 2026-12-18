@@ -3,6 +3,7 @@
 //! on a shared heap page, a sprite subrange or another allocator's memory.
 use super::*;
 use std::cell::RefCell;
+use std::sync::Arc;
 
 const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE: u32 = 0x2000;

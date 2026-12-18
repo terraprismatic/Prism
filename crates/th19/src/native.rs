@@ -424,7 +424,7 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
         return std::ptr::null_mut();
     };
     #[cfg(feature = "offline-lab")]
-    if lab::MODE.get().is_some_and(|m| m.seat().is_some())
+    if lab::MODE.get().is_some_and(|m| m.network().is_some())
         && crate::stage::watch::supported(size)
         && let Some(registry) = TRACKED.get()
         && let Ok(mut live) = registry.lock()

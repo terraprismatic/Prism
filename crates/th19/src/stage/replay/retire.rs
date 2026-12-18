@@ -520,7 +520,7 @@ mod tests {
         for (actor, offset) in [(e, ENEMY_NODE + 8), (a, 0x6858), (e, 0x68dc), (c, 0x68e0)] {
             let mut bad = valid.clone();
             let pages = &mut bad.regions.get_mut(&actor).unwrap().pages;
-            Arc::make_mut(&mut pages[offset / PAGE])[offset % PAGE] ^= 1;
+            SharedPage::make_mut(&mut pages[offset / PAGE])[offset % PAGE] ^= 1;
             assert!(step(&bad).is_err());
         }
         predicted.actors = step(&valid).unwrap();

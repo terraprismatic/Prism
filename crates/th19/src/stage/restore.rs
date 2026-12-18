@@ -149,7 +149,7 @@ impl StageImage {
                     .zip(&previous.pages)
                     .zip(&region.pages)
                 {
-                    if !Arc::ptr_eq(old, new) {
+                    if !SharedPage::ptr_eq(old, new) {
                         bytes.copy_from_slice(new);
                         changes.bytes += new.len();
                     }

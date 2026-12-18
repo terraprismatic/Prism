@@ -165,7 +165,7 @@ struct Correction {
 
 pub(super) enum Inputs<'a> {
     Pulse(&'a [Combat]),
-    Link(&'a [[u32; 2]]),
+    Link { words: &'a [[u32; 2]], audit: bool },
 }
 
 impl Run {
@@ -351,8 +351,8 @@ impl Run {
             .map(|s| s.round.inputs)
             .collect();
         let pulse;
-        let (inputs, check) = match source {
-            Inputs::Link(inputs) => (inputs, None),
+        let (inputs, check, repeat) = match source {
+            Inputs::Link { words, audit } => (words, None, audit),
             Inputs::Pulse(combat) => {
                 let packet = self.late.pending.take().ok_or("missing late packet")?;
                 if packet.start != self.history.checkpoint(packet.depth)?.round
@@ -369,7 +369,7 @@ impl Run {
                     .iter()
                     .map(|w| [w[0], packet.remote])
                     .collect::<Vec<_>>();
-                (pulse.as_slice(), Some((packet, combat)))
+                (pulse.as_slice(), Some((packet, combat)), true)
             }
         };
         if inputs.is_empty() || inputs.len() != predicted.len() {
@@ -444,14 +444,18 @@ impl Run {
         check_links(memory, present, true, true)?;
         drop(live);
         let validated_us = capture_start.elapsed().as_micros() as u64;
-        let (repeated, _, _) =
-            self.late_pass(memory, base, registry, inputs, &mut buffer, &mut branch)?;
-        let (diff, draw, visibility) = differences(memory, &audit, &mut buffer)?;
-        if corrected != repeated || !diff.is_empty() || draw != 0 || visibility != 0 {
-            report(
-                json!({"event":"late_mismatch","differences":diff,"draw":draw,"visibility":visibility}),
-            );
-            return Err("late correction was not repeatable");
+        // Only the explicit single-pass network benchmark can omit
+        // the independent repeat. All adoption guards still run.
+        if repeat {
+            let (repeated, _, _) =
+                self.late_pass(memory, base, registry, inputs, &mut buffer, &mut branch)?;
+            let (diff, draw, visibility) = differences(memory, &audit, &mut buffer)?;
+            if corrected != repeated || !diff.is_empty() || draw != 0 || visibility != 0 {
+                report(
+                    json!({"event":"late_mismatch","differences":diff,"draw":draw,"visibility":visibility}),
+                );
+                return Err("late correction was not repeatable");
+            }
         }
         let live = registry.lock().map_err(|_| "registry unavailable")?;
         if live.sequence() != branch.generation
@@ -465,7 +469,9 @@ impl Run {
         if branch.retain {
             // Replace the whole speculative suffix. Retirements needed by
             // the new suffix must survive into the next live dispatch.
-            self.history.frames = branch.frames;
+            for expired in std::mem::replace(&mut self.history.frames, branch.frames) {
+                pages::discard(expired);
+            }
             self.history.scratch = buffer;
             self.births = std::iter::once(Vec::new()).chain(branch.births).collect();
             let mut live = registry.lock().map_err(|_| "registry unavailable")?;
@@ -479,7 +485,8 @@ impl Run {
             drop(live);
             report(json!({"event":"network_corrected","frame":corrected.frame,
                 "predicted":predicted,"applied":inputs,"discarded":discarded,
-                "combat":branch.combat,"matched_bytes":audit.bytes,
+                "combat":branch.combat,"checkpoint_bytes":audit.bytes,
+                "matched_bytes":if repeat { audit.bytes } else { 0 },
                 "tick_us":tick_us,"stage_us":branch.stage_us,"validated_us":validated_us,
                 "restore_us":restore_us,"update_us":update_us,"capture_through_replay_us":first_pass_us,
                 "predicted_x":predicted_x,"x":corrected_x}));

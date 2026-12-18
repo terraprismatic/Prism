@@ -82,7 +82,7 @@ pub(super) fn capture(
                     if !reader.read(address + i * PAGE, bytes) {
                         return Err("animation page outside manager");
                     }
-                    *page = Arc::from(&*bytes);
+                    *page = pages::copy(bytes);
                     stage.fresh_bytes += bytes.len();
                 }
             }
@@ -810,13 +810,13 @@ mod tests {
         let mut branch = memory.clone();
         let head = branch.regions.get_mut(&(manager + FREE)).unwrap();
         put(
-            Arc::make_mut(&mut head.pages[0]),
+            SharedPage::make_mut(&mut head.pages[0]),
             4,
             pool + (first - 1 + RESERVE - VALIDATE_FREE) * STRIDE + 0x634,
         );
         validate(&branch, manager, &stage).unwrap();
         let block = branch.regions.get_mut(&(pool + middle * STRIDE)).unwrap();
-        put(Arc::make_mut(&mut block.pages[0]), 0x570, 0);
+        put(SharedPage::make_mut(&mut block.pages[0]), 0x570, 0);
         assert!(validate(&branch, manager, &stage).is_err());
         stage.regions.remove(&(pool + middle * STRIDE));
         assert!(!stage.same_roots(&next));

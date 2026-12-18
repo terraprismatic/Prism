@@ -4,6 +4,12 @@ use super::*;
 use crate::input::InputBlock;
 use crate::netlab::{BASE_RTT_MS, GAME_TICKS, Match};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Settings {
+    pub seat: usize,
+    pub audit: bool,
+}
+
 struct Pending {
     prior: Poll,
     words: [u32; 2],
@@ -55,6 +61,7 @@ pub(super) struct Session {
     poll: Poll,
     ticks: usize,
     began: Instant,
+    last: Instant,
 }
 
 impl Run {
@@ -63,9 +70,10 @@ impl Run {
         memory: &impl GameMemory,
         base: usize,
         registry: &Mutex<Allocations>,
-        seat: usize,
+        settings: Settings,
         capture_start: Instant,
     ) -> Result<()> {
+        let Settings { seat, audit } = settings;
         let present = self.history.checkpoint(0)?;
         let now = present.round;
         let draws = crate::native::draw_count();
@@ -79,7 +87,7 @@ impl Run {
             let peers = Match::new(BASE_RTT_MS)?;
             report(
                 json!({"event":"network_start","frame":now.frame,"seat":seat,"base_rtt_ms":BASE_RTT_MS,
-                "delay":peers.delay,"ticks":GAME_TICKS}),
+                "delay":peers.delay,"ticks":GAME_TICKS,"single_pass":!audit}),
             );
             self.network = Some(Session {
                 peers,
@@ -87,7 +95,8 @@ impl Run {
                 draws,
                 poll: current.clone(),
                 ticks: 0,
-                began: Instant::now(),
+                began: capture_start,
+                last: capture_start,
             });
         }
         let session = self.network.as_mut().ok_or("no network lab")?;
@@ -98,6 +107,10 @@ impl Run {
         {
             return Err("network input clocks or live handoff diverged");
         }
+        // Include normal gameplay, display and frame pacing between
+        // consecutive entries. The last interval ends at network_complete.
+        let interval_us = capture_start.duration_since(session.last).as_micros() as u64;
+        session.last = capture_start;
         if session.ticks >= GAME_TICKS + 18 {
             if session.peers.verified < GAME_TICKS + session.peers.delay || now.inputs != [0; 2] {
                 return Err("network tail did not confirm");
@@ -105,7 +118,7 @@ impl Run {
             report(
                 json!({"event":"network_complete","frame":now.frame,"inputs":now.inputs,
                 "verified":session.peers.verified,"stats":session.peers.stats(),"ticks":session.ticks,
-                "draws":draws.wrapping_sub(session.draws),"elapsed_us":session.began.elapsed().as_micros() as u64}),
+                "draws":draws.wrapping_sub(session.draws),"interval_us":interval_us,"elapsed_us":capture_start.duration_since(session.began).as_micros() as u64}),
             );
             end(Ok(()));
         }
@@ -122,7 +135,7 @@ impl Run {
             // Discard only the confirmed prefix preceding this correction.
             // GGRS never asks for a previously confirmed input again.
             while self.history.frames.len() > depth + 1 {
-                self.history.frames.pop_front();
+                pages::discard(self.history.frames.pop_front().unwrap());
                 self.births.pop_front();
             }
             let mut live = registry.lock().map_err(|_| "registry unavailable")?;
@@ -164,7 +177,10 @@ impl Run {
                 base,
                 registry,
                 capture_start,
-                late::Inputs::Link(&plan.redo),
+                late::Inputs::Link {
+                    words: &plan.redo,
+                    audit,
+                },
             )?;
         }
         let state = self.history.checkpoint(0)?;
@@ -181,7 +197,7 @@ impl Run {
         report(
             json!({"event":"network_tick","frame":now.frame,"index":plan.frame,"confirmed":plan.confirmed,
             "depths":plan.depths,"next":plan.next,"live":now.inputs,"draws":draws.wrapping_sub(session.draws),
-            "total_us":capture_start.elapsed().as_micros() as u64}),
+            "interval_us":interval_us,"total_us":capture_start.elapsed().as_micros() as u64}),
         );
         Ok(())
     }

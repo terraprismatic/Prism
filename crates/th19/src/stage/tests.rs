@@ -30,8 +30,8 @@ fn in_process_trial_checks_ownership_and_puts_back_present_bytes() {
                     kind,
                     len: PAGE + 3,
                     pages: vec![
-                        Arc::from(vec![frame as u8; PAGE]),
-                        Arc::from(vec![frame as u8; 3]),
+                        SharedPage::from(vec![frame as u8; PAGE]),
+                        SharedPage::from(vec![frame as u8; 3]),
                     ],
                 },
             );

@@ -77,6 +77,7 @@ For a local development test use [th19loader at db097d8](https://github.com/prog
 | `offline-stream` | Apply 36 corrections. Queue the next input as soon as three live updates and a draw confirm the previous correction. |
 | `offline-host` | Play the host view of a local GGRS pair under simulated latency. Both players are scripted. |
 | `offline-guest` | Play the guest view in a separate local match with the same input schedule. |
+| `offline-host-single` or `offline-guest-single` | Measure native correction cost and game cadence without the diagnostic repeat. |
 | `offline-waves` | Run the same loop with at least one original enemy spawn in every correction. Fire as P1 to increase activity. |
 | `offline-pressure` | Require births in all 12 windows. Predict left and fire for idle P2 and allocate enemies independently. Fire as P1. |
 | `offline-order` | Observe 1,200 consecutive updates without rewinding. Hold P1 fire and leave P2 idle, or leave both idle for a control. |
@@ -114,24 +115,33 @@ Run the same experiment inside a clean, 640x480 windowed Steam v1.10c installati
 ./scripts/run-lab.ps1 -Loader C:\path\to\d3d9.dll -Mode host -Navigate
 ./scripts/run-lab.ps1 -Loader C:\path\to\d3d9.dll -Mode guest -Navigate
 ./scripts/verify-network.ps1 -Log path/to/prism-lab.jsonl -Mode host
+./scripts/run-lab.ps1 -Loader C:\path\to\d3d9.dll -Mode host -Navigate -SinglePass
+./scripts/run-lab.ps1 -Loader C:\path\to\d3d9.dll -Mode guest -Navigate -SinglePass
+./scripts/verify-network.ps1 -Log path/to/single-pass/prism-lab.jsonl -Mode guest -SinglePass
 ```
 
 For these modes, `-Navigate` selects the `-auto` marker and pulses the game's own menu inputs on recognized screens. It chooses local Human vs Human, Lunatic and the default characters. Omit it to navigate manually. Leave both players idle. The test starts at round frame 420 and scripts both players for 300 ticks followed by 18 neutral ticks. The base RTT is 166 ms, giving one frame of input delay and five to eight ticks of packet travel each way. This is a virtual clock. Actual diagnostic time is longer.
 
 The selected seat supplies both players' predicted inputs to the live device poll. An arriving correction rewinds to the first wrong prediction and reruns the native tasks with the updated input pair for each tick. The lab replaces every checkpoint in that interval, including any still-unconfirmed frames. A subsequent correction can rewind into that replacement history. The second pass checks each corrected stage against the first, including input clocks, enemy and effect lifetimes, combat state and RNG. The next live dispatch must advance from the adopted input state. A gap, failed capture or lost round ends the test. The verifier reconstructs the edited timeline, checks that confirmed inputs never change and independently validates the button sequence.
 
-The initial checkpoint reserves another 1,024 free sprite slots so growth during a correction has saved backing storage. The lab compares each 4 KiB projectile page with its previous copy while the registry holds the exact native allocation. It copies only changed pages. The terminal audit still rereads the entire captured stage independently.
+### Frame pacing and verification
 
-Two separate stock Steam v1.10c Lunatic runs on the development machine produced the following results. Each had 318 draws, 311 inputs confirmed on both peers and a neutral tail. Counts at depths 4-7 are listed in order.
+The host and guest labs reserve another 1,024 free sprite slots when the session starts. They allocate the four fixed projectile managers on dedicated Windows write-watch mappings. Both the usual release and the two sized delete paths recognize these mappings. Each watch belongs to a specific checkpoint, since two branches can have different states for the same frame number. After a verified restore Prism resets the watches against the restored checkpoint. It checks every written 4 KiB page against the previous image and copies changed bytes, including partial final pages. Sprite blocks use a separate comparison against the locked animation allocation. Expired checkpoints contribute up to 16 MiB of private pages for reuse. A page still shared with a retained checkpoint cannot be overwritten.
 
-| Native view | Corrections at 4 / 5 / 6 / 7 | Overlapping windows | Replayed updates | Median capture through first replay | Diagnostic updates/s |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Host | 14 / 23 / 8 / 16 | 23 | 331 | 30.28 ms | 39.15 |
-| Guest | 7 / 6 / 7 / 3 | 0 | 121 | 30.41 ms | 50.42 |
+The default audit repeats the native simulation, compares every intermediate checkpoint independently of the dirty page lists and rereads the entire final state. Use this to check determinism after changes. For timing, `-SinglePass` skips the diagnostic repeat and its final comparison. It keeps the ownership, input, preflight, restore, schedule, draw and lifetime checks, full intermediate checkpoints and live handoff. It logs zero bytes matched by a second pass. The verifier requires the same switch to accept that log.
 
-The timing column covers the current capture, packet processing, preflight, restore and first pass including intermediate checkpoints. It excludes the diagnostic repeat, terminal audit, cleanup, live update and render. Diagnostic updates per second includes the whole test loop. Even the first pass alone exceeded a 16.67 ms frame budget in both runs.
+On the development machine, four separate stock Steam v1.10c Lunatic runs each completed 318 live updates and 318 draws with 311 inputs confirmed by both peers, including the whole scripted portion. The host corrected 14 / 23 / 8 / 16 times at depths 4 / 5 / 6 / 7, including 23 overlapping windows and 331 replayed updates. The guest corrected 7 / 6 / 7 / 3 times with 121 replayed updates.
 
-The other peer simulates the input history only. Separate launches do not share a round seed or compare native world states. These runs exercise short in-round corrections. Full rounds, performance at 60 FPS, independent game synchronization, sounds, modded builds and recovery across menus or round changes remain unverified.
+| Single-pass run | Correction median | Correction max | Corrections over 16.67 ms | Frame p95 | Longest frame | Draws/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Host | 9.56 ms | 14.00 ms | 0 / 61 | 16.67 ms | 17.21 ms | 60.00 |
+| Guest | 10.42 ms | 18.29 ms | 2 / 23 | 16.67 ms | 19.67 ms | 60.00 |
+
+Correction time covers the live checkpoint, packet processing, rewind, resimulation, replacement history and preparation for the next input poll. It ends before the tick log, normal game update and render. Frame intervals are measured between consecutive entries into the live checkpoint routine, including normal gameplay, drawing and pacing. The verifier checks the intervals against elapsed time. Draws/s counts calls to the game's draw dispatcher. This measurement cannot establish when a frame reaches the monitor.
+
+Both full audits matched every replayed update. With the additional work they averaged 51.85 and 56.62 draws/s for host and guest. Median time from capture through the first simulation pass fell from 30.28 and 30.41 ms in the earlier tests to 8.71 and 9.27 ms in these audits. The first-pass measurement excludes the second pass and adoption. Game seeds and object populations vary between launches.
+
+The other peer simulates input history only. Separate launches do not share a round seed or compare native world states. The timing trials lasted about 5.3 seconds each. Sustained play through full rounds, independent game synchronization, audio, modded builds and recovery across menus or round changes remain unverified.
 
 ### Committing late inputs to a live match
 

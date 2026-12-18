@@ -2,7 +2,13 @@
 //! within a single round. They are never accepted from a file or the network.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
+// The x86 lab keeps all stage data on the dispatch thread. Cloning
+// thousands of shared projectile pages per frame needs no atomic updates.
+// Normal builds can hand captured windows to other threads for auditing.
+#[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+type SharedPage = std::rc::Rc<[u8]>;
+#[cfg(not(all(feature = "offline-lab", windows, target_arch = "x86")))]
+type SharedPage = std::sync::Arc<[u8]>;
 use std::time::Instant;
 
 #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
@@ -108,7 +114,7 @@ impl Kind {
 struct Region {
     kind: Kind,
     len: usize,
-    pages: Vec<Arc<[u8]>>,
+    pages: Vec<SharedPage>,
 }
 
 #[derive(Clone)]
@@ -116,7 +122,7 @@ pub struct Stage {
     // A cloned checkpoint shares this identity. A different branch can
     // have the same frame number and entirely different pool contents.
     #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
-    watch_id: Arc<()>,
+    watch_id: std::sync::Arc<()>,
     round: Round,
     regions: BTreeMap<usize, Region>,
     pub bullets: [usize; 2],
@@ -149,7 +155,7 @@ impl Stage {
     fn empty(round: Round) -> Self {
         Self {
             #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
-            watch_id: Arc::new(()),
+            watch_id: std::sync::Arc::new(()),
             round,
             regions: BTreeMap::new(),
             bullets: [0; 2],
@@ -200,7 +206,11 @@ impl Stage {
                     return old.pages[i].clone();
                 }
                 self.fresh_bytes += page.len();
-                Arc::from(page)
+                #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+                if page.len() == PAGE {
+                    return replay::pages::copy(page);
+                }
+                SharedPage::from(page)
             })
             .collect();
         self.bytes += bytes.len();

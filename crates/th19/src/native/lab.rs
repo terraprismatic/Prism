@@ -96,6 +96,12 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         return false;
     };
     use crate::stage::replay::Mode;
+    let network = |seat, audit| {
+        Some(Mode::Network(crate::stage::replay::network::Settings {
+            seat,
+            audit,
+        }))
+    };
     let selected = match mode.trim() {
         "offline-versus" => None,
         "offline-replay" => Some(Mode::Stable),
@@ -108,8 +114,10 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         "offline-loop" => Some(Mode::Loop),
         "offline-late" => Some(Mode::Late),
         "offline-stream" => Some(Mode::Stream),
-        "offline-host" | "offline-host-auto" => Some(Mode::Host),
-        "offline-guest" | "offline-guest-auto" => Some(Mode::Guest),
+        "offline-host" | "offline-host-auto" => network(0, true),
+        "offline-guest" | "offline-guest-auto" => network(1, true),
+        "offline-host-single" | "offline-host-single-auto" => network(0, false),
+        "offline-guest-single" | "offline-guest-single-auto" => network(1, false),
         "offline-waves" => Some(Mode::Waves),
         "offline-pressure" => Some(Mode::Pressure),
         "offline-order" => Some(Mode::Order),
@@ -144,7 +152,7 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         (layout::ALLOCATE, prism_allocate as *const ()),
         (layout::FREE, prism_free as *const ()),
     ];
-    if selected.is_some_and(|m| m.seat().is_some()) {
+    if selected.is_some_and(|m| m.network().is_some()) {
         // Managers 37 and 38 also have scalar deleting destructors
         // calling sized delete. Its verified thunk forwards just the
         // first argument to the same cdecl free as the normal wrapper.

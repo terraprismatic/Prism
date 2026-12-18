@@ -13,6 +13,7 @@ mod ecl;
 mod late;
 mod loop_test;
 pub(crate) mod network;
+pub(super) mod pages;
 pub(crate) mod retire;
 mod sequence;
 pub(crate) mod spawns;
@@ -132,8 +133,7 @@ pub(crate) enum Mode {
     Pressure,
     Late,
     Stream,
-    Host,
-    Guest,
+    Network(network::Settings),
     Order,
     Sequence,
     Remote,
@@ -142,16 +142,15 @@ pub(crate) enum Mode {
 }
 
 impl Mode {
-    pub(crate) fn seat(self) -> Option<usize> {
+    pub(crate) fn network(self) -> Option<network::Settings> {
         match self {
-            Self::Host => Some(0),
-            Self::Guest => Some(1),
+            Self::Network(settings) => Some(settings),
             _ => None,
         }
     }
 
     pub(crate) fn is_late(self) -> bool {
-        self.seat().is_some() || matches!(self, Self::Late | Self::Stream)
+        self.network().is_some() || matches!(self, Self::Late | Self::Stream)
     }
 
     pub(crate) fn repeats(self) -> bool {
@@ -173,8 +172,7 @@ impl Mode {
                 | Self::Pressure
                 | Self::Late
                 | Self::Stream
-                | Self::Host
-                | Self::Guest
+                | Self::Network(_)
                 | Self::Sequence
         )
     }
@@ -287,7 +285,7 @@ pub(crate) fn observe(
             }
         }
         if let Err(reason) = run.sample(memory, base, registry, round, mode) {
-            if mode.seat().is_some() {
+            if mode.network().is_some() {
                 report(json!({"event":"network_error","frame":round.frame,"reason":reason}));
                 end(Err(reason));
             }
@@ -315,7 +313,7 @@ pub(crate) fn before_draw(memory: &impl GameMemory, base: usize) {
         let Some(last) = run.history.latest() else {
             return;
         };
-        if run.first_wrap.is_some() {
+        if run.network.is_some() || run.first_wrap.is_some() {
             return;
         }
         let manager = run.tasks[0].owner;
@@ -413,7 +411,7 @@ fn read_stage(
                     if !memory.read(addr + i * PAGE, bytes) {
                         return Err("unreadable changed projectile page");
                     }
-                    *page = Arc::from(&*bytes);
+                    *page = pages::copy(bytes);
                     changed += bytes.len();
                 }
                 Ok(())
@@ -517,6 +515,7 @@ impl Run {
         round: Round,
         mode: Mode,
     ) -> Result<()> {
+        let capture_start = Instant::now();
         let mut live = registry.lock().map_err(|_| "registry unavailable")?;
         let tasks = schedule(memory, base, &live)?;
         let spawning = mode != Mode::Stable;
@@ -530,7 +529,6 @@ impl Run {
         }
         self.tasks = tasks;
         let prior = self.history.frames.back();
-        let capture_start = Instant::now();
         let mut stage = read_stage(
             memory,
             base,
@@ -540,7 +538,7 @@ impl Run {
             &live,
             &mut self.history.scratch,
         )?;
-        if prior.is_none() && mode.seat().is_some() {
+        if prior.is_none() && mode.network().is_some() {
             if rebase_pools(&stage, &live)? != 4 {
                 return Err("expected four dedicated projectile pools");
             }
@@ -586,6 +584,9 @@ impl Run {
             Vec::new()
         };
         self.generation = live.sequence();
+        if mode.network().is_some() && self.history.frames.len() == MAX_REWIND + 1 {
+            pages::discard(self.history.frames.pop_front().unwrap());
+        }
         self.history.push(stage);
         let rewind = if mode.repeats() {
             self.progress.depth()
@@ -606,9 +607,9 @@ impl Run {
             // actors. No retained snapshot can reach them after this push.
             unsafe { crate::native::release_retired(expired) };
         }
-        if let Some(seat) = mode.seat() {
+        if let Some(settings) = mode.network() {
             drop(live);
-            return self.network_update(memory, base, registry, seat, capture_start);
+            return self.network_update(memory, base, registry, settings, capture_start);
         }
         let spawn_count: usize = self.births.iter().skip(1).map(Vec::len).sum();
         if mode.is_late()
@@ -806,7 +807,7 @@ impl Run {
             "combat":combat, "waves":waves, "removals":removals, "spawns":spawn_count,
             "births":self.births.iter().skip(1).map(Vec::len).collect::<Vec<_>>(),
             "script_changes":self.history.frames.iter().skip(1).filter(|f| {
-                !Arc::ptr_eq(&from.regions[&script_addr].pages[0], &f.regions[&script_addr].pages[0])
+                !SharedPage::ptr_eq(&from.regions[&script_addr].pages[0], &f.regions[&script_addr].pages[0])
             }).count(),
             "frame":round.frame, "from":from.frame(), "sprite_groups":animations::block_count(from),
             "effect_bytes":from.regions.values().filter(|r|r.kind==Kind::Core("background_effect")).map(|r|r.len).collect::<Vec<_>>(),
@@ -1368,7 +1369,7 @@ unsafe fn install(old: &Stage, present: &Stage) -> usize {
         for (i, page) in region.pages.iter().enumerate() {
             if current
                 .and_then(|r| r.pages.get(i))
-                .is_some_and(|now| Arc::ptr_eq(page, now) || same_page(page, now))
+                .is_some_and(|now| SharedPage::ptr_eq(page, now) || same_page(page, now))
             {
                 continue;
             }
@@ -1533,7 +1534,7 @@ fn verify_pages(
             if r.pages.iter().enumerate().any(|(i, page)| {
                 !known
                     .and_then(|old| old.pages.get(i))
-                    .is_some_and(|p| Arc::ptr_eq(p, page))
+                    .is_some_and(|p| SharedPage::ptr_eq(p, page))
                     && live.same_bytes(key, len, offset + i * PAGE, page) != Ok(true)
             }) {
                 return false;
@@ -1549,7 +1550,7 @@ fn verify_pages(
             let end = (start + CHUNK / PAGE).min(r.pages.len());
             if known.is_some_and(|region| {
                 region.pages.len() == r.pages.len()
-                    && (start..end).all(|i| Arc::ptr_eq(&region.pages[i], &r.pages[i]))
+                    && (start..end).all(|i| SharedPage::ptr_eq(&region.pages[i], &r.pages[i]))
             }) {
                 continue;
             }

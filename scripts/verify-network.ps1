@@ -1,6 +1,7 @@
 # Reconstruct the displayed and corrected stream. Check both against the
 # independent button schedule once confirmations make inputs immutable.
-param([Parameter(Mandatory)][string]$Log, [Parameter(Mandatory)][ValidateSet('host','guest')][string]$Mode)
+param([Parameter(Mandatory)][string]$Log, [Parameter(Mandatory)][ValidateSet('host','guest')][string]$Mode,
+    [switch]$SinglePass)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $events = @(Get-Content -LiteralPath $Log | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
@@ -10,6 +11,9 @@ if ($events.Count -lt 4 -or $events[-1].event -ne 'replay_end' -or $events[-1].r
 }
 $seat = [int]($Mode -eq 'guest')
 $start = $events[1]
+$timed = $start.PSObject.Properties.Name -contains 'single_pass'
+if (($timed -and ($start.single_pass -isnot [bool] -or $start.single_pass -ne $SinglePass.IsPresent)) -or
+    (!$timed -and $SinglePass)) { throw 'Wrong audit mode for this log' }
 if ($events[0].event -ne 'offline_lab_loaded' -or $start.event -ne 'network_start' -or
     $start.seat -ne $seat -or $start.base_rtt_ms -ne 166 -or $start.delay -ne 1 -or $start.ticks -ne 300) {
     throw 'Wrong network lab or latency profile'
@@ -37,6 +41,9 @@ $overlap = 0
 $replayed = 0
 $changed = 0
 $firstPass = @()
+$corrections = @()
+$intervals = @()
+$previousWork = 0
 $total = $start.ticks + 18
 for ($n = 0; $n -lt $total; $n++) {
     $frame = $start.frame + $n
@@ -46,6 +53,13 @@ for ($n = 0; $n -lt $total; $n++) {
     if ($tick.event -ne 'network_tick' -or $tick.index -ne $n -or $tick.frame -ne $frame -or
         $tick.draws -lt $draws -or $tick.total_us -le 0) { throw "Broken live timeline at $frame" }
     $draws = $tick.draws
+    if ($timed) {
+        if (($n -eq 0 -and $tick.interval_us -ne 0) -or $tick.interval_us -lt $previousWork) {
+            throw "Invalid frame interval at $frame"
+        }
+        $previousWork = $tick.total_us
+        if ($n -gt 0) { $intervals += $tick.interval_us }
+    }
     Assert-NetworkPair $tick.depths
     Assert-NetworkPair $tick.confirmed
     Assert-NetworkPair $tick.next
@@ -59,10 +73,17 @@ for ($n = 0; $n -lt $total; $n++) {
     $depths[$depth]++
     if ($depth) {
         if ($commit.frame -ne $frame -or $commit.predicted.Count -ne $depth -or $commit.applied.Count -ne $depth -or
-            $commit.combat.Count -ne ($depth + 1) -or $commit.matched_bytes -lt 20000000 -or
-            $commit.capture_through_replay_us -lt ($commit.restore_us + $commit.update_us)) {
-            throw "Incomplete native audit at $frame"
+            $commit.combat.Count -ne ($depth + 1) -or
+            ($SinglePass -and $commit.matched_bytes -ne 0) -or
+            (!$SinglePass -and $commit.matched_bytes -lt 20000000) -or
+            ($timed -and ($commit.checkpoint_bytes -lt 20000000 -or
+                (!$SinglePass -and $commit.matched_bytes -ne $commit.checkpoint_bytes) -or
+                $commit.validated_us -lt $commit.capture_through_replay_us -or $commit.validated_us -gt $tick.total_us)) -or
+            $commit.capture_through_replay_us -lt ($commit.restore_us + $commit.update_us) -or
+            $commit.capture_through_replay_us -gt $tick.total_us) {
+            throw "Incomplete native correction at $frame"
         }
+        $corrections += $tick.total_us
         if ($from -lt $previous) { $overlap++ }
         $previous = $n
         $firstPass += $commit.capture_through_replay_us
@@ -102,8 +123,20 @@ if ($events.Count -ne $i -or $end.event -ne 'replay_end' -or $end.result.PSObjec
     $finish.stats.received -lt $total -or $changed -lt 1 -or $depths[4..7] -contains 0 -or
     ($seat -eq 0 -and !$overlap)) { throw 'Incomplete network lab, missing depth or coverage' }
 $sorted = @($firstPass | Sort-Object)
+$work = @($corrections | Sort-Object)
+if ($timed) {
+    $intervals += $finish.interval_us
+    $intervals = @($intervals | Sort-Object)
+    $sum = ($intervals | Measure-Object -Sum).Sum
+    # Every entry is rounded down to whole microseconds.
+    if ($finish.interval_us -lt $previousWork -or $intervals.Count -ne $total -or
+        $sum -gt $finish.elapsed_us -or $finish.elapsed_us - $sum -ge $total) {
+        throw 'Frame intervals disagree with elapsed time'
+    }
+}
 [pscustomobject]@{
     Seat = $Mode
+    SinglePass = $SinglePass.IsPresent
     Ticks = $total
     Confirmed = $finish.verified
     Corrections = $firstPass.Count
@@ -115,6 +148,13 @@ $sorted = @($firstPass | Sort-Object)
     Reordered = $finish.stats.reordered
     Draws = $finish.draws
     DiagnosticHz = [math]::Round(1000000 * $total / $finish.elapsed_us,2)
+    DrawsPerSecond = [math]::Round(1000000 * $finish.draws / $finish.elapsed_us,2)
+    CorrectionMedianMs = $work[[math]::Floor($work.Count / 2)] / 1000
+    CorrectionMaxMs = $work[-1] / 1000
+    CorrectionsOverBudget = @($work | Where-Object { $_ * 60 -gt 1000000 }).Count
+    FrameP95Ms = $(if ($timed) { $intervals[[math]::Ceiling($total * 0.95) - 1] / 1000 })
+    FrameMaxMs = $(if ($timed) { $intervals[-1] / 1000 })
+    FramesOver20Ms = $(if ($timed) { @($intervals | Where-Object { $_ -gt 20000 }).Count })
     FirstPassMedianMs = $sorted[[math]::Floor($sorted.Count / 2)] / 1000
     FirstPassMaxMs = $sorted[-1] / 1000
 }
