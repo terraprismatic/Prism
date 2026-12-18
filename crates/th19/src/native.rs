@@ -53,6 +53,14 @@ pub(crate) fn network_lab() -> bool {
 }
 
 #[cfg(feature = "offline-lab")]
+pub(crate) fn human_recording() -> bool {
+    lab::MODE
+        .get()
+        .and_then(|mode| mode.network())
+        .is_some_and(|s| s.human && s.reference)
+}
+
+#[cfg(feature = "offline-lab")]
 fn track_births() -> bool {
     use crate::stage::replay::Mode;
     lab::MODE

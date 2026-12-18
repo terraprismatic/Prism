@@ -20,6 +20,7 @@ pub(crate) struct Settings {
     pub pair: Option<(u16, u128)>,
 }
 
+pub(crate) static P1_RECORDING: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 static START: std::sync::OnceLock<[u32; 4]> = std::sync::OnceLock::new();
 
 static LISTENER: Mutex<Option<TcpListener>> = Mutex::new(None);
@@ -37,6 +38,7 @@ pub(crate) fn listen() -> Result<u16> {
 }
 
 pub(crate) struct Config<'a> {
+    pub p1: Option<Vec<u8>>,
     pub human: bool,
     pub tape: Option<Vec<[u32; 2]>>,
     pub mode: &'a str,
@@ -51,6 +53,7 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
     let mut config = Config {
         mode,
         human: false,
+        p1: None,
         tape: None,
         script: Script::Short,
         seed: None,
@@ -80,6 +83,18 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
                 return None;
             }
             config.script = Script::Duel(ticks);
+        } else if let Some(raw) = line.strip_prefix("p1=") {
+            let Script::Duel(ticks) = config.script else {
+                return None;
+            };
+            if !config.human || config.p1.is_some() || raw.len() > ticks * 4 + 1 {
+                return None;
+            }
+            let buttons: Vec<u8> = serde_json::from_str(raw).ok()?;
+            if buttons.is_empty() || buttons.len() > ticks {
+                return None;
+            }
+            config.p1 = Some(buttons);
         } else if let Some(raw) = line.strip_prefix("tape=") {
             let Script::Duel(ticks) = config.script else {
                 return None;
@@ -256,6 +271,7 @@ pub(super) struct Session {
     start: Round,
     draws: u32,
     poll: Poll,
+    native_frame: u32,
     ticks: usize,
     began: Instant,
     last: Instant,
@@ -304,7 +320,7 @@ impl Run {
                 json!({"event":"network_start","frame":now.frame,"seat":seat,"base_rtt_ms":BASE_RTT_MS,
                 "seed":START.get(),"seed_override":settings.seed.is_some() || (settings.pair.is_some() && seat==1),
                 "paired":settings.pair.is_some(),"pipeline":if settings.pair.is_some() {PIPELINE} else {0},"reference":reference,
-                "rules":rules,"initial":initial,"duel":duel,"human_p1":settings.human,"tape":crate::netlab::TAPE.get(),
+                "rules":rules,"initial":initial,"duel":duel,"human_p1":settings.human,"recorded_p1_ticks":P1_RECORDING.get().map(Vec::len),"tape":crate::netlab::TAPE.get(),
                 "delay":delay,"ticks":script.ticks(),"single_pass":!audit}),
             );
             let driver = if settings.pair.is_some() {
@@ -336,6 +352,7 @@ impl Run {
                 start: now,
                 draws,
                 poll: current.clone(),
+                native_frame: now.frame,
                 ticks: 0,
                 began: capture_start,
                 last: capture_start,
@@ -343,10 +360,22 @@ impl Run {
             });
         }
         let session = self.network.as_mut().ok_or("no network lab")?;
+        // Boss cut-ins can hold the native round clock across device
+        // polls. Record every update without modifying the game's clock.
+        let frame = session.start.frame + session.ticks as u32;
+        let recording = settings.human && reference;
+        if recording {
+            if now.frame < session.native_frame || now.frame - session.native_frame > 1 {
+                return Err("invalid recording clock");
+            }
+            session.native_frame = now.frame;
+        }
         if session.start.address != now.address
-            || session.start.frame + session.ticks as u32 != now.frame
+            || (!recording && frame != now.frame)
             || PENDING.with_borrow(Option::is_some)
-            || session.poll != current
+            || (session.poll != current
+                && (!recording
+                    || now.inputs != session.poll.current.each_ref().map(InputBlock::buttons)))
         {
             return Err("network input clocks or live handoff diverged");
         }
@@ -367,7 +396,11 @@ impl Run {
             };
             let verified = final_counts.map_or(session.verified, |counts| counts[0].min(counts[1]));
             let mut tail = Vec::new();
-            if reference {
+            if recording {
+                session
+                    .worlds
+                    .record(present, base, frame, verified, &mut tail)?;
+            } else if reference {
                 session.worlds.collect(
                     &self.history,
                     base,
@@ -383,7 +416,7 @@ impl Run {
                 return Err("network tail did not confirm");
             }
             report(
-                json!({"event":"network_complete","frame":now.frame,"inputs":now.inputs,
+                json!({"event":"network_complete","frame":frame,"native_frame":now.frame,"inputs":now.inputs,
                 "verified":verified,"final_counts":final_counts,"worlds":tail,"states":session.worlds.through,"stats":stats,"matched":matched,"ticks":session.ticks,
                 "draws":draws.wrapping_sub(session.draws),"interval_us":interval_us,"elapsed_us":capture_start.duration_since(session.began).as_micros() as u64}),
             );
@@ -397,7 +430,10 @@ impl Run {
                     Some(t) if t < script.ticks() => {
                         let mut words = bots::input(present, base, t)?;
                         if settings.human {
-                            words[0] = HUMAN_INPUT.get();
+                            words[0] = match P1_RECORDING.get() {
+                                Some(buttons) => u32::from(buttons.get(t).copied().unwrap_or(0)),
+                                None => HUMAN_INPUT.get(),
+                            };
                         }
                         words
                     }
@@ -486,13 +522,19 @@ impl Run {
             .and_then(|s| s.poll())
             .ok_or("missing adopted input state")?;
         let session = self.network.as_mut().ok_or("lost local session")?;
-        session.worlds.collect(
-            &self.history,
-            base,
-            session.start.frame,
-            confirmed,
-            &mut worlds,
-        )?;
+        if recording {
+            session
+                .worlds
+                .record(state, base, frame, confirmed, &mut worlds)?;
+        } else {
+            session.worlds.collect(
+                &self.history,
+                base,
+                session.start.frame,
+                confirmed,
+                &mut worlds,
+            )?;
+        }
         if let Driver::Live(pair) = &mut session.driver
             && let Err(reason) = pair.compare(&plan, worlds.iter().map(checksum))
         {
@@ -509,7 +551,7 @@ impl Run {
             words: plan.next,
         }));
         report(
-            json!({"event":"network_tick","frame":now.frame,"index":plan.frame,"confirmed":plan.confirmed,
+            json!({"event":"network_tick","frame":frame,"native_frame":now.frame,"index":plan.frame,"confirmed":plan.confirmed,
             "depths":plan.depths,"next":plan.next,"live":now.inputs,"draws":draws.wrapping_sub(session.draws),
             "worlds":worlds,"interval_us":interval_us,"total_us":capture_start.elapsed().as_micros() as u64}),
         );
@@ -528,6 +570,10 @@ mod tests {
         assert!(parse_marker(&format!("{reference}\nhuman")).unwrap().human);
         assert!(parse_marker("offline-reference-auto\nhuman\nseed=[1,0,42,0]").is_none());
         assert!(parse_marker("offline-host-auto\nhuman").is_none());
+        let recording = format!("{reference}\nhuman\np1=[1,255]");
+        assert_eq!(parse_marker(&recording).unwrap().p1.unwrap(), vec![1, 255]);
+        assert!(parse_marker(&recording.replace("255", "256")).is_none());
+        assert!(parse_marker(&recording.replace("human\n", "")).is_none());
         let host = reference.replace("reference", "host");
         assert!(parse_marker(&host).is_none());
         let tape = serde_json::to_string(&vec![[1, 255]; 300]).unwrap();

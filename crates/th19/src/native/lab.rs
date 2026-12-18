@@ -104,6 +104,13 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
     {
         return false;
     }
+    if let Some(buttons) = config.p1
+        && crate::stage::replay::network::P1_RECORDING
+            .set(buttons)
+            .is_err()
+    {
+        return false;
+    }
     let marker = config.mode;
     let seed = config.seed;
     let network = |seat, audit| {

@@ -246,6 +246,29 @@ pub(super) struct Confirmations {
 }
 
 impl Confirmations {
+    // The recorder owns a single forward stream. A held native frame
+    // still produces a distinct update, including the final tail sample.
+    pub(super) fn record(
+        &mut self,
+        stage: &Stage,
+        base: usize,
+        frame: u32,
+        confirmed: usize,
+        out: &mut Vec<World>,
+    ) -> Result<()> {
+        if confirmed == 0 && self.through == 0 {
+            return Ok(());
+        }
+        if confirmed != self.through + 1 {
+            return Err("nonconsecutive recording");
+        }
+        let mut world = World::read(stage, base)?;
+        world.frame = frame;
+        out.push(world);
+        self.through = confirmed;
+        Ok(())
+    }
+
     // State k is the checkpoint *after* k input pairs. The next input
     // can be confirmed before the live dispatcher actually plays it.
     pub(super) fn collect(

@@ -72,6 +72,13 @@ $corrections = @()
 $intervals = @()
 $previousWork = 0
 $total = $start.ticks + 18
+$native = $start.frame
+$heldFrames = 0
+$hasClock = $events[2].PSObject.Properties.Name -contains 'native_frame'
+function Test-RoundClock($Tick, $Previous) {
+    if ($Tick.native_frame -eq $Previous -and $reference -and $duel -and $start.human_p1) { return }
+    if ($Tick.native_frame -ne $Previous+1) { throw "Invalid native clock after $Previous" }
+}
 for ($n = 0; $n -lt $total; $n++) {
     $frame = $start.frame + $n
     $commit = $null
@@ -79,6 +86,15 @@ for ($n = 0; $n -lt $total; $n++) {
     $tick = $events[$i++]
     if ($tick.event -ne 'network_tick' -or $tick.index -ne $n -or $tick.frame -ne $frame -or
         $tick.draws -lt $draws -or $tick.total_us -le 0) { throw "Broken live timeline at $frame" }
+    if ($hasClock) {
+        if ($n -eq 0) {
+            if ($tick.native_frame -ne $native) { throw 'Wrong starting round clock' }
+        } else {
+            Test-RoundClock $tick $native
+            if ($tick.native_frame -eq $native) { $heldFrames++ }
+        }
+        $native = $tick.native_frame
+    }
     $draws = $tick.draws
     if ($timed) {
         if (($n -eq 0 -and $tick.interval_us -ne 0) -or $tick.interval_us -lt $previousWork) {
@@ -164,6 +180,10 @@ for ($n = 0; $n -lt $total; $n++) {
 }
 $finish = $events[$i++]
 $end = $events[$i++]
+if ($hasClock) {
+    Test-RoundClock $finish $native
+    if ($finish.native_frame -eq $native) { $heldFrames++ }
+}
 if ($paired) {
     if ($pipeline) {
         Assert-NetworkPair $finish.final_counts
@@ -213,6 +233,7 @@ if ($timed) {
     Pipeline = $pipeline
     FinalCounts = $confirmed
     Ticks = $total
+    HeldRoundFrames = $heldFrames
     Confirmed = $finish.verified
     Corrections = $firstPass.Count
     Depths4to7 = $depths[4..7] -join '/'

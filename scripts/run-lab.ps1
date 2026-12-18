@@ -10,6 +10,7 @@ param(
     [switch]$Long,
     [ValidateRange(300,18000)][int]$DuelTicks,
     [switch]$HumanP1,
+    [string]$P1Log,
     [string]$DuelLog,
     [switch]$WithReference,
     [switch]$Fire
@@ -17,6 +18,25 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($WithReference -and $Mode -ne 'pair') { throw 'Use -WithReference with -Mode pair' }
 if ($Mode -eq 'pair') { $Navigate = $true }
+if ($P1Log) {
+    if (!$HumanP1 -or $RoundSeed) { throw 'Use -P1Log with -HumanP1 and omit -RoundSeed' }
+    $buttons = [Collections.Generic.List[byte]]::new()
+    $index = 0
+    foreach ($line in [IO.File]::ReadLines((Get-Item -LiteralPath $P1Log).FullName)) {
+        $row = ConvertFrom-Json -InputObject $line
+        if ($row.event -eq 'network_start') {
+            if (!$row.reference -or !$row.human_p1 -or $row.delay -ne 1 -or $RoundSeed) { throw 'Expected a human reference trace' }
+            $RoundSeed = $row.seed -join ','
+        }
+        if ($row.event -eq 'network_tick') {
+            if (!$RoundSeed -or $row.index -ne $index -or $row.next.Count -ne 2) { throw 'Broken recorded input sequence' }
+            if ($index -gt 0) { $buttons.Add([byte]$row.next[0]) }
+            $index++
+            if ($buttons.Count -eq $DuelTicks) { break }
+        }
+    }
+    if (!$buttons.Count) { throw 'No P1 input in recording' }
+}
 if ($HumanP1 -and (!$DuelTicks -or $Mode -ne 'reference')) { throw 'Use -HumanP1 with -Mode reference -DuelTicks N' }
 if ($DuelTicks -and ($Long -or $Mode -ne 'reference')) { throw 'Duel recording requires reference mode without -Long' }
 if ($DuelLog) {
@@ -25,6 +45,7 @@ if ($DuelLog) {
     }
     $DuelLog = (Get-Item -LiteralPath $DuelLog).FullName
     $source = & "$PSScriptRoot\verify-network.ps1" -Mode reference -Log $DuelLog
+    if ($source.HeldRoundFrames) { throw 'Paired rollback cannot restore held round clocks yet. Use -P1Log for forward replay.' }
     $RoundSeed = $source.RoundSeed
     $DuelTicks = $source.Ticks - 18
     $tape = [Collections.Generic.List[string]]::new()
@@ -85,6 +106,7 @@ try {
     if ($auto) { $marker += '-auto' }
     if ($DuelTicks) { $marker += "`nduel=$DuelTicks" }
     if ($HumanP1) { $marker += "`nhuman" }
+    if ($P1Log) { $marker += "`np1=[$($buttons -join ',')]" }
     if ($DuelLog) { $marker += "`ntape=[$($tape -join ',')]" }
     if ($Long) { $marker += "`nlong" }
     if ($Mode -eq 'pair') {
