@@ -205,7 +205,7 @@ Omit `-Delay` for automatic selection or set it to 0 through 9 frames. Both side
 
 The zero-delay example exercised Marisa's bomb after a hit. Prism checkpoints the supported priority 32 bomb controllers and runs the native shake callback on up to two saved effect records. Restoring the remaining shake time matters because the callback advances the secondary RNG. The on-time game keeps the normal priority 24 task scheduler.
 
-Both games matched the on-time replay for 310 confirmed updates across 132 corrections, including 19 eight-frame rewinds. Host and guest averaged 59.63 and 59.81 draws/s. The 95th percentile frame intervals were 21.40 and 20.20 ms. This short run peaked at 33 enemies and had no bullets. A separate ten-second run at automatic delay matched 612 confirmed updates against its on-time replay. A nine-frame delay run confirmed all 318 updates across both games with no rewinds.
+Both games matched the on-time replay for 310 confirmed updates across 132 corrections, including 19 eight-frame rewinds. A second run with the full two-pass audit also matched. This short run peaked at 33 enemies and had no bullets. A separate ten-second run at automatic delay matched 612 confirmed updates against its on-time replay. A nine-frame delay run confirmed all 318 updates across both games with no rewinds.
 
 #### Scripted pair results on Steam v1.10c
 
@@ -224,7 +224,19 @@ The attack controllers update in reverse seat order. Prism follows each side's r
 
 ### Frame pacing and verification
 
-The host and guest labs reserve another 2,048 free sprite slots when the session starts. They allocate the four fixed projectile managers on dedicated Windows write-watch mappings. Both the usual release and the two sized delete paths recognize these mappings. Each watch belongs to a specific checkpoint, since two branches can have different states for the same frame number. After a verified restore Prism resets the watches against the restored checkpoint. It checks every written 4 KiB page against the previous image and copies changed bytes, including partial final pages. Sprite blocks use a separate comparison against the locked animation allocation. Expired checkpoints contribute up to 16 MiB of private pages for reuse. A page still shared with a retained checkpoint cannot be overwritten.
+The host and guest labs reserve another 2,048 free sprite slots when the session starts. They allocate the four fixed projectile managers and the animation manager on dedicated Windows write-watch mappings. Both the usual release and the two sized delete paths recognize these mappings. Each watch belongs to a specific checkpoint, since two branches can have different states for the same frame number. After a verified restore Prism resets the watches against the restored checkpoint.
+
+The animation watch covers the span of saved sprite blocks. Prism copies new blocks in full and still reads the list heads, serial and effect records separately. Each saved 4 KiB page can overlap two physical pages. A write on either triggers a byte comparison, including for the short final page. Without an animation watch Prism compares every saved sprite page. Expired checkpoints contribute up to 16 MiB of private pages for reuse. Changed pages are read directly into exclusive storage. Rotation checks read the live links and visibility flags, then fetch angles only for eligible children. The logger appends each complete JSON record in one write on the normal path.
+
+The following single-pass measurements use the two seeded commands above. Each cell gives host / guest results. The baseline is commit `dba6484`. Each row represents one run on this machine.
+
+| Workload | Median correction (ms) | Frame p95 (ms) | Frames over 20 ms | Draws/s |
+| --- | --- | --- | --- | --- |
+| Zero delay, baseline | 16.33 / 16.04 | 21.40 / 20.20 | 23 / 17 | 59.63 / 59.81 |
+| Zero delay, optimized | 11.37 / 10.25 | 16.67 / 17.05 | 0 / 2 | 60.00 / 60.00 |
+| Scripted `-Long`, optimized | 10.32 / 10.55 | 16.72 / 16.68 | 2 / 0 | 60.00 / 60.00 |
+
+Each optimized run included one slow initial interval during session setup. The other interval above 20 ms followed an eight-frame correction in the zero-delay run (20.26 ms) and a seven-frame correction in the scripted run (20.80 ms). The scripted pair matched a fresh on-time replay for 1,212 common updates, including 71 with lasers. It peaked at 42 enemies and 33 bullets. Dense late-round play and remote connections need separate measurements.
 
 The default audit repeats the native simulation, compares every intermediate checkpoint independently of the dirty page lists and rereads the entire final state. Use this to check determinism after changes. For timing, `-SinglePass` skips the diagnostic repeat and its final comparison. It keeps the ownership, input, preflight, restore, schedule, draw and lifetime checks, full intermediate checkpoints and live handoff. It logs zero bytes matched by a second pass. The verifier requires the same switch to accept that log.
 

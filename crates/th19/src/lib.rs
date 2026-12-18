@@ -35,8 +35,29 @@ mod probe {
 
     pub(crate) fn report(event: serde_json::Value) {
         let Some(path) = REPORT.get() else { return };
+        // The network lab emits a record every frame. Serialize into memory
+        // before appending so JSON formatting cannot issue a file write for
+        // each field. Keep completed lines readable even on abnormal exit.
+        let mut line = Vec::with_capacity(2048);
+        if serde_json::to_writer(&mut line, &event).is_err() {
+            return;
+        }
+        line.push(b'\n');
+        #[cfg(feature = "offline-lab")]
+        if crate::native::network_lab() && event["event"] != "offline_lab_loaded" {
+            static LOG: OnceLock<std::fs::File> = OnceLock::new();
+            if LOG.get().is_none()
+                && let Ok(file) = OpenOptions::new().create(true).append(true).open(path)
+            {
+                let _ = LOG.set(file);
+            }
+            if let Some(mut file) = LOG.get() {
+                let _ = file.write_all(&line);
+                return;
+            }
+        }
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(file, "{event}");
+            let _ = file.write_all(&line);
         }
     }
 

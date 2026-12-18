@@ -1,6 +1,6 @@
-//! Dirty pages for the two large, fixed-size projectile managers per side.
+//! Dirty pages for the fixed projectile and animation managers.
 //! Only the local network lab owns these allocations. Never reset a watch
-//! on a shared heap page, a sprite subrange or another allocator's memory.
+//! on a shared heap page or another allocator's memory.
 use super::*;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -11,6 +11,7 @@ const MEM_RELEASE: u32 = 0x8000;
 const MEM_WRITE_WATCH: u32 = 0x200000;
 const PAGE_READWRITE: u32 = 4;
 const WRITE_WATCH_FLAG_RESET: u32 = 1;
+pub(crate) const ANIMATION_LEN: usize = 0x8200f88;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -34,9 +35,10 @@ pub(crate) struct Pool {
 }
 
 pub(crate) fn supported(len: usize) -> bool {
-    MANAGERS
-        .iter()
-        .any(|&(_, p, _, size, _)| matches!(p, 37 | 38) && size == len)
+    len == ANIMATION_LEN
+        || MANAGERS
+            .iter()
+            .any(|&(_, p, _, size, _)| matches!(p, 37 | 38) && size == len)
 }
 
 impl Pool {
@@ -65,13 +67,39 @@ impl Pool {
         std::ptr::with_exposed_provenance_mut(self.address)
     }
 
+    // Only full sprite blocks that were captured previously can reuse
+    // pages. New blocks are copied in full. All other animation data
+    // (list heads, serials, effects) is always read separately.
+    fn extent(&self, stage: &Stage) -> Result<(usize, usize)> {
+        let mut low = self.len;
+        let mut high = 0;
+        if self.len == ANIMATION_LEN {
+            for (&addr, region) in &stage.regions {
+                if region.kind == Kind::Core("sprites") {
+                    let offset = addr.wrapping_sub(self.address);
+                    if offset >= self.len || region.len > self.len - offset {
+                        return Err("invalid sprite watch extent");
+                    }
+                    low = low.min(offset / PAGE * PAGE);
+                    high = high.max(offset + region.len);
+                }
+            }
+        }
+        Ok(if high > low {
+            (low, high - low)
+        } else {
+            (0, self.len)
+        })
+    }
+
     // Only after a full capture or a verified restore. A new identity
     // prevents a reset from making a stale branch appear clean.
     pub(super) fn rebase(&self, stage: &Stage) -> Result<()> {
         self.baseline.take();
+        let (offset, len) = self.extent(stage)?;
         // SAFETY: The registry pins this dedicated allocation and no
         // simulation or rendering task can run during the boundary.
-        if unsafe { ResetWriteWatch(self.ptr(), self.len) } != 0 {
+        if unsafe { ResetWriteWatch(self.ptr().add(offset), len) } != 0 {
             return Err("pool write watch reset failed");
         }
         self.baseline.replace(Some(stage.watch_id.clone()));
@@ -86,7 +114,7 @@ impl Pool {
         {
             return Err("pool write watch lost its checkpoint");
         }
-        let pages = self.query(WRITE_WATCH_FLAG_RESET)?;
+        let pages = self.query(WRITE_WATCH_FLAG_RESET, prior)?;
         self.baseline.replace(Some(next.watch_id.clone()));
         Ok(pages)
     }
@@ -98,11 +126,14 @@ impl Pool {
             .borrow()
             .as_ref()
             .is_some_and(|id| Arc::ptr_eq(id, &checkpoint.watch_id))
-            && self.query(0).is_ok_and(|pages| pages.is_empty())
+            && self
+                .query(0, checkpoint)
+                .is_ok_and(|pages| pages.is_empty())
     }
 
-    fn query(&self, flags: u32) -> Result<Vec<usize>> {
-        let mut pages = vec![0; self.len.div_ceil(PAGE)];
+    fn query(&self, flags: u32, stage: &Stage) -> Result<Vec<usize>> {
+        let (start, len) = self.extent(stage)?;
+        let mut pages = vec![0; len.div_ceil(PAGE)];
         let mut count = pages.len();
         let mut granularity = 0;
         // SAFETY: One output slot per page, including the partial tail.
@@ -111,8 +142,8 @@ impl Pool {
         let status = unsafe {
             GetWriteWatch(
                 flags,
-                self.ptr(),
-                self.len,
+                self.ptr().add(start),
+                len,
                 pages.as_mut_ptr(),
                 &mut count,
                 &mut granularity,
@@ -124,7 +155,7 @@ impl Pool {
         pages.truncate(count);
         for addr in &mut pages {
             let offset = addr.wrapping_sub(self.address);
-            if offset >= self.len || !offset.is_multiple_of(PAGE) {
+            if !(start..start + len).contains(&offset) || !offset.is_multiple_of(PAGE) {
                 return Err("invalid pool write location");
             }
             *addr = offset / PAGE;
@@ -174,10 +205,46 @@ mod tests {
     }
 
     #[test]
+    fn sprite_watch_tracks_only_the_saved_span_and_rewinds_its_baseline() {
+        let pool = Pool::new(ANIMATION_LEN).unwrap();
+        let mut first = checkpoint();
+        let start = 7 * PAGE + 0x754;
+        let end = start + 2 * PAGE;
+        first
+            .insert(
+                None,
+                pool.address + start,
+                Kind::Core("sprites"),
+                &[0; 2 * PAGE],
+            )
+            .unwrap();
+        let mut next = checkpoint();
+        next.regions = first.regions.clone();
+        pool.rebase(&first).unwrap();
+        for offset in [0, start, end - 1, end + PAGE] {
+            // SAFETY: All locations lie in this private mapping.
+            unsafe { pool.ptr().add(offset).write_volatile(1) };
+        }
+        assert!(!pool.untouched(&first));
+        let mut dirty = pool.changes(&first, &next).unwrap();
+        dirty.sort_unstable();
+        assert_eq!(dirty, [7, 9]);
+        assert!(pool.untouched(&next));
+        // SAFETY: This models the dispatcher restoring the original byte.
+        unsafe { pool.ptr().add(start).write_volatile(0) };
+        pool.rebase(&first).unwrap();
+        assert!(pool.untouched(&first));
+        assert!(!pool.untouched(&next));
+        // SAFETY: Simulate a different write on the corrected branch.
+        unsafe { pool.ptr().add(start + PAGE).write_volatile(2) };
+        assert_eq!(pool.changes(&first, &next).unwrap(), [8]);
+    }
+
+    #[test]
     fn tracks_writes_including_tail_and_rejects_old_branch_at_same_frame() {
         let mut live = trial::Allocations::default();
         assert!(live.allocate_pool(ENEMY_LEN).is_none());
-        for len in [0x815728, 0xff908] {
+        for len in [0x815728, 0xff908, ANIMATION_LEN] {
             let ptr = live.allocate_pool(len).unwrap();
             let pool = &live.pools[&ptr.addr()];
             let first = checkpoint();

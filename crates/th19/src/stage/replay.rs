@@ -62,6 +62,10 @@ fn read_schedule(
     registry: &Allocations,
     recording: bool,
 ) -> Result<Vec<Task>> {
+    let memory = &CaptureReader {
+        memory,
+        live: registry,
+    };
     let app = word(memory, base + layout::APP_ROOT).ok_or("missing app")? as usize;
     if word(memory, app + 0x54) != Some(0) {
         return Err("non-gameplay dispatcher");
@@ -138,7 +142,6 @@ struct Run {
     first_wrap: Option<u32>,
     last_combat: Option<Combat>,
     searched: u32,
-    rotation_scratch: RefCell<Vec<u8>>,
 }
 
 thread_local! {static RUN:RefCell<Run>=RefCell::default();}
@@ -349,15 +352,8 @@ pub(crate) fn before_draw(memory: &impl GameMemory, base: usize) {
         }
         let manager = run.tasks[0].owner;
         if word(memory, base + 0x1d19bc) == Some(manager as u32)
-            && animations::rotations(
-                memory,
-                manager,
-                last,
-                &mut run.rotation_scratch.borrow_mut(),
-                &mut Vec::new(),
-                |_, _| {},
-            )
-            .is_ok_and(|n| n > 0)
+            && animations::rotations(memory, manager, last, &mut Vec::new(), |_, _| {})
+                .is_ok_and(|n| n > 0)
         {
             run.first_wrap = last.frame().checked_add(1);
         }
@@ -443,8 +439,9 @@ fn read_stage(
     live: &Allocations,
     scratch: &mut Vec<u8>,
 ) -> Result<Stage> {
+    let memory = &CaptureReader { memory, live };
     let mut stage = capture_stage(
-        &CaptureReader { memory, live },
+        memory,
         base,
         round,
         prior,
@@ -459,17 +456,12 @@ fn read_stage(
             stage.check_region(addr, len)?;
             let mut region = old.clone();
             let reader = live.reader(addr, len)?;
-            let mut data = [0; PAGE];
             let mut changed = 0;
             let mut compare = |i: usize| -> Result<()> {
                 let page = &mut region.pages[i];
                 if !live.same_bytes(addr, len, i * PAGE, page)? {
-                    let bytes = &mut data[..page.len()];
-                    if !reader.read(addr + i * PAGE, bytes) {
-                        return Err("unreadable changed projectile page");
-                    }
-                    *page = pages::copy(bytes);
-                    changed += bytes.len();
+                    *page = pages::read(&reader, addr + i * PAGE, page.len())?;
+                    changed += page.len();
                 }
                 Ok(())
             };
@@ -569,14 +561,7 @@ fn read_stage(
         .find(|t| t.priority == 34)
         .ok_or("no world task")?
         .owner;
-    capture_world(
-        &mut stage,
-        prior,
-        &CaptureReader { memory, live },
-        live,
-        root,
-        scratch,
-    )?;
+    capture_world(&mut stage, prior, memory, live, root, scratch)?;
     if crate::native::network_lab() {
         attacks::capture(&mut stage, prior, base, live)?;
         animations::capture_meshes(&mut stage, prior, base, live, scratch)?;
@@ -594,7 +579,13 @@ fn read_stage(
     Ok(stage)
 }
 
-fn rebase_pools(stage: &Stage, live: &Allocations) -> Result<usize> {
+fn rebase_pools(stage: &Stage, live: &Allocations, manager: usize) -> Result<usize> {
+    if let Some(pool) = live.pools.get(&manager) {
+        if live.size(manager) != Some(animations::LEN) {
+            return Err("invalid watched animation manager");
+        }
+        pool.rebase(stage)?;
+    }
     let mut count = 0;
     for (&addr, region) in &stage.regions {
         if matches!(region.kind, Kind::Manager(_, 37 | 38))
@@ -650,7 +641,7 @@ impl Run {
             &mut self.history.scratch,
         )?;
         if prior.is_none() && mode.network().is_some() {
-            if rebase_pools(&stage, &live)? != 4 {
+            if rebase_pools(&stage, &live, self.tasks[0].owner)? != 4 {
                 return Err("expected four dedicated projectile pools");
             }
             if !recording {
@@ -1376,7 +1367,6 @@ impl Run {
             &live.reader(manager, animations::LEN)?,
             manager,
             self.history.frames.front().ok_or("missing initial frame")?,
-            &mut self.rotation_scratch.borrow_mut(),
             &mut effects,
             |address, value| {
                 // SAFETY: The registered animation manager remains locked and
@@ -1660,6 +1650,13 @@ fn verify_pages(
     pools: PoolCheck<'_>,
 ) -> bool {
     const CHUNK: usize = 32 * PAGE;
+    let sprites_clean = match pools {
+        PoolCheck::Preflight(live, manager) => live
+            .pools
+            .get(&manager)
+            .is_some_and(|pool| pool.untouched(expected)),
+        _ => false,
+    };
     for (&addr, r) in &expected.regions {
         let known = verified.and_then(|stage| stage.regions.get(&addr));
         if let PoolCheck::Compare(live, manager) | PoolCheck::Preflight(live, manager) = pools
@@ -1676,6 +1673,9 @@ fn verify_pages(
             let offset = addr.wrapping_sub(key);
             if live.size(key) != Some(len) || offset > len || r.len > len - offset {
                 return false;
+            }
+            if sprites_clean && r.kind == Kind::Core("sprites") {
+                continue;
             }
             if matches!(pools, PoolCheck::Preflight(..))
                 && live

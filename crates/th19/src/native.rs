@@ -449,6 +449,7 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
     #[cfg(feature = "offline-lab")]
     if network_lab()
         && crate::stage::watch::supported(size)
+        && !(duel_recording() && size == crate::stage::watch::ANIMATION_LEN)
         && let Some(registry) = TRACKED.get()
         && let Ok(mut live) = registry.lock()
         && let Some(ptr) = live.allocate_pool(size)

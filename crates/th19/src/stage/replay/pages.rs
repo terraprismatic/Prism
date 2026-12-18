@@ -8,15 +8,33 @@ thread_local! {
     static SPARE: RefCell<Vec<SharedPage>> = const { RefCell::new(Vec::new()) };
 }
 
+fn spare(len: usize) -> Option<SharedPage> {
+    if len != PAGE {
+        return None;
+    }
+    SPARE.with_borrow_mut(Vec::pop)
+}
+
 pub(in crate::stage) fn copy(bytes: &[u8]) -> SharedPage {
-    if bytes.len() == PAGE
-        && let Some(mut page) = SPARE.with_borrow_mut(Vec::pop)
+    if let Some(mut page) = spare(bytes.len())
         && let Some(unique) = SharedPage::get_mut(&mut page)
     {
         unique.copy_from_slice(bytes);
-        return page;
+        page
+    } else {
+        SharedPage::from(bytes)
     }
-    SharedPage::from(bytes)
+}
+
+// A reused page already owns the destination buffer. Read straight
+// into it and publish it only after the entire read succeeded.
+pub(super) fn read(memory: &impl GameMemory, address: usize, len: usize) -> Result<SharedPage> {
+    let mut page = spare(len).unwrap_or_else(|| SharedPage::from(&[0u8; PAGE][..len]));
+    let unique = SharedPage::get_mut(&mut page).ok_or("shared checkpoint destination")?;
+    if !memory.read(address, unique) {
+        return Err("unreadable checkpoint page");
+    }
+    Ok(page)
 }
 
 pub(super) fn discard(expired: Stage) {
@@ -42,6 +60,30 @@ pub(super) fn discard(expired: Stage) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_read_reuses_only_private_storage_and_rejects_short_reads() {
+        let mut stage = Stage::empty(Round {
+            address: 1,
+            frame: 1,
+            flags: layout::ROUND_ACTIVE,
+            inputs: [0; 2],
+        });
+        let addr = 0x10000;
+        stage
+            .insert(None, addr, Kind::Core("data"), &[7; PAGE])
+            .unwrap();
+        let spare = SharedPage::from(&[1; PAGE][..]);
+        let ptr = spare.as_ptr();
+        SPARE.with_borrow_mut(|pages| *pages = vec![spare]);
+        let new = read(&stage, addr, PAGE).unwrap();
+        assert_eq!(new.as_ptr(), ptr);
+        assert_eq!(&*new, &[7; PAGE]);
+        SPARE.with_borrow_mut(|pages| pages.push(new.clone()));
+        assert!(read(&stage, addr, PAGE).is_err());
+        assert!(read(&stage, addr + 1, PAGE).is_err());
+        assert_eq!(&*read(&stage, addr + PAGE - 3, 3).unwrap(), &[7; 3]);
+    }
 
     #[test]
     fn reuse_only_expired_full_pages_and_overwrite_every_byte() {

@@ -2,7 +2,7 @@
 //! the active lists, free list head, serial number, and bounded pool slots.
 //! Do not roll back graphics devices, resources or the draw command buffer.
 use super::*;
-pub(super) const LEN: usize = 0x8200f88;
+pub(super) const LEN: usize = watch::ANIMATION_LEN;
 const STRIDE: usize = 0x64c;
 const POOL: usize = 0x754;
 const FREE: usize = 0x64c076c;
@@ -50,6 +50,13 @@ pub(super) fn block_count(stage: &Stage) -> usize {
     blocks(stage).count()
 }
 
+// Each saved page starts at a slot-block boundary plus a multiple of
+// 4096. The first block begins at +0x754, so either of two OS pages
+// can dirty one saved page. Include the short tail of every block.
+fn written(dirty: &[bool], offset: usize, len: usize) -> bool {
+    dirty[offset / PAGE] || dirty[(offset + len - 1) / PAGE]
+}
+
 // Follow the live lists anywhere in the pool. Capture whole aligned groups of
 // slots, including inactive neighbors that can be allocated during prediction.
 // Keep prior groups until a new window starts. If the set grows, same_roots
@@ -63,6 +70,15 @@ pub(super) fn capture(
     buffer: &mut [u8],
 ) -> Result<()> {
     manager.checked_add(LEN).ok_or("animation base overflow")?;
+    let dirty = if let (Some(last), Some(pool)) = (prior, live.pools.get(&manager)) {
+        let mut dirty = vec![false; LEN.div_ceil(PAGE)];
+        for i in pool.changes(last, stage)? {
+            dirty[i] = true;
+        }
+        Some(dirty)
+    } else {
+        None
+    };
     let mut copy = |stage: &mut Stage, address, len, name| {
         let data = buffer.get_mut(..len).ok_or("short animation scratch")?;
         if name == "sprites"
@@ -77,13 +93,15 @@ pub(super) fn capture(
             let mut region = old.clone();
             for (i, page) in region.pages.iter_mut().enumerate() {
                 let offset = address - manager + i * PAGE;
+                if dirty
+                    .as_ref()
+                    .is_some_and(|d| !written(d, offset, page.len()))
+                {
+                    continue;
+                }
                 if !live.same_bytes(manager, LEN, offset, page)? {
-                    let bytes = &mut data[..page.len()];
-                    if !reader.read(address + i * PAGE, bytes) {
-                        return Err("animation page outside manager");
-                    }
-                    *page = pages::copy(bytes);
-                    stage.fresh_bytes += bytes.len();
+                    *page = pages::read(&reader, address + i * PAGE, page.len())?;
+                    stage.fresh_bytes += page.len();
                 }
             }
             stage.bytes += len;
@@ -183,6 +201,8 @@ fn walk<M: GameMemory>(
 ) -> Result<Vec<usize>> {
     let mut effects = Vec::new();
     let mut seen = [0u64; COUNT / 64];
+    let mut covered_groups = [false; COUNT / BLOCK];
+    let mut fields = [0; 0x574 - 0x50c];
     for list in ACTIVE.into_iter().chain([FREE + 4]) {
         let mut node = word(memory, manager + list).ok_or("missing animation list")? as usize;
         let free = list == FREE + 4;
@@ -191,16 +211,26 @@ fn walk<M: GameMemory>(
         while node != 0 && remaining > 0 {
             let index = index_of(manager, node, link)?;
             mark(&mut seen, index)?;
-            ensure(memory, block_address(manager, index))?;
-            if word(memory, node) != Some((node - link) as u32) {
+            if !covered_groups[index / BLOCK] {
+                ensure(memory, block_address(manager, index))?;
+                covered_groups[index / BLOCK] = true;
+            }
+            // The active link and effect pointer share a short span.
+            // Free nodes are near the end of the slot and only need the link.
+            let bytes = if free {
+                &mut fields[..8]
+            } else {
+                &mut fields[..]
+            };
+            if !memory.read(node, bytes) || u32_at(bytes, 0) != node - link {
                 return Err("inconsistent animation link");
             }
             // A type 5 effect expires at timer 20 (0xdc250). Its timer
             // is at +0xf8 in a private buffer, outside the sprite pool.
-            if !free && word(memory, node - link + 0x570).ok_or("missing sprite effect")? != 0 {
+            if !free && u32_at(bytes, 0x570 - 0x50c) != 0 {
                 effects.push(node - link);
             }
-            node = word(memory, node + 4).ok_or("missing animation link")? as usize;
+            node = u32_at(bytes, 4);
             remaining -= 1;
         }
         if (free && remaining > 0) || (!free && node != 0) {
@@ -298,42 +328,35 @@ pub(super) fn rotations(
     memory: &impl GameMemory,
     manager: usize,
     checkpoint: &Stage,
-    scratch: &mut Vec<u8>,
     effects: &mut Vec<usize>,
     mut apply: impl FnMut(usize, u32),
 ) -> Result<usize> {
     let pool = manager.checked_add(POOL).ok_or("animation base overflow")?;
     let mut seen = [0u64; COUNT / 64];
-    // Read each referenced group once per tick. The reader enforces the
-    // source bounds. Reuse storage, never cached native bytes.
-    let mut offsets = [usize::MAX; COUNT / BLOCK];
-    let mut filled = 0;
+    // Only the visibility, links and effect fields are needed on
+    // every live slot. Fetch angles separately for visible children.
+    let mut slot = [0u8; 0x5fc];
+    let mut covered_groups = [false; COUNT / BLOCK];
+    let mut groups = 0;
     let mut writes = 0;
     for list in ACTIVE {
         let mut node = word(memory, manager + list).ok_or("missing active list")? as usize;
         while node != 0 {
             let index = index_of(manager, node, 0x50c)?;
             mark(&mut seen, index)?;
-            let start = &mut offsets[index / BLOCK];
-            if *start == usize::MAX {
-                let address = block_address(manager, index);
-                covered(checkpoint, address)?;
-                let end = filled + BLOCK * STRIDE;
-                if end > MAX_BLOCKS * BLOCK * STRIDE {
+            if !covered_groups[index / BLOCK] {
+                covered(checkpoint, block_address(manager, index))?;
+                groups += 1;
+                if groups > MAX_BLOCKS {
                     return Err("animation read budget exceeded");
                 }
-                if scratch.len() < end {
-                    scratch.resize(end, 0);
-                }
-                if !memory.read(address, &mut scratch[filled..end]) {
-                    return Err("unreadable active sprite group");
-                }
-                *start = filled;
-                filled = end;
+                covered_groups[index / BLOCK] = true;
             }
-            let at = *start + (index % BLOCK) * STRIDE;
-            let slot = &scratch[at..at + STRIDE];
             let address = pool + index * STRIDE;
+            if !memory.read(address + 0x4ac, &mut slot[0x4ac..]) {
+                return Err("unreadable active sprite");
+            }
+            let slot = &slot;
             if u32_at(slot, 0x50c) != address {
                 return Err("invalid active sprite");
             }
@@ -347,8 +370,12 @@ pub(super) fn rotations(
             if !wraps_child(slot) {
                 continue;
             }
+            let mut angles = [0; 12];
+            if !memory.read(address + 0x3c, &mut angles) {
+                return Err("unreadable sprite angles");
+            }
             for axis in [0x3c, 0x40, 0x44] {
-                let value = u32_at(slot, axis) as u32;
+                let value = u32_at(&angles, axis - 0x3c) as u32;
                 let wrapped = local_angle(f32::from_bits(value)).to_bits();
                 if value != wrapped {
                     apply(address + axis, wrapped);
@@ -567,6 +594,30 @@ pub(super) fn placement_visibility(data: &[u8], offset: usize, old: &[u8]) -> bo
 mod tests {
     use super::*;
     #[test]
+    fn dirty_physical_page_covers_both_unaligned_sprite_blocks() {
+        let mut dirty = vec![false; LEN.div_ceil(PAGE)];
+        for index in (0..COUNT).step_by(BLOCK) {
+            let boundary = block_address(0, index) + BLOCK * STRIDE;
+            let tail = (BLOCK * STRIDE) % PAGE;
+            let i = boundary / PAGE;
+            dirty[i] = true;
+            assert_eq!(
+                written(&dirty, boundary - tail, tail),
+                !boundary.is_multiple_of(PAGE)
+            );
+            assert!(written(&dirty, boundary, PAGE));
+            assert!(!written(&dirty, boundary + PAGE, PAGE));
+            dirty[i] = false;
+            dirty[i + 1] = true;
+            assert_eq!(
+                written(&dirty, boundary, PAGE),
+                !boundary.is_multiple_of(PAGE)
+            );
+            dirty[i + 1] = false;
+        }
+    }
+
+    #[test]
     fn only_the_placement_draw_bit_is_ignored() {
         let mut data = vec![0u8; 0x600];
         data[..2].copy_from_slice(&7u16.to_le_bytes());
@@ -651,14 +702,9 @@ mod tests {
                 .insert(None, address, Kind::Core("sprites"), &data)
                 .unwrap();
             let mut changed = Vec::new();
-            let result = rotations(
-                &stage,
-                manager,
-                &stage,
-                &mut Vec::new(),
-                &mut Vec::new(),
-                |addr, value| changed.push((addr, value)),
-            );
+            let result = rotations(&stage, manager, &stage, &mut Vec::new(), |addr, value| {
+                changed.push((addr, value))
+            });
             assert_eq!(changed, vec![(address + 0x44, 0xbec919a0)]);
             assert_eq!(result.is_err(), cycle);
         }

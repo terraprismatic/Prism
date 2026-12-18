@@ -235,7 +235,7 @@ impl Run {
             return Err("late restore mismatch");
         }
         if branch.retain && recording {
-            rebase_pools(first, &live)?;
+            rebase_pools(first, &live, self.tasks[0].owner)?;
         }
         // The repeat does not capture. Its writes accumulate against the
         // final recording, which is the next live capture's predecessor.
