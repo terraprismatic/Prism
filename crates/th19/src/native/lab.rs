@@ -212,7 +212,7 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
     if selected.is_some() {
         // Priority 35 inlines the release rather than calling the usual
         // wrapper. Observe the destructor's optional child release too.
-        for (rva, name) in [
+        let releases = [
             (0x10b375, "enemy_free"),
             (0x10ab40, "enemy_child_free"),
             (0x10b47a, "enemy_manager_free"),
@@ -225,7 +225,22 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
             (0x11c891, "world_1_free"),
             (0x11c209, "world_2_free"),
             (0x11b44a, "world_3_free"),
-        ] {
+        ];
+        // Priority 29 unlinks each child and runs its virtual destructor
+        // with flag zero before the final release. Priority 36 also
+        // destroys a segment owned by each supported laser.
+        let network_releases = [
+            (0x13b363, "attack_free"),
+            (0x13bbe6, "attack_free"),
+            (0x13d0e6, "attack_free"),
+            (0x1308c4, "laser_free"),
+            (0x162b4, "laser_segment_free"),
+        ];
+        for (rva, name) in releases.into_iter().chain(
+            network_releases
+                .into_iter()
+                .filter(|_| crate::native::network_lab()),
+        ) {
             let mut site = layout::FREE;
             site.rva = rva;
             site.name = name;

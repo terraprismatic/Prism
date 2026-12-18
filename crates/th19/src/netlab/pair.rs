@@ -345,6 +345,29 @@ mod tests {
     }
 
     #[test]
+    fn session_and_initial_world_must_match_before_play() {
+        for mismatch in [true, false] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let start = move |listener: Option<TcpListener>, token, world| {
+                let seat = usize::from(listener.is_none());
+                let wire = Wire::connect(listener, port, token)?;
+                Pair::start(wire, seat, [world; 32], Script::Short).map(|_| ())
+            };
+            let host = std::thread::spawn(move || start(Some(listener), 123, 1));
+            let guest = start(None, if mismatch { 456 } else { 123 }, 2);
+            let host = host.join().unwrap();
+            if mismatch {
+                assert_eq!(host, Err("wrong local session"));
+                assert!(guest.is_err());
+            } else {
+                assert_eq!(host, Err("different initial native worlds or rules"));
+                assert_eq!(host, guest);
+            }
+        }
+    }
+
+    #[test]
     fn two_sockets_match_every_confirmation_and_catch_one_bad_frame() {
         for corrupt in [false, true] {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

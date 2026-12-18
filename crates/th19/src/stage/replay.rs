@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::sync::Mutex;
 use trial::Allocations;
 mod animations;
+mod attacks;
 mod ecl;
 mod late;
 mod loop_test;
@@ -479,6 +480,9 @@ fn read_stage(
         .ok_or("no world task")?
         .owner;
     capture_world(&mut stage, prior, memory, live, root, scratch)?;
+    if crate::native::network_lab() {
+        attacks::capture(&mut stage, prior, base, live)?;
+    }
     for (&address, r) in &stage.regions {
         if matches!(
             r.kind,
@@ -1307,6 +1311,8 @@ fn check_links(
             ],
             Kind::Manager(_, 22) => &[0x35e8, 0x35ec, 0x35f0],
             Kind::Manager(_, 35) => &[0x4b50],
+            Kind::Manager(_, 29) => &[0x18],
+            Kind::Core("attack_controller") => &[0, 0xcc, 0xd0],
             Kind::Manager(_, 34) => &[0x3c, 0x64, 0x8c],
             Kind::Core("world_1") => &[0x50, 0x54, 0x58],
             Kind::Core("world_2") => &[0x94, 0x98, 0x9c],

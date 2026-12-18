@@ -69,8 +69,23 @@ if ($ReferenceLog) {
     }
 }
 $advances = @(0,0)
+$hits = @(0,0)
+$lostLives = @(0,0)
 $unequal = 0
 $active = 0
+$attackFrames = 0
+$laserFrames = 0
+$lasers = $a.Start.initial.PSObject.Properties.Name -contains 'laser_state'
+$fields = @('frame','inputs','rng','table','wave','players','combat','enemies','actors','bullets','shots')
+$attacks = $a.Start.initial.PSObject.Properties.Name -contains 'attack_state'
+if ($attacks) { $fields += @('attacks','attack_state') }
+if ($lasers) { $fields += @('lasers','laser_state') }
+foreach ($run in $runs) {
+    if (($run.Start.initial.PSObject.Properties.Name -contains 'attack_state') -ne $attacks -or
+        ($run.Start.initial.PSObject.Properties.Name -contains 'laser_state') -ne $lasers) {
+        throw 'Different native state formats'
+    }
+}
 for ($i=0; $i -le $through; $i++) {
     $state = $a.Worlds[$i]
     $frame = $i + $a.Start.frame
@@ -78,19 +93,34 @@ for ($i=0; $i -le $through; $i++) {
         $state.wave.cursor.Count -ne 2 -or $state.wave.next.Count -ne 2 -or $state.combat.lives.Count -ne 2 -or
         $state.combat.state.Count -ne 2 -or $state.enemies.Count -ne 2 -or $state.bullets.Count -ne 2 -or
         $state.actors.Count -ne 2 -or $state.shots.Count -ne 2) { throw "Incomplete native state at frame $frame" }
-    foreach ($hash in (@($state.table) + $state.actors + $state.shots)) {
+    $hashes = @($state.table) + $state.actors + $state.shots
+    if ($attacks) {
+        if ($state.attacks.Count -ne 2 -or $state.attack_state.Count -ne 2) { throw "Incomplete attacks at frame $frame" }
+        $hashes += $state.attack_state
+        if ($state.attacks[0] + $state.attacks[1] -gt 0) { $attackFrames++ }
+    }
+    if ($lasers) {
+        if ($state.lasers.Count -ne 2 -or $state.laser_state.Count -ne 2) { throw "Incomplete lasers at frame $frame" }
+        $hashes += $state.laser_state
+        if ($state.lasers[0] + $state.lasers[1] -gt 0) { $laserFrames++ }
+    }
+    foreach ($hash in $hashes) {
         if ($hash -cnotmatch '^[a-f0-9]{64}$') { throw "Invalid world hash at frame $frame" }
     }
     foreach ($run in $runs[1..($runs.Count-1)]) {
         $other = $run.Worlds[$i]
-        foreach ($field in 'frame','inputs','rng','table','wave','players','combat','enemies','actors','bullets','shots') {
+        foreach ($field in $fields) {
             Assert-PrismEqual $state.$field $other.$field "$($run.Mode) frame $frame $field"
         }
     }
     if ($state.bullets[0] + $state.bullets[1] -gt 0) { $active++ }
     if ($state.wave.cursor[0] -ne $state.wave.cursor[1]) { $unequal++ }
     foreach ($side in 0,1) {
-        if ($i -gt 0 -and $state.wave.cursor[$side] -ne $a.Worlds[$i-1].wave.cursor[$side]) { $advances[$side]++ }
+        if ($i -eq 0) { continue }
+        $previous = $a.Worlds[$i-1]
+        if ($state.wave.cursor[$side] -ne $previous.wave.cursor[$side]) { $advances[$side]++ }
+        if ($state.combat.state[$side] -eq 4 -and $previous.combat.state[$side] -eq 1) { $hits[$side]++ }
+        if ($previous.combat.lives[$side] -eq $state.combat.lives[$side]+1) { $lostLives[$side]++ }
     }
 }
 [pscustomobject]@{
@@ -106,8 +136,12 @@ for ($i=0; $i -le $through; $i++) {
     HostGuestOver20Ms = $runs[0..1].Summary.FramesOver20Ms -join '/'
     ConfirmedUpdates = $through
     Corrections = $a.Summary.Corrections + $b.Summary.Corrections
+    Hits = $hits -join '/'
+    LostLives = $lostLives -join '/'
     WaveChanges = $advances -join '/'
     DifferentCursorFrames = $unequal
     BulletFrames = $active
+    AttackFrames = $(if ($attacks) { $attackFrames })
+    LaserFrames = $(if ($lasers) { $laserFrames })
     OnTimeReference = [bool]$ReferenceLog
 }

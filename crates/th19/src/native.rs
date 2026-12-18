@@ -48,6 +48,11 @@ use crate::stage::{
 mod lab;
 
 #[cfg(feature = "offline-lab")]
+pub(crate) fn network_lab() -> bool {
+    lab::MODE.get().is_some_and(|m| m.network().is_some())
+}
+
+#[cfg(feature = "offline-lab")]
 fn track_births() -> bool {
     use crate::stage::replay::Mode;
     lab::MODE
@@ -424,7 +429,7 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
         return std::ptr::null_mut();
     };
     #[cfg(feature = "offline-lab")]
-    if lab::MODE.get().is_some_and(|m| m.network().is_some())
+    if network_lab()
         && crate::stage::watch::supported(size)
         && let Some(registry) = TRACKED.get()
         && let Ok(mut live) = registry.lock()

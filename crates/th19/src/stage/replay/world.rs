@@ -17,6 +17,10 @@ pub(super) struct World {
     actors: [String; 2],
     bullets: [usize; 2],
     shots: [String; 2],
+    attacks: [usize; 2],
+    attack_state: [String; 2],
+    lasers: [usize; 2],
+    laser_state: [String; 2],
 }
 
 fn get(stage: &Stage, address: usize) -> Result<usize> {
@@ -110,9 +114,86 @@ fn shot_hash(stage: &Stage, pool: usize, side: usize) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
+fn attack_hash(stage: &Stage, base: usize, root: usize) -> Result<(usize, String)> {
+    let owner = attacks::controller(stage, root)?;
+    let mut hash = Sha256::new();
+    let mut count = 0;
+    digest_fields(
+        &mut hash,
+        stage,
+        get(stage, root + 0x38)?,
+        &[0x20, 0x24, 0x28, 0x30, 0x34, 0x40],
+    )?;
+    digest_fields(
+        &mut hash,
+        stage,
+        owner,
+        &[4, 8, 0xc, 0x88, 0x8c, 0x90, 0xb0, 0xb4, 0xc0, 0xcc],
+    )?;
+    let mut node = get(stage, owner + attacks::HEAD)?;
+    while node != 0 {
+        let address = node.checked_sub(attacks::NODE).ok_or("missing attack")?;
+        let class = get(stage, address)?
+            .checked_sub(base)
+            .ok_or("unknown attack")?;
+        hash.update((class as u32).to_le_bytes());
+        digest_fields(
+            &mut hash,
+            stage,
+            address,
+            &[
+                0x10, 0x14, 0x18, 0x40, 0x4c, 0x54, 0x58, 0x5c, 0x60, 0x6c, 0x70, 0x74, 0x78, 0x774,
+            ],
+        )?;
+        count += 1;
+        if count > MAX_ENEMIES {
+            return Err("cyclic attack list");
+        }
+        node = get(stage, node + 4)?;
+    }
+    Ok((count, format!("{:x}", hash.finalize())))
+}
+
+fn laser_hash(stage: &Stage, base: usize, root: usize) -> Result<(usize, String)> {
+    let manager = attacks::laser_manager(stage, root)?;
+    let count = get(stage, manager + 0x38)?;
+    let mut link = get(stage, manager + 0x14)?;
+    let mut hash = Sha256::new();
+    for _ in 0..count {
+        let laser = link.checked_sub(8).ok_or("missing laser")?;
+        let class = get(stage, laser)?
+            .checked_sub(base)
+            .ok_or("unknown laser")?;
+        hash.update((class as u32).to_le_bytes());
+        digest_fields(
+            &mut hash,
+            stage,
+            laser,
+            &[
+                0x18, 0x1c, 0x20, 0x24, 0x28, 0x2c, 0x38, 0x3c, 0x60, 0x64, 0x68, 0x84, 0x94, 0x87c,
+            ],
+        )?;
+        digest_fields(
+            &mut hash,
+            stage,
+            get(stage, laser + 0x868)?,
+            &[0, 4, 8, 0x18, 0x1c, 0x24, 0x38],
+        )?;
+        link = get(stage, link + 4)?;
+    }
+    if link != 0 {
+        return Err("invalid confirmed laser list");
+    }
+    Ok((count, format!("{:x}", hash.finalize())))
+}
+
 impl World {
     pub(super) fn read(stage: &Stage, base: usize) -> Result<Self> {
         let mut players = [[0; 8]; 2];
+        let mut lasers = [0; 2];
+        let mut laser_state: [String; 2] = Default::default();
+        let mut attacks = [0; 2];
+        let mut attack_state: [String; 2] = Default::default();
         let mut actors = [String::new(), String::new()];
         let mut shots = [String::new(), String::new()];
         for side in 0..2 {
@@ -129,6 +210,8 @@ impl World {
                 get(stage, player + 0x6f8)? as i32,
                 get(stage, player + 0x2070)? as i32,
             ];
+            (lasers[side], laser_state[side]) = laser_hash(stage, base, root)?;
+            (attacks[side], attack_state[side]) = attack_hash(stage, base, root)?;
             actors[side] = actor_hash(stage, get(stage, root + 8)?, side)?;
             shots[side] = shot_hash(stage, get(stage, root)?, side)?;
         }
@@ -144,6 +227,10 @@ impl World {
             actors,
             bullets: stage.bullets,
             shots,
+            attacks,
+            attack_state,
+            lasers,
+            laser_state,
         })
     }
 }

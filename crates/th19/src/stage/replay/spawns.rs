@@ -222,10 +222,28 @@ pub(super) fn end_prediction() -> Result<Branch> {
     })
 }
 
+fn tracked_size(len: usize) -> bool {
+    matches!(
+        len,
+        ENEMY_LEN
+            | 0x1978
+            | 0x1f88
+            | 0x3c
+            | 0x77c
+            | 0x7b8
+            | 0x78
+            | 0x6ec
+            | 0xa0
+            | 0x1208
+            | 0x10
+            | 0x108
+    )
+}
+
 /// # Safety
 /// This must be a fresh allocation with exactly len bytes of storage.
 pub(crate) unsafe fn record(ptr: *mut u8, len: usize, serial: u64) {
-    if !matches!(len, ENEMY_LEN | 0x78 | 0x6ec | 0xa0 | 0x1208 | 0x10 | 0x108) {
+    if !tracked_size(len) {
         return;
     }
     TAPE.with_borrow_mut(|t| {
@@ -254,7 +272,7 @@ pub(crate) unsafe fn record(ptr: *mut u8, len: usize, serial: u64) {
 // An unexpected allocation falls through to the regular allocator, advances
 // its sequence and cancels the trial before another task can run.
 pub(crate) fn take(len: usize, registry: &Mutex<Allocations>) -> Option<*mut u8> {
-    if !matches!(len, ENEMY_LEN | 0x78 | 0x6ec | 0xa0 | 0x1208 | 0x10 | 0x108) {
+    if !tracked_size(len) {
         return None;
     }
     TAPE.with_borrow_mut(|t| {
