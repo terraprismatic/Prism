@@ -141,6 +141,11 @@ pub fn check_running(folder: &std::path::Path, expected: Fingerprint, rules: Rul
 }
 
 fn single_game() -> Option<u32> {
+    let pids = running_games().ok()?;
+    (pids.len() == 1).then(|| pids[0])
+}
+
+pub fn running_games() -> io::Result<Vec<u32>> {
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
     };
@@ -148,7 +153,7 @@ fn single_game() -> Option<u32> {
     unsafe {
         let handle = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if handle == INVALID_HANDLE_VALUE {
-            return None;
+            return Err(io::Error::last_os_error());
         }
         let snapshot = Process(handle);
         let mut entry = PROCESSENTRY32W {
@@ -156,18 +161,21 @@ fn single_game() -> Option<u32> {
             ..Default::default()
         };
         let mut next = Process32FirstW(snapshot.0, &mut entry);
-        let mut pid = None;
+        if next == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut pids = Vec::new();
         while next != 0 {
             if String::from_utf16_lossy(&entry.szExeFile)
                 .split('\0')
-                .next()?
+                .next()
+                .unwrap_or_default()
                 .eq_ignore_ascii_case("th19.exe")
-                && pid.replace(entry.th32ProcessID).is_some()
             {
-                return None;
+                pids.push(entry.th32ProcessID);
             }
             next = Process32NextW(snapshot.0, &mut entry);
         }
-        pid
+        Ok(pids)
     }
 }

@@ -209,6 +209,13 @@ fn laser_hash(stage: &Stage, base: usize, root: usize) -> Result<(usize, String)
 }
 
 impl World {
+    pub(super) fn knockout(&self) -> bool {
+        (0..2).any(|s| self.combat.lives[s] == 0 && self.combat.state[s] == 2)
+    }
+    pub(super) fn index_from(&self, start: u32) -> usize {
+        (self.frame - start) as usize
+    }
+
     pub(super) fn read(stage: &Stage, base: usize) -> Result<Self> {
         let mut players = [[0; 8]; 2];
         let mut lasers = [0; 2];

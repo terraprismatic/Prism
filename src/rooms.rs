@@ -188,6 +188,19 @@ impl ConnectedRoom {
         )
     }
 
+    pub(crate) async fn send_trial(&self, packet: &impl Serialize) -> Result<(), RoomError> {
+        let json = serde_json::to_string(packet)?;
+        if json.len() > MAX_SIGNAL {
+            return Err(RoomError::Protocol("Trial packet too large".into()));
+        }
+        self.control.send_text(json).await?;
+        Ok(())
+    }
+
+    pub(crate) fn trial_messages(&mut self) -> &mut mpsc::Receiver<Vec<u8>> {
+        &mut self.messages
+    }
+
     pub fn take_game_socket(&mut self) -> Option<RoomSocket> {
         self.compatibility.as_ref().ok()?;
         let socket = self.socket.take()?;
@@ -321,9 +334,10 @@ async fn connect_with_policy(
         .await?,
     );
 
+    let mut signaling = Exchange::Server(&mut signal);
     let outcome = tokio::select! {
         _ = &mut cancel => Err(RoomError::Cancelled),
-        result = connect_peer(&connection, &mut signal, &plan, manifest) => result,
+        result = connect_peer(&connection, &mut signaling, &plan, manifest) => result,
     };
     if outcome.is_err() {
         let _ = connection.close().await;
@@ -331,17 +345,55 @@ async fn connect_with_policy(
     outcome
 }
 
-async fn connect_peer<S>(
+/// Offline signaling for two friends exchanging one private offer and
+/// one answer. The same peer connection and manifest checks run either way.
+pub struct Invitation {
+    pub outgoing: oneshot::Sender<String>,
+    pub incoming: oneshot::Receiver<String>,
+}
+
+enum Exchange<'a> {
+    Server(&'a mut Signaling),
+    Manual(Option<oneshot::Sender<String>>, oneshot::Receiver<String>),
+}
+
+pub async fn direct(
+    plan: RoomPlan,
+    manifest: &Manifest,
+    invitation: Invitation,
+    stun: Option<String>,
+) -> Result<ConnectedRoom, RoomError> {
+    plan.validate(manifest)?;
+    let ice_servers = stun
+        .into_iter()
+        .map(|url| RTCIceServer {
+            urls: vec![url],
+            ..Default::default()
+        })
+        .collect();
+    let connection = Arc::new(
+        APIBuilder::new()
+            .build()
+            .new_peer_connection(RTCConfiguration {
+                ice_servers,
+                ..Default::default()
+            })
+            .await?,
+    );
+    let mut signal = Exchange::Manual(Some(invitation.outgoing), invitation.incoming);
+    let result = connect_peer(&connection, &mut signal, &plan, manifest).await;
+    if result.is_err() {
+        let _ = connection.close().await;
+    }
+    result
+}
+
+async fn connect_peer(
     connection: &Arc<RTCPeerConnection>,
-    signal: &mut S,
+    signal: &mut Exchange<'_>,
     plan: &RoomPlan,
     manifest: &Manifest,
-) -> Result<ConnectedRoom, RoomError>
-where
-    S: StreamExt<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
-        + SinkExt<WsMessage, Error = tokio_tungstenite::tungstenite::Error>
-        + Unpin,
-{
+) -> Result<ConnectedRoom, RoomError> {
     let role = plan.role;
     let control = connection
         .create_data_channel(
@@ -377,7 +429,7 @@ where
             let _ = game_opened.send(());
         })
     }));
-    let (control_send, mut messages) = mpsc::channel(8);
+    let (control_send, mut messages) = mpsc::channel(128);
     control.on_message(Box::new(move |message| {
         let queue = control_send.clone();
         Box::pin(async move {
@@ -424,7 +476,11 @@ where
     }
 
     timed(
-        CONNECT_WAIT,
+        if matches!(signal, Exchange::Manual(..)) && role == Role::Guest {
+            ROOM_WAIT
+        } else {
+            CONNECT_WAIT
+        },
         "Could not establish a direct or relayed peer connection.",
         open,
     )
@@ -577,14 +633,23 @@ async fn selected_route(connection: &RTCPeerConnection) -> Route {
     }
 }
 
-async fn receive_description<S>(
-    signal: &mut S,
+async fn receive_description(
+    signal: &mut Exchange<'_>,
     timeout: Duration,
-) -> Result<RTCSessionDescription, RoomError>
-where
-    S: StreamExt<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
-{
-    match next_signal(signal, timeout).await? {
+) -> Result<RTCSessionDescription, RoomError> {
+    let packet = match signal {
+        Exchange::Server(socket) => next_signal(*socket, timeout).await?,
+        Exchange::Manual(_, rx) => {
+            let text = timed(ROOM_WAIT, "Invitation expired", rx)
+                .await?
+                .map_err(|_| RoomError::Cancelled)?;
+            if text.len() > MAX_SIGNAL {
+                return Err(RoomError::Protocol("Invitation too large".into()));
+            }
+            serde_json::from_str(&text)?
+        }
+    };
+    match packet {
         Signal::Description { sdp } => Ok(*sdp),
         _ => Err(RoomError::Protocol(
             "Expected a connection offer or answer.".to_owned(),
@@ -620,14 +685,11 @@ where
     .await?
 }
 
-async fn send_description<S>(
+async fn send_description(
     connection: &RTCPeerConnection,
-    signal: &mut S,
+    signal: &mut Exchange<'_>,
     description: RTCSessionDescription,
-) -> Result<(), RoomError>
-where
-    S: SinkExt<WsMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
-{
+) -> Result<(), RoomError> {
     let mut gathering = connection.gathering_complete_promise().await;
     connection.set_local_description(description).await?;
     timed(
@@ -640,11 +702,15 @@ where
         .local_description()
         .await
         .ok_or_else(|| RoomError::Protocol("Missing local connection description.".to_owned()))?;
-    signal
-        .send(WsMessage::Text(
-            serde_json::to_string(&Signal::Description { sdp: Box::new(sdp) })?.into(),
-        ))
-        .await?;
+    let text = serde_json::to_string(&Signal::Description { sdp: Box::new(sdp) })?;
+    match signal {
+        Exchange::Server(socket) => socket.send(WsMessage::Text(text.into())).await?,
+        Exchange::Manual(tx, _) => tx
+            .take()
+            .ok_or(RoomError::Cancelled)?
+            .send(text)
+            .map_err(|_| RoomError::Cancelled)?,
+    }
     Ok(())
 }
 

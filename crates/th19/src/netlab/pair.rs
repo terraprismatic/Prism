@@ -66,7 +66,7 @@ impl Wire {
         self.receive()
     }
 
-    fn send(&mut self, value: &impl Serialize) -> Result<()> {
+    pub(crate) fn send(&mut self, value: &impl Serialize) -> Result<()> {
         let bytes = bincode::DefaultOptions::new()
             .with_limit(MAX_BATCH as u64)
             .serialize(value)
@@ -77,7 +77,7 @@ impl Wire {
             .map_err(|_| "local peer stopped")
     }
 
-    fn receive<T: serde::de::DeserializeOwned>(&mut self) -> Result<T> {
+    pub(crate) fn receive<T: serde::de::DeserializeOwned>(&mut self) -> Result<T> {
         let mut header = [0; 2];
         self.0
             .read_exact(&mut header)

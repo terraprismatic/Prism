@@ -8,3 +8,4 @@ pub use prism_rollback as rollback;
 pub mod room_server;
 pub mod rooms;
 pub mod th19_replay;
+pub mod trial;

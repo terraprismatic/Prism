@@ -1,6 +1,7 @@
-//! Local-only Steam replay lab. Each connected process owns a GGRS seat,
-//! private native checkpoints and a stream of confirmed world checksums.
+//! Steam replay adapter. The private trial delegates its GGRS seat to
+//! the local launcher. Checkpoints stay in the game process.
 use super::*;
+use crate::bridge::{Decision, Request};
 use crate::input::InputBlock;
 use crate::netlab::{
     BASE_RTT_MS, Match, Script, Stats, TAIL,
@@ -19,6 +20,7 @@ pub(crate) struct Settings {
     pub seed: Option<[u32; 4]>,
     pub reference: bool,
     pub pair: Option<(u16, u128)>,
+    pub bridge: Option<(u16, u128)>,
 }
 
 pub(crate) static P1_RECORDING: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
@@ -66,6 +68,7 @@ pub(crate) struct Config<'a> {
     pub script: Script,
     pub seed: Option<[u32; 4]>,
     pub pair: Option<(u16, u128)>,
+    pub bridge: Option<(u16, u128)>,
 }
 
 pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
@@ -80,6 +83,7 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
         script: Script::Short,
         seed: None,
         pair: None,
+        bridge: None,
     };
     for line in lines {
         if !matches!(
@@ -136,6 +140,17 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
                 return None;
             }
             config.tape = Some(inputs);
+        } else if let Some(raw) = line.strip_prefix("bridge=") {
+            let (port, key) = raw.split_once(',')?;
+            let port = port.parse::<u16>().ok()?;
+            if port == 0
+                || config.bridge.is_some()
+                || key.len() != 32
+                || !key.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return None;
+            }
+            config.bridge = Some((port, u128::from_str_radix(key, 16).ok()?));
         } else if let Some(raw) = line.strip_prefix("delay=") {
             let delay = raw.parse::<u8>().ok()?;
             if delay > prism_rollback::MAX_DELAY || config.delay.replace(delay).is_some() {
@@ -179,7 +194,19 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
     {
         return None;
     }
-    if live && config.pair.is_none() {
+    if config.bridge.is_some()
+        && (!live
+            || config.delay.is_none()
+            || config.pair.is_some()
+            || config.seed.is_some()
+            || !matches!(
+                mode,
+                "offline-host-single-auto" | "offline-guest-single-auto"
+            ))
+    {
+        return None;
+    }
+    if live && config.pair.is_none() && config.bridge.is_none() {
         return None;
     }
     if config.human
@@ -194,6 +221,16 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
 }
 
 fn join(settings: Settings, before: [u32; 4]) -> Result<[u32; 4]> {
+    if let Some((port, token)) = settings.bridge {
+        let mut wire = Wire::connect(None, port, token)?;
+        wire.send(&Request::Seed(before))?;
+        let seed = wire.receive()?;
+        if !valid_seed(seed) || (settings.seat == 0 && before != seed) {
+            return Err("launcher seed rejected");
+        }
+        *WIRE.lock().map_err(|_| "lost launcher socket")? = Some(wire);
+        return Ok(seed);
+    }
     let proposed = settings.seed.unwrap_or(before);
     let Some((port, token)) = settings.pair else {
         return Ok(proposed);
@@ -219,6 +256,9 @@ pub(crate) fn prepare(base: usize, settings: Settings) {
         let Some(mut rules) = crate::versus::Rules::read(memory, base) else {
             end(Err("missing duel rules"))
         };
+        if settings.bridge.is_some() {
+            rules = crate::versus::Rules::default();
+        }
         rules.minutes = 5;
         rules.lives = [2; 2];
         let words = rules.encode().expect("validated rules");
@@ -235,7 +275,9 @@ pub(crate) fn prepare(base: usize, settings: Settings) {
         Ok(seed) => seed,
         Err(reason) => end(Err(reason)),
     };
-    if settings.seed.is_some() || settings.pair.is_some() && settings.seat == 1 {
+    if settings.seed.is_some()
+        || (settings.pair.is_some() || settings.bridge.is_some()) && settings.seat == 1
+    {
         for (rva, value) in layout::RNG_WORDS.into_iter().zip(seed) {
             // SAFETY: Four aligned image globals of verified v1.10c.
             // No address or offset comes from the other game.
@@ -302,9 +344,71 @@ pub(crate) fn after_poll(base: usize) {
     }
 }
 
+struct Connected {
+    wire: Wire,
+    submitted: Vec<u32>,
+    hashes: Vec<[u8; 32]>,
+    confirmed: usize,
+    matched: usize,
+    wait_us: u64,
+}
+
+impl Connected {
+    fn start(mut wire: Wire, digest: [u8; 32]) -> Result<Self> {
+        wire.send(&Request::Ready(digest))?;
+        if wire.receive::<[u8; 32]>()? != digest {
+            return Err("launcher rejected initial world");
+        }
+        Ok(Self {
+            wire,
+            submitted: Vec::new(),
+            hashes: Vec::new(),
+            confirmed: 0,
+            matched: 0,
+            wait_us: 0,
+        })
+    }
+
+    fn advance(&mut self, input: u32, delay: usize, seat: usize) -> Result<crate::netlab::Plan> {
+        let frame = self.submitted.len();
+        let input = u8::try_from(input).map_err(|_| "invalid local mask")?;
+        self.wire.send(&Request::Frame {
+            frame,
+            input,
+            hashes: std::mem::take(&mut self.hashes),
+        })?;
+        let d: Decision = self.wire.receive()?;
+        self.submitted.push(input.into());
+        d.validate(&self.submitted, delay, seat, self.confirmed, self.matched)?;
+        self.confirmed = d.confirmed;
+        self.matched = d.matched;
+        self.wait_us = d.wait_us;
+        let mut confirmed = [d.matched; 2];
+        confirmed[seat] = d.confirmed;
+        let mut depths = [0; 2];
+        depths[seat] = d.redo.len();
+        Ok(crate::netlab::Plan {
+            frame,
+            confirmed,
+            depths,
+            redo: d.redo,
+            next: d.next,
+        })
+    }
+
+    fn end(&mut self, knockout: bool) -> Result<usize> {
+        self.wire.send(&Request::End {
+            knockout,
+            hashes: std::mem::take(&mut self.hashes),
+        })?;
+        self.wire.receive()
+    }
+}
+
 enum Driver {
     Local(Box<Match>),
     Live(Box<Pair>),
+    Connected(Connected),
     Reference,
 }
 
@@ -375,15 +479,20 @@ impl Run {
             if duel && (rules.minutes != 5 || rules.lives != [2; 2] || rules.difficulty != 3) {
                 return Err("wrong duel rules");
             }
+            if settings.bridge.is_some()
+                && (rules != crate::versus::Rules::default() || now.frame != 420)
+            {
+                return Err("unexpected trial settings or late start");
+            }
             let initial = world::World::read(present, base)?;
             report(
-                json!({"event":"network_start","frame":now.frame,"seat":seat,"base_rtt_ms":BASE_RTT_MS,
-                "seed":START.get(),"seed_override":settings.seed.is_some() || (settings.pair.is_some() && seat==1),
+                json!({"event":"network_start","frame":now.frame,"seat":seat,"bridge":settings.bridge.is_some(),"base_rtt_ms":settings.bridge.is_none().then_some(BASE_RTT_MS),
+                "seed":START.get(),"seed_override":settings.seed.is_some() || ((settings.pair.is_some() || settings.bridge.is_some()) && seat==1),
                 "paired":settings.pair.is_some(),"pipeline":if settings.pair.is_some() {PIPELINE} else {0},"reference":reference,
                 "rules":rules,"initial":initial,"duel":duel,"live_pair":matches!(script,Script::Live(_)),"human_p1":settings.human,"recorded_p1_ticks":P1_RECORDING.get().map(Vec::len),"tape":crate::netlab::TAPE.get(),
                 "delay":delay,"ticks":script.ticks(),"single_pass":!audit}),
             );
-            let driver = if settings.pair.is_some() {
+            let driver = if settings.pair.is_some() || settings.bridge.is_some() {
                 let wire = WIRE
                     .lock()
                     .map_err(|_| "paired socket unavailable")?
@@ -401,13 +510,17 @@ impl Run {
                     &initial,
                     crate::netlab::TAPE.get(),
                 ));
-                Driver::Live(Box::new(Pair::start(
-                    wire,
-                    seat,
-                    digest,
-                    script,
-                    delay as u8,
-                )?))
+                if settings.bridge.is_some() {
+                    Driver::Connected(Connected::start(wire, digest)?)
+                } else {
+                    Driver::Live(Box::new(Pair::start(
+                        wire,
+                        seat,
+                        digest,
+                        script,
+                        delay as u8,
+                    )?))
+                }
             } else if reference {
                 Driver::Reference
             } else {
@@ -479,6 +592,21 @@ impl Run {
                     })?;
                     (pair.stats(), Some(counts), pair.matched)
                 }
+                Driver::Connected(link) => {
+                    session.worlds.collect(
+                        &self.history,
+                        base,
+                        session.start.frame,
+                        link.confirmed.min(session.ticks),
+                        &mut tail,
+                    )?;
+                    link.hashes.extend(tail.iter().map(checksum));
+                    let n = link.end(false)?;
+                    if n < script.ticks() + session.delay || n > session.worlds.through {
+                        return Err("incomplete trial");
+                    }
+                    (Stats::default(), Some([n, n]), n)
+                }
                 Driver::Reference => (Stats::default(), None, 0),
             };
             let verified = final_counts.map_or(session.verified, |counts| counts[0].min(counts[1]));
@@ -524,7 +652,7 @@ impl Run {
         let submitted = if let Script::Live(limit) = script {
             Some(if session.ticks >= limit {
                 0
-            } else if settings.human && seat == 0 {
+            } else if settings.human && (settings.bridge.is_some() || seat == 0) {
                 HUMAN_INPUT.get()
             } else {
                 bots::local_input(present, base, session.ticks, seat)?
@@ -535,6 +663,9 @@ impl Run {
         let plan = match &mut session.driver {
             Driver::Local(pair) => pair.advance(seat)?,
             Driver::Live(pair) => pair.advance(submitted)?,
+            Driver::Connected(link) => {
+                link.advance(submitted.ok_or("missing local input")?, session.delay, seat)?
+            }
             Driver::Reference
                 if matches!(script, Script::Duel(_)) && crate::netlab::TAPE.get().is_none() =>
             {
@@ -661,6 +792,26 @@ impl Run {
             );
             return Err(reason);
         }
+        if let Driver::Connected(link) = &mut session.driver {
+            for w in &worlds {
+                link.hashes.push(checksum(w));
+                if w.knockout() {
+                    let matched = link.end(true)?;
+                    if matched != w.index_from(session.start.frame) {
+                        return Err("unverified knockout");
+                    }
+                    report(
+                        json!({"event":"confirmed_knockout","frame":frame,"matched":matched,"worlds":worlds}),
+                    );
+                    end(Ok(()));
+                }
+            }
+            if link.wait_us >= 1000 || session.ticks.is_multiple_of(60) {
+                report(
+                    json!({"event":"bridge_progress","matched":link.matched,"wait_us":link.wait_us,"frame":frame}),
+                );
+            }
+        }
         session.native_frame = state.frame();
         session.poll = prior.clone();
         session.poll.advance(plan.next);
@@ -729,6 +880,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bridge_is_exclusive_and_needs_an_agreed_delay() {
+        let marker = "offline-guest-single-auto\nlive=300\nhuman\ndelay=2\nbridge=9123,0123456789abcdef0123456789abcdef";
+        assert!(parse_marker(marker).unwrap().bridge.is_some());
+        for bad in [
+            marker.replace("9123,", "0,"),
+            marker.replace("delay=2\n", ""),
+            marker.replace("single-auto", "auto"),
+            format!("{marker}\npair=1234,0123456789abcdef0123456789abcdef"),
+        ] {
+            assert!(parse_marker(&bad).is_none(), "{bad}");
+        }
+    }
     #[test]
     fn live_seats_require_a_pair_and_no_input_tape() {
         let host = "offline-host-single-auto\nlive=300\npair=0,12345678123456781234567812345678";

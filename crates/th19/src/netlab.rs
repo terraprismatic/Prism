@@ -1,11 +1,10 @@
 //! GGRS sessions with a virtual 60 Hz clock. Local tests use an in-memory
 //! link. The paired lab moves the same packets between two processes.
-use crate::simulation::{from_native, to_native};
+use crate::simulation::{Timeline, from_native};
 use bincode::Options;
-use ggrs::{Frame, Message, NonBlockingSocket};
-use prism_rollback::{Buttons, Rollback, Seat, Simulation, Tick, packet_codec, recommended_delay};
+use ggrs::{Message, NonBlockingSocket};
+use prism_rollback::{Rollback, Seat, Tick, packet_codec, recommended_delay};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -118,48 +117,6 @@ fn delivery(sender: usize, sent: usize, latency: usize) -> Option<usize> {
         _ => 0,
     };
     Some(sent + latency + jitter)
-}
-
-// A GGRS save identifies the prefix of the input stream. The native
-// dispatcher owns a separate, strictly local ring of corresponding stages.
-#[derive(Default)]
-struct Timeline {
-    words: Vec<[u32; 2]>,
-    hash: u128,
-    confirmed: usize,
-}
-
-impl Simulation for Timeline {
-    type Snapshot = (usize, u128);
-    fn capture(&mut self) -> std::result::Result<(Self::Snapshot, u128), String> {
-        Ok(((self.words.len(), self.hash), self.hash))
-    }
-    fn restore(&mut self, &(len, hash): &Self::Snapshot) -> std::result::Result<(), String> {
-        if len < self.confirmed || len > self.words.len() {
-            return Err("invalid input rewind".into());
-        }
-        self.words.truncate(len);
-        self.hash = hash;
-        Ok(())
-    }
-    fn step(&mut self, frame: Frame, inputs: [Buttons; 2]) -> std::result::Result<(), String> {
-        if self.words.len() != frame as usize {
-            return Err("nonconsecutive input stream".into());
-        }
-        let words = inputs.map(to_native);
-        let mut digest = Sha256::new();
-        digest.update(self.hash.to_le_bytes());
-        for word in words {
-            digest.update(word.to_le_bytes());
-        }
-        self.hash = u128::from_le_bytes(digest.finalize()[..16].try_into().unwrap());
-        self.words.push(words);
-        Ok(())
-    }
-    fn confirm_through(&mut self, frame: Frame) -> std::result::Result<(), String> {
-        self.confirmed = frame as usize + 1;
-        Ok(())
-    }
 }
 
 // Different changing directions, fire, focus and release on both sides.

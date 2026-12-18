@@ -1,5 +1,7 @@
 //! Touhou 19 v1.10c frame layout and diagnostics.
 
+#[cfg(feature = "simulation")]
+pub mod bridge;
 pub mod input;
 pub mod layout;
 pub mod movement;

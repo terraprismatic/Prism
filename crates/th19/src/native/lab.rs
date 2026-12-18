@@ -1,5 +1,5 @@
 //! Local Human vs Human test module for the th19loader ABI.
-//! Never included in the distributed DLL. Only the v1.10c Steam executable
+//! Included in the opt-in private trial DLL. Only the v1.10c Steam executable
 //! and the specific original call instructions below are supported.
 use super::*;
 use std::sync::atomic::AtomicBool;
@@ -125,6 +125,7 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
             seed,
             reference: marker == "offline-reference-auto",
             pair: config.pair,
+            bridge: config.bridge,
             script: config.script,
         }))
     };
@@ -184,7 +185,9 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
     {
         return false;
     }
-    let log = if config.pair.is_some() && marker.starts_with("offline-guest") {
+    let log = if (config.pair.is_some() || config.bridge.is_some())
+        && marker.starts_with("offline-guest")
+    {
         "modules/prism-guest.jsonl"
     } else {
         "modules/prism-lab.jsonl"
@@ -393,6 +396,15 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
                 std::process::abort();
             }
         }
+    }
+    // The two-window WebRTC smoke test is the only bridge mode using
+    // local bots. Human peers always keep the normal Steam mutex.
+    if config.bridge.is_some()
+        && !config.human
+        && marker.starts_with("offline-host")
+        && !allow_second_window(native.base)
+    {
+        std::process::exit(1);
     }
     let port = if let Some((0, _)) = config.pair {
         let Ok(port) = crate::stage::replay::network::listen() else {

@@ -82,3 +82,45 @@ impl Simulation for Sample {
         Ok(())
     }
 }
+
+// A GGRS save identifies the prefix of the input stream. The native
+// dispatcher owns a separate, strictly local ring of corresponding stages.
+#[derive(Default)]
+pub struct Timeline {
+    pub(crate) words: Vec<[u32; 2]>,
+    hash: u128,
+    pub(crate) confirmed: usize,
+}
+
+impl Simulation for Timeline {
+    type Snapshot = (usize, u128);
+    fn capture(&mut self) -> std::result::Result<(Self::Snapshot, u128), String> {
+        Ok(((self.words.len(), self.hash), self.hash))
+    }
+    fn restore(&mut self, &(len, hash): &Self::Snapshot) -> std::result::Result<(), String> {
+        if len < self.confirmed || len > self.words.len() {
+            return Err("invalid input rewind".into());
+        }
+        self.words.truncate(len);
+        self.hash = hash;
+        Ok(())
+    }
+    fn step(&mut self, frame: Frame, inputs: [Buttons; 2]) -> std::result::Result<(), String> {
+        if self.words.len() != frame as usize {
+            return Err("nonconsecutive input stream".into());
+        }
+        let words = inputs.map(to_native);
+        let mut digest = Sha256::new();
+        digest.update(self.hash.to_le_bytes());
+        for word in words {
+            digest.update(word.to_le_bytes());
+        }
+        self.hash = u128::from_le_bytes(digest.finalize()[..16].try_into().unwrap());
+        self.words.push(words);
+        Ok(())
+    }
+    fn confirm_through(&mut self, frame: Frame) -> std::result::Result<(), String> {
+        self.confirmed = frame as usize + 1;
+        Ok(())
+    }
+}

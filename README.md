@@ -1,6 +1,8 @@
 # Prism for Touhou 19
 
-Prism is a Windows development preview. It connects two players, negotiates Versus rules and runs an input and movement test over WebRTC. **Online TH19 matches are still in development.** The launcher does not drive the game or restore live rounds.
+Prism is a Windows development preview. The standard launcher connects two players, negotiates Versus rules and runs an input and movement test over WebRTC.
+
+**[Private Steam trial](docs/private-trial.md)** — The separate `prism-versus.exe` test build connects two native v1.10c games over WebRTC for one Reimu vs. Marisa round. It checks the installations and adapter builds, agrees on the seed and delay, and compares confirmed gameplay hashes. Start here for a private test with a friend. Cross-country play and complete competitive rounds remain unverified.
 
 The [offline development module](docs/rollback.md#two-independent-games) can run two Steam v1.10c games side by side, synchronize their round seed, simulate delayed inputs and compare confirmed gameplay after native rollback. A third, independent game can replay the same inputs on time to check the result. The tests use scripted controls, close the games afterward and stay out of the preview package.
 
@@ -79,7 +81,9 @@ For standalone v1.10c, `prism-check rollback-layout GAME_FOLDER` checks the on-d
 
 The experimental `stage-probe` command is for offline development on stock **standalone** v1.10c. It temporarily changes selected player and enemy data inside the staged game. It can terminate that game if it cannot verify restoration. It has been tested with private buffers only. See the [probe details](docs/rollback.md#standalone-restore-probe) before use.
 
-On **Steam v1.10c**, the separate [offline rollback lab](docs/rollback.md#committing-late-inputs-to-a-live-match) can apply simulated late movement and fire to a running local match and check that the game continues from the correction. The preview package excludes this experimental module. Online matches remain unavailable.
+On **Steam v1.10c**, the separate [offline rollback lab](docs/rollback.md#committing-late-inputs-to-a-live-match) can apply simulated late movement and fire to a running local match and check that the game continues from the correction. The standard preview package excludes this experimental module.
+
+Build the [private trial](docs/private-trial.md) with `./scripts/package-versus.ps1 -LoaderSource path/to/junowen` using the pinned checkout and compiled loader described in the guide. The script checks the exact loader digest and includes the loader source and license. The resulting `dist/Prism-Versus-Trial-win64.zip` contains no game files. After a trial, compare logs with `python scripts/verify-versus.py path/to/prism-lab.jsonl path/to/prism-guest.jsonl --export controls.json`. The export contains the seed, rules, delay and verified input prefix. Interrupted runs return a failure status even if that prefix matches.
 
 ## Host a signaling endpoint
 
