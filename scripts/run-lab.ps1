@@ -1,7 +1,7 @@
 # Run a bounded offline test on a clean, windowed Steam installation.
 param(
     [Parameter(Mandatory)][string]$Loader,
-    [ValidateSet('late','stream','host','guest','pair','reference','pressure','waves','loop','sequence','order')][string]$Mode = 'late',
+    [ValidateSet('cpu','late','stream','host','guest','pair','reference','pressure','waves','loop','sequence','order')][string]$Mode = 'late',
     [string]$RoundSeed,
     [string]$Steam = "${env:ProgramFiles(x86)}\Steam",
     [string]$Game = "$Steam\steamapps\common\th19",
@@ -17,7 +17,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($WithReference -and $Mode -ne 'pair') { throw 'Use -WithReference with -Mode pair' }
-if ($Mode -eq 'pair') { $Navigate = $true }
+if ($Mode -in 'cpu','pair') { $Navigate = $true }
 if ($P1Log) {
     if (!$HumanP1 -or $RoundSeed) { throw 'Use -P1Log with -HumanP1 and omit -RoundSeed' }
     $buttons = [Collections.Generic.List[byte]]::new()
@@ -68,7 +68,7 @@ if ($RoundSeed) {
     }
 }
 if ($SinglePass -and $Mode -notin 'host','guest','pair') { throw 'Use -SinglePass only with host, guest or pair' }
-if ($Fire -and $Mode -in 'host','guest','reference','pair') { throw 'The network lab scripts both players. Omit -Fire.' }
+if ($Fire -and $Mode -in 'cpu','host','guest','reference','pair') { throw 'The network lab scripts both players. Omit -Fire.' }
 if ($Fire -and !$Navigate) { throw 'Use -Navigate with -Fire' }
 $repo = Split-Path -Parent $PSScriptRoot
 $Loader = (Get-Item -LiteralPath $Loader).FullName
@@ -100,7 +100,7 @@ if ((Get-Process th19 -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath
 New-Item -ItemType Directory -Path $mods | Out-Null
 try {
     [IO.File]::Copy($lab, $plugin)
-    $auto = $Navigate -and $Mode -in 'host','guest','pair','reference'
+    $auto = $Navigate -and $Mode -in 'cpu','host','guest','pair','reference'
     $marker = if ($Mode -eq 'pair') { 'offline-host' } else { "offline-$Mode" }
     if ($SinglePass) { $marker += '-single' }
     if ($auto) { $marker += '-auto' }
@@ -151,7 +151,7 @@ try {
     try {
         if ($Navigate -and !$auto) { & "$PSScriptRoot\play-lab.ps1" -Fire:$Fire }
     } catch { Write-Warning $_.Exception.Message }
-    if (!$process.WaitForExit(120000 + 30 * $DuelTicks)) {
+    if (!$process.WaitForExit(120000 + 30 * $DuelTicks + 360000 * [int]($Mode -eq 'cpu'))) {
         Write-Warning 'Lab still open. Waiting for the game to close before archiving.'
         $process.WaitForExit()
     }
@@ -173,6 +173,10 @@ try {
 $logPath = Join-Path $archive 'modules\prism-lab.jsonl'
 Get-Content -LiteralPath $logPath -Tail 2
 if ($null -ne $process.ExitCode -and $process.ExitCode -ne 0) { throw "Lab failed with exit code $($process.ExitCode)" }
+if ($Mode -eq 'cpu') {
+    & "$PSScriptRoot\verify-cpu.ps1" -Log $logPath
+    return
+}
 if ($Mode -in 'late','stream') {
     $rows = & "$PSScriptRoot\verify-late.ps1" -Log $logPath -Stream:($Mode -eq 'stream') -RequireFire:$Fire
     $rows | Measure-Object -Property Depth,Spawns,Removed,DifferentBirthTicks,DifferentEnemyTicks,

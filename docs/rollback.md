@@ -124,6 +124,12 @@ For these modes, `-Navigate` selects the `-auto` marker and pulses the game's ow
 
 The selected seat supplies both players' predicted inputs to the live device poll. An arriving correction rewinds to the first wrong prediction and reruns the native tasks with the updated input pair for each tick. The lab replaces every checkpoint in that interval, including any still-unconfirmed frames. A subsequent correction can rewind into that replacement history. The second pass checks each corrected stage against the first, including input clocks, enemy and effect lifetimes, combat state and RNG. The next live dispatch must advance from the adopted input state. A gap, failed capture or lost round ends the test. The verifier reconstructs the edited timeline, checks that confirmed inputs never change and independently validates the button sequence.
 
+### Observe native CPU pressure
+
+Run `./scripts/run-lab.ps1 -Loader target/lab-30/d3d9.dll -Mode cpu` with Steam v1.10c closed and configured for 640x480 windowed. The menu driver selects Seiran versus Sanae in CPU vs CPU on Lunatic with five minutes and two lives. After selection both players use TH19's AI. The lab ends at the first knockout or the 18,000 native frame limit. The launcher runs `scripts/verify-cpu.ps1` on the archived JSONL.
+
+One round ended at native frame 12,895 with 13,831 recorded updates, 24 holds and 936 held updates. During holds the gameplay button words stayed constant while device buttons could change. The verifier checks that distinction and consecutive update numbers. Peak combined counts were 1,711 bullets, 146 enemies and 103 lasers at separate points. This observation log includes both input streams, RNG, positions and populations. It does not certify deterministic input playback, rollback support for these characters or performance during resimulation.
+
 ### Record and replay an automated duel
 
 On clean Steam v1.10c, close the game and select 640x480 windowed mode before testing. Leave both players idle. The first command records an on-time reference. The second reads the verified button pairs, starts two games and compares their confirmed worlds against each other and the recording.

@@ -9,6 +9,7 @@ const STEAM: [u8; 28] = [
     0xbe, 0xa3, 0xb8, 0x3e, 0xbf, 0x35, 0x1f, 0x24, 0xcb, 0x66, 0xaf, 0x64,
 ];
 pub(super) static MODE: OnceLock<crate::stage::replay::Mode> = OnceLock::new();
+pub(super) static CPU: AtomicBool = AtomicBool::new(false);
 static AUTO_MENU: AtomicBool = AtomicBool::new(false);
 static VERIFIED: AtomicBool = AtomicBool::new(false);
 
@@ -125,6 +126,10 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         }))
     };
     let selected = match marker {
+        "offline-cpu-auto" => {
+            CPU.store(true, Ordering::Relaxed);
+            None
+        }
         "offline-versus" => None,
         "offline-replay" => Some(Mode::Stable),
         "offline-spawns" => Some(Mode::Spawn),
@@ -199,6 +204,8 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
                 delete_pool as *const (),
             ));
         }
+    }
+    if CPU.load(Ordering::Relaxed) || selected.is_some_and(|m| m.network().is_some()) {
         sites.push((
             layout::CallSite {
                 name: "lab_device_poll",
@@ -453,13 +460,57 @@ fn menu_input(base: usize) {
     else {
         return;
     };
-    let action = match (screen, cursor, count, mode, matchup, p1, p2) {
-        (1, 0, 8, ..) | (8, 0..=2, 4, 2, 0, ..) => [0x20, 0, 0x20],
-        (1, 1, 8, ..) | (9, 0, 5, ..) | (8, 3, 4, 2, 0, ..) | (11, 0, 19, 2, 0, 0, 0..=1) => {
-            [1, 0, 1]
+    let action = if CPU.load(Ordering::Relaxed) {
+        report(json!({"event":"cpu_menu","state":[screen,cursor,count,mode,matchup,p1,p2]}));
+        let button = match (screen, cursor) {
+            (1, 0) | (9, 0..=1) | (8, 0..=2) => 32,
+            (1, 1) | (9, 2) | (8, 3) => 1,
+            (11, _) if mode == 2 && matchup == 2 && count == 19 => {
+                let read = |a| crate::observe::word(&LocalMemory, a);
+                let Some(app) = read(base + layout::APP_ROOT) else {
+                    return;
+                };
+                let Some((_, _, menu)) = update_tasks(&LocalMemory, app as usize)
+                    .and_then(|list| list.into_iter().find(|t| t.0 == 11))
+                else {
+                    return;
+                };
+                let (Some(a), Some(b)) = (read(menu + 0x104), read(menu + 0x1dc)) else {
+                    return;
+                };
+                report(json!({"event":"cpu_selection","ids":[a,b]}));
+                let Some(button) = cpu_button(p1, p2, a, b) else {
+                    return;
+                };
+                if p1 == 1 && p2 == 0 && b == 2 {
+                    let Some(mut rules) = Rules::read(&LocalMemory, base) else {
+                        return;
+                    };
+                    rules.minutes = 5;
+                    rules.lives = [2, 2];
+                    let Some(words) = rules.encode() else {
+                        return;
+                    };
+                    for (offset, value) in versus::RULE_WORDS.into_iter().zip(words).skip(1) {
+                        // SAFETY: Verified Steam character selection, active session words only.
+                        unsafe { ((base + offset) as *mut u32).write_volatile(value) };
+                    }
+                    report(json!({"event":"cpu_seed","rng":Round::rng(&LocalMemory,base)}));
+                }
+                button
+            }
+            _ => return,
+        };
+        [button, 0, button]
+    } else {
+        match (screen, cursor, count, mode, matchup, p1, p2) {
+            (1, 0, 8, ..) | (8, 0..=2, 4, 2, 0, ..) => [0x20, 0, 0x20],
+            (1, 1, 8, ..) | (9, 0, 5, ..) | (8, 3, 4, 2, 0, ..) | (11, 0, 19, 2, 0, 0, 0..=1) => {
+                [1, 0, 1]
+            }
+            (11, 0, 19, 2, 0, 1, 0) => [0, 1, 0],
+            _ => return,
         }
-        (11, 0, 19, 2, 0, 1, 0) => [0, 1, 0],
-        _ => return,
     };
     if action == [0, 1, 0]
         && let Some(settings) = MODE.get().and_then(|m| m.network())
@@ -517,4 +568,115 @@ fn menu_state(
         p1,
         p2,
     ))
+}
+
+// Read both character cursors before every pulse. A menu transition
+// can swallow an input, so do not rely on a timed sequence of presses.
+fn cpu_button(p1: u32, p2: u32, a: u32, b: u32) -> Option<u32> {
+    match (p1, p2, a, b) {
+        (0, 0, 0 | 2, _) => Some(32),
+        (0, 0, 5, _) => Some(128),
+        (0, 0, 6, _) => Some(1),
+        (1, 0, 6, 1) => Some(64),
+        (1, 0, 6, 0) => Some(32),
+        (1, 0, 6, 2) | (1, 1, 6, 2) => Some(1),
+        _ => None,
+    }
+}
+
+fn cpu_side(base: usize, side: usize) -> Option<serde_json::Value> {
+    let read = |a| crate::observe::word(&LocalMemory, a);
+    let root = base + layout::P1_ROOT - 4 + side * 0x3c;
+    let pool = read(root)? as usize;
+    let player = read(root + 4)? as usize;
+    let enemies = read(root + 8)? as usize;
+    let lasers = read(root + 0x14)? as usize;
+    let input = base + layout::P1_INPUT + side * layout::INPUT_BLOCK_LEN;
+    let mut node = read(pool + 0x8156d8)? as usize;
+    let mut bullets = 0;
+    while node != 0 {
+        let offset = node.checked_sub(pool + 0x60)?;
+        if !offset.is_multiple_of(0x1088) || offset / 0x1088 >= 2000 || bullets >= 2000 {
+            return None;
+        }
+        bullets += 1;
+        node = read(node + 4)? as usize;
+    }
+    let mut actors = 0;
+    node = read(enemies + 0x4b50)? as usize;
+    while node != 0 {
+        if actors >= 256 {
+            return None;
+        }
+        actors += 1;
+        node = read(node + 4)? as usize;
+    }
+    Some(
+        json!({"buttons":read(input)?,"game":read(input+0x29c)?,"wave":read(enemies+0x42ac)?,
+    "enemies":actors,"bullets":bullets,"lasers":read(lasers+0x38)?,"state":read(player+0x10)?,
+    "position":[read(player+0x698)? as i32,read(player+0x69c)? as i32]}),
+    )
+}
+
+// Separate passive collector. No scripted gameplay, checkpoint writes,
+// dedicated projectile pools or speculative replay in CPU mode.
+pub(super) fn cpu_update(base: usize) {
+    static POLLS: AtomicU32 = AtomicU32::new(0);
+    static ACTIVE: AtomicU32 = AtomicU32::new(0);
+    let read = |a| crate::observe::word(&LocalMemory, a);
+    let n = POLLS.fetch_add(1, Ordering::Relaxed);
+    let fail = |why: &str| -> ! {
+        report(json!({"event":"cpu_error","reason":why}));
+        std::process::exit(2)
+    };
+    if n > 25000 || (n > 2000 && ACTIVE.load(Ordering::Relaxed) == 0) {
+        fail("CPU timeout");
+    }
+    let Some(round) = read(base + layout::ROUND_ROOT).filter(|p| *p != 0) else {
+        return;
+    };
+    let Some(frame) = read(round as usize + layout::ROUND_FRAME).filter(|x| *x > 0) else {
+        return;
+    };
+    let t = ACTIVE.fetch_add(1, Ordering::Relaxed);
+    let s = base + layout::VERSUS_GLOBALS;
+    if t == 0 {
+        let rules = Rules::read(&LocalMemory, base);
+        let chars = [read(s + 12), read(s + 212)];
+        let matchup = read(base + layout::MATCHUP);
+        report(json!({"event":"cpu_start","rules":rules,"matchup":matchup,"chars":chars}));
+        if matchup != Some(2)
+            || read(base + layout::MODE) != Some(2)
+            || chars != [Some(6), Some(2)]
+            || !rules.is_some_and(|r| r.minutes == 5 && r.difficulty == 3 && r.lives == [2, 2])
+        {
+            fail("wrong CPU match");
+        }
+    }
+    let lives = [read(s + 0x54), read(s + 0xc8 + 0x54)];
+    let sides = [cpu_side(base, 0), cpu_side(base, 1)];
+    if sides.iter().any(Option::is_none) {
+        fail("unreadable CPU side");
+    }
+    report(
+        json!({"event":"cpu_tick","index":t,"frame":frame,"rng":Round::rng(&LocalMemory,base),"lives":lives,"sides":sides}),
+    );
+    if (frame > 420 && lives.contains(&Some(0))) || frame >= 18000 {
+        report(json!({"event":"cpu_end","updates":t+1,"frame":frame,"lives":lives}));
+        std::process::exit(0);
+    }
+}
+
+#[cfg(test)]
+mod cpu_tests {
+    use super::cpu_button;
+    #[test]
+    fn cpu_confirms_only_seiran_then_sanae() {
+        for a in 0..20 {
+            assert_eq!(cpu_button(0, 0, a, 1) == Some(1), a == 6);
+            for b in 0..20 {
+                assert_eq!(cpu_button(1, 0, a, b) == Some(1), a == 6 && b == 2);
+            }
+        }
+    }
 }

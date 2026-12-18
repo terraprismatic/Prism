@@ -298,6 +298,11 @@ pub unsafe extern "thiscall" fn prism_run_update(app: *mut c_void) -> i32 {
 
 fn observe_update(base: usize, app: usize, step: impl FnOnce() -> i32) -> i32 {
     #[cfg(feature = "offline-lab")]
+    if lab::CPU.load(Ordering::Relaxed) {
+        lab::cpu_update(base);
+        return step();
+    }
+    #[cfg(feature = "offline-lab")]
     if let Some(&mode) = lab::MODE.get() {
         if let Some(registry) = TRACKED.get() {
             crate::stage::replay::observe(&LocalMemory, base, registry, mode);
