@@ -397,6 +397,34 @@ unsafe extern "C" fn poll_devices() -> i32 {
             menu_input(base);
         }
     }
+    if MODE
+        .get()
+        .and_then(|m| m.network())
+        .is_some_and(|s| s.human)
+        && Round::human_versus(&LocalMemory, base).is_some_and(|r| r.frame < 420)
+    {
+        // Match the neutral preroll of the two replay processes even
+        // when P1 starts firing as soon as the stage appears.
+        for (input, previous) in [
+            (layout::P1_INPUT, layout::P1_PREVIOUS),
+            (layout::P2_INPUT, layout::P2_PREVIOUS),
+        ] {
+            let mut bytes = [0; layout::INPUT_BLOCK_LEN];
+            if LocalMemory.read(base + previous, &mut bytes)
+                && let Some(block) = crate::input::InputBlock::decode(&bytes)
+            {
+                let neutral = block.device_poll(0);
+                // SAFETY: Same verified player device blocks as menu_input.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        neutral.words().as_ptr(),
+                        (base + input) as *mut u32,
+                        neutral.words().len(),
+                    );
+                }
+            }
+        }
+    }
     crate::stage::replay::network::after_poll(base);
     result
 }

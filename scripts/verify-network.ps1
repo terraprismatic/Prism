@@ -5,7 +5,7 @@ param([Parameter(Mandatory)][string]$Log, [Parameter(Mandatory)][ValidateSet('ho
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $events = @(Get-Content -LiteralPath $Log | ForEach-Object { ConvertFrom-Json -InputObject $_ } |
-    Where-Object { $_.event -notin 'replay_search','menu_input' })
+    Where-Object { $_.event -notin 'replay_search','menu_input','task_change' })
 if ($events.Count -lt 4 -or $events[-1].event -ne 'replay_end' -or $events[-1].result.PSObject.Properties.Name -notcontains 'Ok') {
     throw 'Incomplete or failed network lab'
 }

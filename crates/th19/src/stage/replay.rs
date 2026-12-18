@@ -50,6 +50,17 @@ struct Task {
 }
 
 fn schedule(memory: &impl GameMemory, base: usize, registry: &Allocations) -> Result<Vec<Task>> {
+    read_schedule(memory, base, registry, false)
+}
+
+// A forward-only recorder never calls task callbacks itself. Temporary
+// tasks and disabled callbacks can coexist with the known stage owners.
+fn read_schedule(
+    memory: &impl GameMemory,
+    base: usize,
+    registry: &Allocations,
+    recording: bool,
+) -> Result<Vec<Task>> {
     let app = word(memory, base + layout::APP_ROOT).ok_or("missing app")? as usize;
     if word(memory, app + 0x54) != Some(0) {
         return Err("non-gameplay dispatcher");
@@ -71,7 +82,15 @@ fn schedule(memory: &impl GameMemory, base: usize, registry: &Allocations) -> Re
             continue;
         }
         if ORDER.get(tasks.len()) != Some(&priority) || u32_at(&task, 4) & 2 == 0 {
-            return Err("different or disabled task");
+            report(
+                json!({"event":"task_change","expected":ORDER.get(tasks.len()),"priority":priority,"flags":u32_at(&task,4),"callback":u32_at(&task,8).checked_sub(base)}),
+            );
+            if !recording {
+                return Err("different or disabled task");
+            }
+            if ORDER.get(tasks.len()) != Some(&priority) {
+                continue;
+            }
         }
         let (_, rva, len) = EXTRA
             .iter()
@@ -527,7 +546,8 @@ impl Run {
     ) -> Result<()> {
         let capture_start = Instant::now();
         let mut live = registry.lock().map_err(|_| "registry unavailable")?;
-        let tasks = schedule(memory, base, &live)?;
+        let recording = mode.network().is_some_and(|s| s.human && s.reference);
+        let tasks = read_schedule(memory, base, &live, recording)?;
         let spawning = mode != Mode::Stable;
         if (!spawning && self.generation != live.sequence())
             || self.tasks != tasks
@@ -552,12 +572,29 @@ impl Run {
             if rebase_pools(&stage, &live)? != 4 {
                 return Err("expected four dedicated projectile pools");
             }
-            animations::reserve_session(
-                &mut stage,
+            if !recording {
+                animations::reserve_session(
+                    &mut stage,
+                    memory,
+                    self.tasks[0].owner,
+                    &mut self.history.scratch,
+                )?;
+            }
+        }
+        if recording {
+            // No speculative allocation lifetime checks or rollback writes.
+            if self.history.frames.len() >= 2 {
+                pages::discard(self.history.frames.pop_front().unwrap());
+            }
+            self.history.push(stage);
+            drop(live);
+            return self.network_update(
                 memory,
-                self.tasks[0].owner,
-                &mut self.history.scratch,
-            )?;
+                base,
+                registry,
+                mode.network().unwrap(),
+                capture_start,
+            );
         }
         let script_addr = base + 0x2374f0;
         let capture_us = capture_start.elapsed().as_micros() as u64;
