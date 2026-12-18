@@ -155,16 +155,10 @@ impl Stage {
         self.round.frame
     }
 
-    fn insert(
-        &mut self,
-        prior: Option<&Self>,
-        start: usize,
-        kind: Kind,
-        bytes: &[u8],
-    ) -> Result<()> {
-        let end = start.checked_add(bytes.len()).ok_or("address overflow")?;
+    fn check_region(&self, start: usize, len: usize) -> Result<()> {
+        let end = start.checked_add(len).ok_or("address overflow")?;
         if start == 0
-            || bytes.is_empty()
+            || len == 0
             || end > u32::MAX as usize
             || self
                 .regions
@@ -174,6 +168,17 @@ impl Stage {
         {
             return Err("invalid or overlapping stage regions");
         }
+        Ok(())
+    }
+
+    fn insert(
+        &mut self,
+        prior: Option<&Self>,
+        start: usize,
+        kind: Kind,
+        bytes: &[u8],
+    ) -> Result<()> {
+        self.check_region(start, bytes.len())?;
         let previous = prior
             .and_then(|s| s.regions.get(&start))
             .filter(|r| r.kind == kind && r.len == bytes.len());
@@ -217,19 +222,24 @@ impl Stage {
     }
 }
 
+#[cfg(test)]
 fn bullet_count(pool: &[u8], base: usize) -> Result<usize> {
-    let mut node = u32_at(pool, 0x8156d8);
+    count_bullets(base, |offset| u32_at(pool, offset))
+}
+
+fn count_bullets(base: usize, read: impl Fn(usize) -> usize) -> Result<usize> {
+    let mut node = read(0x8156d8);
     let mut count = 0;
     while node != 0 {
         let at = node.checked_sub(base).ok_or("bullet node outside pool")?;
         if !(0x60..0x60 + 2000 * 0x1088).contains(&at)
             || !(at - 0x60).is_multiple_of(0x1088)
-            || u32_at(pool, at) != node
+            || read(at) != node
             || count >= 2000
         {
             return Err("inconsistent bullet list");
         }
-        node = u32_at(pool, at + 4);
+        node = read(at + 4);
         count += 1;
     }
     Ok(count)
@@ -274,6 +284,7 @@ fn capture_stage(
     round: Round,
     prior: Option<&Stage>,
     buffer: &mut Vec<u8>,
+    mut capture_pool: impl FnMut(&mut Stage, usize, Kind, usize) -> Result<bool>,
 ) -> Result<Stage> {
     let app = word(memory, base + layout::APP_ROOT).ok_or("no application")? as usize;
     let tasks = update_tasks(memory, app).ok_or("no task list")?;
@@ -322,16 +333,23 @@ fn capture_stage(
             if buffer.len() < len.max(ENEMY_LEN) {
                 buffer.resize(len.max(ENEMY_LEN), 0);
             }
-            let data = &mut buffer[..len];
-            if !memory.read(address, data) {
-                return Err("unreadable manager");
+            let kind = Kind::Manager(side, priority);
+            if !matches!(priority, 37 | 38) || !capture_pool(&mut stage, address, kind, len)? {
+                let data = &mut buffer[..len];
+                if !memory.read(address, data) {
+                    return Err("unreadable manager");
+                }
+                stage.insert(prior, address, kind, data)?;
             }
-            if u32_at(data, owner) != side || u32_at(data, owner + 4) != root {
+            // All offsets, including the linked bullet heads and next
+            // fields, are four-byte aligned within the fixed-size pools.
+            let pages = &stage.regions[&address].pages;
+            let read = |offset: usize| u32_at(&pages[offset / PAGE], offset % PAGE);
+            if read(owner) != side || read(owner + 4) != root {
                 return Err("manager has incorrect side or owner");
             }
-            stage.insert(prior, address, Kind::Manager(side, priority), data)?;
             if priority == 37 {
-                stage.bullets[side] = bullet_count(data, address)?;
+                stage.bullets[side] = count_bullets(address, read)?;
             }
             if priority == 35 {
                 capture_enemies(&mut stage, prior, memory, base, side, address, buffer)?;
@@ -370,7 +388,14 @@ impl History {
         }) {
             self.clear();
         }
-        let stage = capture_stage(memory, base, round, self.frames.back(), &mut self.scratch)?;
+        let stage = capture_stage(
+            memory,
+            base,
+            round,
+            self.frames.back(),
+            &mut self.scratch,
+            |_, _, _, _| Ok(false),
+        )?;
         self.push(stage);
         Ok(())
     }

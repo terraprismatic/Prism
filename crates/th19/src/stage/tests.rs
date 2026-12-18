@@ -207,3 +207,29 @@ fn page_comparison_covers_every_byte_and_handles_short_pages() {
     assert!(same_page(&a[..PAGE - 1], &b[..PAGE - 1]));
     assert!(!same_page(a, &b[..PAGE - 1]));
 }
+
+#[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+#[test]
+fn compare_only_live_pool_bytes_within_the_original_extent() {
+    let mut storage = vec![0x9au8; PAGE * 2 + 39];
+    let ptr = storage.as_mut_ptr();
+    let addr = ptr.addr();
+    let len = storage.len();
+    let mut live = trial::Allocations::default();
+    // SAFETY: storage stays allocated without resizing until remove.
+    unsafe { live.register(ptr, len) };
+    for offset in [0, PAGE, PAGE * 2] {
+        let mut page = storage[offset..len.min(offset + PAGE)].to_vec();
+        assert_eq!(live.same_bytes(addr, len, offset, &page), Ok(true));
+        for i in 0..page.len() {
+            page[i] ^= 1;
+            assert_eq!(live.same_bytes(addr, len, offset, &page), Ok(false));
+            page[i] ^= 1;
+        }
+    }
+    assert!(live.same_bytes(addr, len + 1, 0, &storage).is_err());
+    assert!(live.same_bytes(addr, len, 1, &storage).is_err());
+    assert!(live.same_bytes(addr, len, usize::MAX, &storage).is_err());
+    live.remove(ptr);
+    assert!(live.same_bytes(addr, len, 0, &storage).is_err());
+}

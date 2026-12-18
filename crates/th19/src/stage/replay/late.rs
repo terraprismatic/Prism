@@ -292,8 +292,8 @@ impl Run {
                 }
                 let after = &branch.frames[index + 1];
                 retire::finish(before, after, &live)?;
-                if !matches_checkpoint(memory, after, buffer) {
-                    return Err("corrected roster diverged during repeat");
+                if !verify_pages(memory, after, None, buffer, Some(&live)) {
+                    return Err("corrected checkpoint diverged during repeat");
                 }
             }
         }

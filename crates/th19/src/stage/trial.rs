@@ -73,6 +73,38 @@ impl Allocations {
         self.live.get(&address).map(|v| v.1)
     }
 
+    // The registry lock pins live storage. Only compare bytes in an
+    // exact-size registered allocation, never through a pointer from a
+    // saved stage. Native comparison handles opaque object padding without
+    // building a Rust slice over the game's uninitialized bytes.
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    pub(super) fn same_bytes(
+        &self,
+        key: usize,
+        len: usize,
+        offset: usize,
+        bytes: &[u8],
+    ) -> Result<bool> {
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn RtlCompareMemory(left: *const u8, right: *const u8, count: usize) -> usize;
+        }
+        let &(ptr, size, _) = self.live.get(&key).ok_or("unregistered pool")?;
+        if size != len || offset.checked_add(bytes.len()).is_none_or(|end| end > len) {
+            return Err("pool comparison out of bounds");
+        }
+        // SAFETY: register/bind guarantees the live allocation extent
+        // until remove. No game tasks run during this capture.
+        unsafe {
+            let address = std::ptr::with_exposed_provenance::<u8>(ptr).add(offset);
+            #[cfg(target_feature = "sse2")]
+            if bytes.len() == PAGE {
+                return Ok(equal_page(address, bytes.as_ptr()));
+            }
+            Ok(RtlCompareMemory(address, bytes.as_ptr(), bytes.len()) == bytes.len())
+        }
+    }
+
     #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
     pub(crate) fn summary(&self) -> (usize, usize, u64) {
         (
@@ -219,4 +251,54 @@ pub(crate) unsafe fn round_trip(
         pages: pages.len(),
         bytes: pages.iter().map(|p| p.current.len()).sum(),
     })
+}
+
+// Compare two readable 4096-byte ranges. Keep the raw object representation
+// in vector registers, exposing only an equality flag to Rust. The system
+// byte comparison is used for partial pages.
+#[cfg(all(
+    feature = "offline-lab",
+    windows,
+    target_arch = "x86",
+    target_feature = "sse2"
+))]
+unsafe fn equal_page(left: *const u8, right: *const u8) -> bool {
+    let mask: u32;
+    // SAFETY: The caller checked both extents. Each iteration reads
+    // exactly 64 unaligned bytes at offsets 0..4032 and writes no memory.
+    unsafe {
+        std::arch::asm!(
+            "pxor xmm0, xmm0",
+            "pxor xmm1, xmm1",
+            "2:",
+            "movdqu xmm2, [{a}+{i}]",
+            "movdqu xmm3, [{b}+{i}]",
+            "movdqu xmm4, [{a}+{i}+16]",
+            "movdqu xmm5, [{b}+{i}+16]",
+            "pxor xmm2, xmm3",
+            "pxor xmm4, xmm5",
+            "por xmm0, xmm2",
+            "por xmm1, xmm4",
+            "movdqu xmm2, [{a}+{i}+32]",
+            "movdqu xmm3, [{b}+{i}+32]",
+            "movdqu xmm4, [{a}+{i}+48]",
+            "movdqu xmm5, [{b}+{i}+48]",
+            "pxor xmm2, xmm3",
+            "pxor xmm4, xmm5",
+            "por xmm0, xmm2",
+            "por xmm1, xmm4",
+            "add {i}, 64",
+            "cmp {i}, {page}",
+            "jb 2b",
+            "por xmm0, xmm1",
+            "pxor xmm1, xmm1",
+            "pcmpeqb xmm0, xmm1",
+            "pmovmskb {mask}, xmm0",
+            a=in(reg) left,b=in(reg) right,
+            i=inout(reg) 0usize=>_,page=const PAGE,mask=lateout(reg) mask,
+            out("xmm0") _,out("xmm1") _,out("xmm2") _,out("xmm3") _,out("xmm4") _,out("xmm5") _,
+            options(nostack, readonly),
+        );
+    }
+    mask == 0xffff
 }

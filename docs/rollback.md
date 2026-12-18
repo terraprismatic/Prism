@@ -75,6 +75,8 @@ For a local development test use [th19loader at db097d8](https://github.com/prog
 | `offline-loop` | In one local round, correct 12 predictions at depths 4, 5, 6 and 7 in sequence. Leave P2 idle. |
 | `offline-late` | Apply 12 simulated late P2 inputs to the running match. Start each prediction at least ten live frames after the last correction. |
 | `offline-stream` | Apply 36 corrections. Queue the next input as soon as three live updates and a draw confirm the previous correction. |
+| `offline-host` | Play the host view of a local GGRS pair under simulated latency. Both players are scripted. |
+| `offline-guest` | Play the guest view in a separate local match with the same input schedule. |
 | `offline-waves` | Run the same loop with at least one original enemy spawn in every correction. Fire as P1 to increase activity. |
 | `offline-pressure` | Require births in all 12 windows. Predict left and fire for idle P2 and allocate enemies independently. Fire as P1. |
 | `offline-order` | Observe 1,200 consecutive updates without rewinding. Hold P1 fire and leave P2 idle, or leave both idle for a control. |
@@ -84,7 +86,7 @@ For a local development test use [th19loader at db097d8](https://github.com/prog
 | `offline-angles` | Detect a visible child sprite whose local angle needs wrapping before the live draw. Require no enemy births and repeat at depths 4 through 8. |
 | `offline-rng` | Require the secondary random stream to advance in the first four ticks and repeat at depths 4 through 8 |
 
-**Replay tests close the game automatically.** The loop, waves, pressure and late tests resume play between corrections and close after 12 verified corrections. Stream closes after 36. Other replay tests exit after one attempt. A failure after a rewind always terminates the test. Audio and presentation effects outside the checkpoint may be duplicated. The lab retries unsuitable windows until it has searched 1,800 eligible updates (3,600 for `offline-life`). At 60 FPS this takes about 37 seconds from round start, or 67 seconds for life loss, including the initial 420 frames. After the first loop correction, leaving active play ends the trial.
+**Replay tests close the game automatically.** The loop, waves, pressure and late tests resume play between corrections and close after 12 verified corrections. Stream closes after 36. The host and guest labs close after 318 consecutive live updates. Other replay tests exit after one attempt. A failure after a rewind always terminates the test. Audio and presentation effects outside the checkpoint may be duplicated. The lab retries unsuitable windows until it has searched 1,800 eligible updates (3,600 for `offline-life`). At 60 FPS this takes about 37 seconds from round start, or 67 seconds for life loss, including the initial 420 frames. After the first loop correction, leaving active play ends the trial.
 
 For tests that replay recorded inputs, look for `replay_begin`, two different sets of X coordinates in `prediction`, one `replayed` entry per corrected tick with empty `differences`, `corrected`, then a successful `replay_end`. The hit and life tests also log live state changes as `combat_observed` even during rejected windows. Those observations alone cannot establish a successful replay.
 
@@ -93,6 +95,43 @@ The optional PowerShell helper `./scripts/lab-menu.ps1` reports the current menu
 Run `./scripts/verify-replay.ps1 -Log path/to/prism-lab.jsonl` on a single session to check continuity, prediction divergence, corrected coordinates, per-task RNG changes, tick results and final completion. The script rejects incomplete logs and differences in RNG progress or angle wrap counts between passes of the same frame. For one-sided tests it also reports the horizontal correction in game pixels.
 
 For the passive `offline-order` test use `./scripts/verify-order.ps1 -Log path/to/prism-lab.jsonl`. Sampling starts once the wave table is populated at or after frame 60. The game exits after 1,200 samples. The script pairs selections by position in the sequence, so repeated wave IDs are separate events. Positive lead values mean P1 advanced earlier. A blank frame means that side had yet to reach the wave when recording stopped.
+
+### Network simulation in a local round
+
+Use the following test to check packet delivery without launching the game or connecting to another computer.
+
+```powershell
+cargo test --locked -p prism-th19 --features offline-lab netlab -- --nocapture
+```
+
+Two local peers use the launcher's GGRS driver and room packet codec. The handshake completes locally. The test then sets a base RTT of 66, 133, 166, 200, 233, 266, 333 or 433 ms. It rounds one-way travel up to whole 60 Hz ticks, adds 0 to 3 ticks of jitter, and drops one tick of traffic in each direction every 40 ticks. The two directions use different phases. GGRS gets only the packets that make it through. Every confirmed input is compared against the original script shifted by the automatic delay. The checksums cover input history. A prediction stall fails this particular workload. The separate blackout test in `tests/rollback.rs` checks that the driver waits at eight outstanding frames and recovers when traffic resumes.
+
+Protocol 3 exchanges a neutral frame before either player enters gameplay. GGRS can then use that frame as the reference for compressed input batches, even before the first delayed input is acknowledged. Its packet history also covers the maximum delay. A separate limit keeps gameplay speculation at eight frames. Game tick zero and the chosen input delay retain their usual meaning.
+
+Run the same experiment inside a clean, 640x480 windowed Steam v1.10c installation with the loader described above. Each command launches one game and archives the files when it exits. No public room, remote player or network service is involved.
+
+```powershell
+./scripts/run-lab.ps1 -Loader C:\path\to\d3d9.dll -Mode host -Navigate
+./scripts/run-lab.ps1 -Loader C:\path\to\d3d9.dll -Mode guest -Navigate
+./scripts/verify-network.ps1 -Log path/to/prism-lab.jsonl -Mode host
+```
+
+For these modes, `-Navigate` selects the `-auto` marker and pulses the game's own menu inputs on recognized screens. It chooses local Human vs Human, Lunatic and the default characters. Omit it to navigate manually. Leave both players idle. The test starts at round frame 420 and scripts both players for 300 ticks followed by 18 neutral ticks. The base RTT is 166 ms, giving one frame of input delay and five to eight ticks of packet travel each way. This is a virtual clock. Actual diagnostic time is longer.
+
+The selected seat supplies both players' predicted inputs to the live device poll. An arriving correction rewinds to the first wrong prediction and reruns the native tasks with the updated input pair for each tick. The lab replaces every checkpoint in that interval, including any still-unconfirmed frames. A subsequent correction can rewind into that replacement history. The second pass checks each corrected stage against the first, including input clocks, enemy and effect lifetimes, combat state and RNG. The next live dispatch must advance from the adopted input state. A gap, failed capture or lost round ends the test. The verifier reconstructs the edited timeline, checks that confirmed inputs never change and independently validates the button sequence.
+
+The initial checkpoint reserves another 1,024 free sprite slots so growth during a correction has saved backing storage. The lab compares each 4 KiB projectile page with its previous copy while the registry holds the exact native allocation. It copies only changed pages. The terminal audit still rereads the entire captured stage independently.
+
+Two separate stock Steam v1.10c Lunatic runs on the development machine produced the following results. Each had 318 draws, 311 inputs confirmed on both peers and a neutral tail. Counts at depths 4-7 are listed in order.
+
+| Native view | Corrections at 4 / 5 / 6 / 7 | Overlapping windows | Replayed updates | Median capture through first replay | Diagnostic updates/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Host | 14 / 23 / 8 / 16 | 23 | 331 | 30.28 ms | 39.15 |
+| Guest | 7 / 6 / 7 / 3 | 0 | 121 | 30.41 ms | 50.42 |
+
+The timing column covers the current capture, packet processing, preflight, restore and first pass including intermediate checkpoints. It excludes the diagnostic repeat, terminal audit, cleanup, live update and render. Diagnostic updates per second includes the whole test loop. Even the first pass alone exceeded a 16.67 ms frame budget in both runs.
+
+The other peer simulates the input history only. Separate launches do not share a round seed or compare native world states. These runs exercise short in-round corrections. Full rounds, performance at 60 FPS, independent game synchronization, sounds, modded builds and recovery across menus or round changes remain unverified.
 
 ### Committing late inputs to a live match
 
@@ -189,7 +228,7 @@ In a Steam Lunatic stream run with P1 firing, all 36 corrections completed witho
 
 The read-only observer can sample in the middle of an update. Its captures contain process-local pointers and cannot be used as portable saves. The standalone thcrap probe measures changes around the native update call. Its allocation counters cover only the instrumented call sites on the update thread.
 
-The next steps are to reclaim discarded storage during longer sessions, handle other sprite effects and isolate audio and presentation effects. Real network inputs can arrive out of order or partially correct an earlier prediction. The current lab confirms a whole window at once and clears its history after each correction. Compare independent forward and resimulated runs through hits, respawns and round changes. Verify the initial state and checksums on two separate game processes before enabling online play. Balance profiles need separate in-game tests.
+The next steps are to reclaim discarded storage during longer sessions, handle other sprite effects and isolate audio and presentation effects. The host and guest tests retain corrected history across overlapping windows. The older pulse tests clear history after a whole window is confirmed. The network lab still needs faster checkpoint capture during catch-up. Compare independent forward and resimulated runs through hits, respawns and round changes. Verify the initial state and checksums on two separate game processes before enabling online play. Balance profiles need separate in-game tests.
 
 ## Rules and roster
 

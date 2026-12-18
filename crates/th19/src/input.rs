@@ -151,6 +151,25 @@ impl Poll {
 mod tests {
     use super::*;
 
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    #[test]
+    fn device_only_step_leaves_gameplay_clocks_for_the_live_task() {
+        let mut block = InputBlock::default();
+        for buttons in [0x41; 34].into_iter().chain([0, 0x81, 0x49, 0]) {
+            let device = block.device_poll(buttons);
+            let mut full = block.clone();
+            full.advance(buttons);
+            for i in 0..block.0.len() {
+                let previous = (GAME_REPEAT..DURATION).contains(&i)
+                    || (GAME_DURATION..GAME_DURATION + 32).contains(&i)
+                    || (GAME..GAME + 5).contains(&i)
+                    || i == GAME_HELD;
+                assert_eq!(device.0[i], if previous { block.0[i] } else { full.0[i] });
+            }
+            block = full;
+        }
+    }
+
     #[test]
     fn independent_repeats_hold_and_release() {
         let mut p = InputBlock::default();

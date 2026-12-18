@@ -387,7 +387,37 @@ fn read_stage(
     live: &Allocations,
     scratch: &mut Vec<u8>,
 ) -> Result<Stage> {
-    let mut stage = capture_stage(memory, base, round, prior, scratch)?;
+    let mut stage = capture_stage(
+        memory,
+        base,
+        round,
+        prior,
+        scratch,
+        |stage, addr, kind, len| {
+            let Some(old) = prior.and_then(|s| s.regions.get(&addr)) else {
+                return Ok(false);
+            };
+            if old.kind != kind || old.len != len || live.is_array(addr) {
+                return Err("projectile pool replaced");
+            }
+            stage.check_region(addr, len)?;
+            let mut region = old.clone();
+            let mut data = [0; PAGE];
+            for (i, page) in region.pages.iter_mut().enumerate() {
+                if !live.same_bytes(addr, len, i * PAGE, page)? {
+                    let bytes = &mut data[..page.len()];
+                    if !memory.read(addr + i * PAGE, bytes) {
+                        return Err("unreadable changed projectile page");
+                    }
+                    *page = Arc::from(&*bytes);
+                    stage.fresh_bytes += bytes.len();
+                }
+            }
+            stage.bytes += len;
+            stage.regions.insert(addr, region);
+            Ok(true)
+        },
+    )?;
     ecl::capture(&mut stage, prior, memory, live)?;
     // The stage script stores a 41-entry wave table at 0x104c30.
     // 0x104921 loads from it into the first shared variable. ECL
@@ -1420,8 +1450,33 @@ fn check_pages(
     verified: Option<&Stage>,
     buffer: &mut Vec<u8>,
 ) -> bool {
+    verify_pages(memory, expected, verified, buffer, None)
+}
+
+// The lab holds the registry lock across this comparison. For the two
+// large pool types it can check pages directly. The final byte audit
+// remains a separate full read through GameMemory.
+fn verify_pages(
+    memory: &impl GameMemory,
+    expected: &Stage,
+    verified: Option<&Stage>,
+    buffer: &mut Vec<u8>,
+    live: Option<&Allocations>,
+) -> bool {
     const CHUNK: usize = 32 * PAGE;
     for (&addr, r) in &expected.regions {
+        if let Some(live) = live
+            && matches!(r.kind, Kind::Manager(_, 37 | 38))
+        {
+            if r.pages
+                .iter()
+                .enumerate()
+                .any(|(i, page)| live.same_bytes(addr, r.len, i * PAGE, page) != Ok(true))
+            {
+                return false;
+            }
+            continue;
+        }
         let extent = r.len.min(CHUNK);
         if buffer.len() < extent {
             buffer.resize(extent, 0);

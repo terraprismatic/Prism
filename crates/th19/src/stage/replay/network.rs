@@ -148,7 +148,13 @@ impl Run {
                 }
             }
             let present = self.history.frames.back().ok_or("missing prediction")?;
-            if !matches_checkpoint(memory, present, &mut self.history.scratch) {
+            if !verify_pages(
+                memory,
+                present,
+                None,
+                &mut self.history.scratch,
+                Some(&live),
+            ) {
                 return Err("network prediction changed before rewind");
             }
             retire::start(&self.history.frames, &live)?;
