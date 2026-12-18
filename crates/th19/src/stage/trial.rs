@@ -65,6 +65,18 @@ impl Allocations {
     }
 
     #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    pub(super) fn births_after(
+        &self,
+        serial: u64,
+    ) -> impl Iterator<Item = (usize, usize, u64)> + '_ {
+        self.live
+            .iter()
+            .filter_map(move |(&address, &(_, size, born))| {
+                (born > serial).then_some((address, size, born))
+            })
+    }
+
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
     pub(crate) fn is_array(&self, addr: usize) -> bool {
         self.arrays.contains(&addr)
     }

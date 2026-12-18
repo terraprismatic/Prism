@@ -34,7 +34,7 @@ fn check_clock(previous: u32, current: u32, logical: u32, recording: bool) -> Re
         if !matches!(current.checked_sub(previous), Some(0 | 1)) {
             return Err("invalid recording clock");
         }
-    } else if current != logical {
+    } else if !matches!(current.checked_sub(previous), Some(0 | 1)) || current > logical {
         return Err("unsupported round clock transition during rollback");
     }
     Ok(())
@@ -395,7 +395,24 @@ impl Run {
         // polls. Record every update without modifying the game's clock.
         let frame = session.start.frame + session.ticks as u32;
         let recording = settings.records_duel();
-        session.native_frame = now.frame;
+        if present.update != frame {
+            return Err("lost logical update");
+        }
+        if session.native_frame == now.frame && session.ticks > 0 {
+            session.poll = session.poll.device_only();
+        }
+        if session.poll != current && !recording {
+            for side in 0..2 {
+                let diff = session.poll.current[side]
+                    .words()
+                    .iter()
+                    .zip(current.current[side].words())
+                    .enumerate()
+                    .filter_map(|(i, (a, b))| (a != b).then_some((i * 4, a, b)))
+                    .collect::<Vec<_>>();
+                report(json!({"event":"poll_mismatch","frame":frame,"side":side,"diff":diff}));
+            }
+        }
         if session.start.address != now.address
             || PENDING.with_borrow(Option::is_some)
             || (session.poll != current
@@ -517,11 +534,17 @@ impl Run {
             let mut poll = capture(first, base, first.round, self.tasks[1].owner)
                 .and_then(|s| s.poll())
                 .ok_or("missing network checkpoint inputs")?;
+            let mut previous_frame = first.frame();
             for (prior, words) in self.history.frames.iter().skip(1).zip(&plan.redo) {
                 if prior.round.inputs[seat] != words[seat] {
                     return Err("correction changed local input");
                 }
-                poll.advance(prior.round.inputs);
+                if prior.frame() == previous_frame {
+                    poll.advance_device(prior.round.inputs);
+                } else {
+                    poll.advance(prior.round.inputs);
+                }
+                previous_frame = prior.frame();
                 if capture(prior, base, prior.round, self.tasks[1].owner)
                     .and_then(|s| s.poll())
                     .as_ref()
@@ -579,6 +602,7 @@ impl Run {
             );
             return Err(reason);
         }
+        session.native_frame = state.frame();
         session.poll = prior.clone();
         session.poll.advance(plan.next);
         PENDING.set(Some(Pending {
@@ -609,7 +633,7 @@ mod tests {
             for _ in 0..duration {
                 logical += 1;
                 check_clock(native, native, logical, true).unwrap();
-                assert!(check_clock(native, native, logical, false).is_err());
+                check_clock(native, native, logical, false).unwrap();
             }
             logical += 1;
             check_clock(native, native + 1, logical, true).unwrap();
@@ -618,6 +642,7 @@ mod tests {
         assert_eq!(logical - native, 93);
         for invalid in [native - 1, native + 2] {
             assert!(check_clock(native, invalid, logical + 1, true).is_err());
+            assert!(check_clock(native, invalid, logical + 1, false).is_err());
         }
     }
 

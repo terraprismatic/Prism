@@ -25,7 +25,7 @@ impl Retirements {
             if let Some(len) = region.kind.retained_len() {
                 if region.len != len
                     || live.size(address) != Some(len)
-                    || live.is_array(address) != (region.kind == Kind::Core("sprite_effect_5"))
+                    || live.is_array(address) != region.kind.uses_array()
                 {
                     return Err("enemy storage changed");
                 }
@@ -239,7 +239,7 @@ pub(super) fn adopt(
         let start = predicted.front().ok_or("missing prediction")?;
         let last = predicted.back().ok_or("missing prediction")?;
         let now = corrected.back().ok_or("missing correction")?;
-        if last.frame() != now.frame() || last.round.address != now.round.address {
+        if last.update != now.update || last.round.address != now.round.address {
             return Err("different correction boundary");
         }
         let mut held = s.held.clone();
@@ -679,14 +679,23 @@ mod tests {
     #[test]
     fn stage_objects_replay_only_at_their_recorded_sizes_and_release_once() {
         let mut live = Allocations::default();
-        for (name, len) in [
-            ("world_1", 0x78),
-            ("world_2", 0x6ec),
-            ("world_3", 0xa0),
-            ("ecl_context", 0x1208),
-            ("ecl_node", 0x10),
-            ("sprite_effect_5", 0x108),
-        ] {
+        for (kind, len) in [
+            (Kind::Core("world_1"), 0x78),
+            (Kind::Core("enemy_mesh"), 0x24),
+            (Kind::Core("mesh_links"), 67),
+            (Kind::Core("mesh_vertices"), 8092),
+            (Kind::Core("mesh_positions"), 3468),
+            (Kind::Core("world_2"), 0x6ec),
+            (Kind::Core("world_3"), 0xa0),
+            (Kind::Core("ecl_context"), 0x1208),
+            (Kind::Core("ecl_node"), 0x10),
+        ]
+        .into_iter()
+        .chain(
+            EFFECT_LAYOUTS
+                .iter()
+                .map(|&(callback, len)| (Kind::SpriteEffect(callback, len), len)),
+        ) {
             let prior = live.sequence();
             let mut data = vec![7u8; len];
             let ptr = data.as_mut_ptr();
@@ -694,7 +703,7 @@ mod tests {
             capture(None, &history[0], &live).unwrap();
             // SAFETY: The private vector remains live through every pass.
             unsafe {
-                if len == 0x108 {
+                if kind.uses_array() {
                     live.register_array(ptr, len);
                 } else {
                     live.register(ptr, len);
@@ -702,9 +711,7 @@ mod tests {
                 spawns::record(ptr, len, live.sequence());
             }
             data.fill(23);
-            history[1]
-                .insert(None, ptr.addr(), Kind::Core(name), &data)
-                .unwrap();
+            history[1].insert(None, ptr.addr(), kind, &data).unwrap();
             let births =
                 spawns::transition(&history[0], &history[1], prior, &live, Mode::Late).unwrap();
             assert!(
@@ -733,7 +740,7 @@ mod tests {
             resume(&history, &live).unwrap();
             assert_eq!(
                 collect(&mut live, None).unwrap(),
-                vec![if len == 0x108 {
+                vec![if kind.uses_array() {
                     Release::Array(ptr.addr())
                 } else {
                     Release::Object(ptr.addr())

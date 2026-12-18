@@ -77,8 +77,12 @@ $heldFrames = 0
 $firstTick = if ($events[2].event -eq 'network_corrected') { $events[3] } else { $events[2] }
 $hasClock = $firstTick.PSObject.Properties.Name -contains 'native_frame'
 $holds = [Collections.Generic.List[object]]::new()
+# Speculation can enter a freeze on a different poll. Measure the
+# corrected timeline once each state becomes final.
+$confirmedClock = $worldCheck -and ($start.initial.PSObject.Properties.Name -contains 'native_frame')
+if ($confirmedClock -and $start.initial.native_frame -ne $native) { throw 'Wrong initial native clock' }
 function Test-RoundClock($Tick, $Previous) {
-    if ($Tick.native_frame -eq $Previous -and $reference -and $duel) {
+    if ($Tick.native_frame -eq $Previous -and $duel) {
         if (!$holds.Count -or $holds[-1].Native -ne $Previous) {
             $holds.Add([pscustomobject]@{Native=$Previous; First=$Tick.frame; Last=$Tick.frame; Updates=0})
         }
@@ -95,7 +99,7 @@ for ($n = 0; $n -lt $total; $n++) {
     $tick = $events[$i++]
     if ($tick.event -ne 'network_tick' -or $tick.index -ne $n -or $tick.frame -ne $frame -or
         $tick.draws -lt $draws -or $tick.total_us -le 0) { throw "Broken live timeline at $frame" }
-    if ($hasClock) {
+    if ($hasClock -and !$confirmedClock) {
         if ($n -eq 0) {
             if ($tick.native_frame -ne $native) { throw 'Wrong starting round clock' }
         } else {
@@ -182,6 +186,11 @@ for ($n = 0; $n -lt $total; $n++) {
             if ($world.frame -ne ($start.frame + $states + 1) -or ($world.inputs -join ',') -ne $history[$states]) {
                 throw "Wrong confirmed native state after input $states"
             }
+            if ($confirmedClock) {
+                Test-RoundClock $world $native
+                if ($world.native_frame -eq $native) { $heldFrames++ }
+                $native = $world.native_frame
+            }
             $states++
         }
         if ($states -ne [math]::Min($n, [int]$confirmed[$seat])) { throw "Incomplete world confirmation at $frame" }
@@ -189,7 +198,7 @@ for ($n = 0; $n -lt $total; $n++) {
 }
 $finish = $events[$i++]
 $end = $events[$i++]
-if ($hasClock) {
+if ($hasClock -and !$confirmedClock) {
     Test-RoundClock $finish $native
     if ($finish.native_frame -eq $native) { $heldFrames++ }
 }
@@ -215,6 +224,11 @@ if ($worldCheck) {
     foreach ($world in $finish.worlds) {
         if (!$reference -or $world.frame -ne $finish.frame -or ($world.inputs -join ',') -ne $history[$states]) {
             throw 'Invalid final world'
+        }
+        if ($confirmedClock) {
+            Test-RoundClock $world $native
+            if ($world.native_frame -eq $native) { $heldFrames++ }
+            $native = $world.native_frame
         }
         $states++
     }

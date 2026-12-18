@@ -9,7 +9,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-function Read-PrismRun([string]$Log, [string]$Mode) {
+function Read-PrismRun([string]$Log, [string]$Mode, [bool]$IncludeClock=$false) {
     $summary = & "$PSScriptRoot\verify-network.ps1" -Log $Log -Mode $Mode -SinglePass:($SinglePass -and $Mode -ne 'reference')
     $rows = @(Get-Content -LiteralPath $Log | ForEach-Object { ConvertFrom-Json -InputObject $_ })
     $start = $rows | Where-Object event -eq network_start
@@ -18,6 +18,18 @@ function Read-PrismRun([string]$Log, [string]$Mode) {
     $worlds = @($start.initial) + @(foreach ($row in $rows) {
         if ($row.event -in 'network_tick','network_complete') { $row.worlds }
     })
+    # Older forward recordings stored the native counter on each poll.
+    if ($Mode -eq 'reference' -and $IncludeClock -and $start.initial.PSObject.Properties.Name -notcontains 'native_frame') {
+        foreach ($row in $rows) {
+            if ($row.event -in 'network_tick','network_complete' -and $row.PSObject.Properties.Name -contains 'native_frame') {
+                $index = $row.frame - $start.frame
+                $worlds[$index] | Add-Member -NotePropertyName native_frame -NotePropertyValue $row.native_frame
+                # Match the sorted JSON keys written by the native lab.
+                $names = @($worlds[$index].PSObject.Properties.Name | Sort-Object)
+                $worlds[$index] = $worlds[$index] | Select-Object -Property $names
+            }
+        }
+    }
     if ($summary.States + 1 -ne $worlds.Count) { throw "Incomplete $Mode world history" }
     [pscustomobject]@{ Mode=$Mode; Ticks=@($rows | Where-Object event -eq network_tick); Start=$start; Summary=$summary; Worlds=$worlds; Process=$rows[0].pid }
 }
@@ -51,7 +63,7 @@ if ($a.Summary.Paired) {
         }
     }
 }
-if ($ReferenceLog) { $runs += Read-PrismRun $ReferenceLog 'reference' }
+if ($ReferenceLog) { $runs += Read-PrismRun $ReferenceLog 'reference' ($a.Start.initial.PSObject.Properties.Name -contains 'native_frame') }
 $through = [math]::Min($a.Summary.States,$b.Summary.States)
 if ($through -ne $a.Summary.Confirmed -or $through -ne $b.Summary.Confirmed) { throw 'Peers disagree on the confirmed prefix' }
 foreach ($run in $runs) {
@@ -78,6 +90,7 @@ $attackFrames = 0
 $laserFrames = 0
 $lasers = $a.Start.initial.PSObject.Properties.Name -contains 'laser_state'
 $fields = @('frame','inputs','rng','table','wave','players','combat','enemies','actors','bullets','shots')
+if ($a.Start.initial.PSObject.Properties.Name -contains 'native_frame') { $fields += 'native_frame' }
 $attacks = $a.Start.initial.PSObject.Properties.Name -contains 'attack_state'
 if ($attacks) { $fields += @('attacks','attack_state') }
 if ($lasers) { $fields += @('lasers','laser_state') }

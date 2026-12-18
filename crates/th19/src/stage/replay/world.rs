@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub(super) struct World {
     frame: u32,
+    native_frame: u32,
     inputs: [u32; 2],
     rng: [u32; 4],
     wave: Sequence,
@@ -221,7 +222,8 @@ impl World {
             shots[side] = shot_hash(stage, get(stage, root)?, side)?;
         }
         Ok(Self {
-            frame: stage.frame(),
+            frame: stage.update,
+            native_frame: stage.frame(),
             inputs: stage.round.inputs,
             rng: Round::rng(stage, base).ok_or("missing world RNG")?,
             wave: Sequence::read(stage, base)?,
@@ -287,7 +289,7 @@ impl Confirmations {
             let stage = history
                 .frames
                 .iter()
-                .find(|s| s.frame() == frame)
+                .find(|s| s.update == frame)
                 .ok_or("lost unconfirmed native checkpoint")?;
             out.push(World::read(stage, base)?);
             self.through += 1;
@@ -370,6 +372,22 @@ mod tests {
         assert!(shot(0x10000, 2000, 60).is_err());
     }
 
+    #[test]
+    fn held_clocks_retain_distinct_updates_and_evict_only_the_oldest() {
+        let mut history = History::default();
+        for step in 0..=39 {
+            let mut stage = empty();
+            stage.update += step;
+            history.push(stage);
+        }
+        for depth in 0..=MAX_REWIND {
+            let stage = history.checkpoint(depth).unwrap();
+            assert_eq!(stage.frame(), 420);
+            assert_eq!(stage.update, 459 - depth as u32);
+        }
+        assert!(history.checkpoint(MAX_REWIND + 1).is_err());
+    }
+
     // A real match may never fill the two fixed pools. Exercise all
     // slots, including the final nodes, without modifying game memory.
     #[test]
@@ -381,6 +399,7 @@ mod tests {
         for t in 0..=MAX_REWIND {
             let mut stage = empty();
             stage.round.frame += t as u32;
+            stage.update = stage.round.frame;
             let mut hashes = Vec::new();
             for side in 0..2 {
                 let base = 0x1000000 + side * 0x2000000;

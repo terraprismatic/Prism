@@ -360,6 +360,7 @@ pub(crate) fn before_draw(memory: &impl GameMemory, base: usize) {
 }
 
 struct TickTrace {
+    held: bool,
     effects: Vec<usize>,
     removed: usize,
     rng: Vec<(u32, usize, [u32; 4])>,
@@ -458,6 +459,11 @@ fn read_stage(
             Ok(true)
         },
     )?;
+    if crate::native::network_lab()
+        && let Some(last) = prior
+    {
+        stage.update = last.update.checked_add(1).ok_or("update overflow")?;
+    }
     let recording = crate::native::duel_recording();
     if !recording {
         ecl::capture(&mut stage, prior, memory, live)?;
@@ -536,6 +542,7 @@ fn read_stage(
     capture_world(&mut stage, prior, memory, live, root, scratch)?;
     if crate::native::network_lab() {
         attacks::capture(&mut stage, prior, base, live)?;
+        animations::capture_meshes(&mut stage, prior, base, live, scratch)?;
     }
     for (&address, r) in &stage.regions {
         if matches!(
@@ -587,7 +594,8 @@ impl Run {
         if (!spawning && self.generation != live.sequence())
             || self.tasks != tasks
             || self.history.latest().is_some_and(|s| {
-                s.frame().checked_add(1) != Some(round.frame) || s.round.address != round.address
+                (self.network.is_none() && s.frame().checked_add(1) != Some(round.frame))
+                    || s.round.address != round.address
             })
         {
             self.history.clear();
@@ -893,7 +901,7 @@ impl Run {
             }).count(),
             "frame":round.frame, "from":from.frame(), "sprite_groups":animations::block_count(from),
             "effect_bytes":from.regions.values().filter(|r|r.kind==Kind::Core("background_effect")).map(|r|r.len).collect::<Vec<_>>(),
-            "sprite_effect_bytes":from.regions.values().filter(|r|matches!(r.kind,Kind::Core("sprite_effect"|"sprite_effect_5"))).map(|r|r.len).collect::<Vec<_>>(),
+            "sprite_effect_bytes":from.regions.values().filter(|r|matches!(r.kind,Kind::Core("sprite_effect")|Kind::SpriteEffect(..))).map(|r|r.len).collect::<Vec<_>>(),
             "ecl_contexts":ecl::count(from),
             "bytes":from.bytes, "enemies":from.enemies, "bullets":from.bullets,
             "inputs":self.history.frames.iter().map(|f|f.round.inputs).collect::<Vec<_>>()
@@ -1238,14 +1246,19 @@ impl Run {
         let mut previous = rng();
         let mut rng_trace = Vec::new();
         // SAFETY: Fixed per-player buffers in the checked v1.10c module.
+        let device = self.network.as_ref().map(|_| poll.device_only());
+        let mut held = false;
         unsafe {
-            apply_input(base, poll);
+            apply_input(base, device.as_ref().unwrap_or(poll));
         }
         for (index, task) in self.tasks.iter().enumerate() {
             if task.priority == 21 {
                 // Poll advances the gameplay clocks for both sides. The
                 // last instructions of 0x150130 advance a separate timer.
                 unsafe {
+                    if device.is_some() {
+                        apply_input(base, poll);
+                    }
                     let tick = (task.owner + 0x1d4) as *mut i32;
                     if tick.read() >= 0 {
                         tick.write(tick.read().wrapping_add(1));
@@ -1264,6 +1277,20 @@ impl Run {
             if current != previous {
                 rng_trace.push((task.priority, index, current));
                 previous = current;
+            }
+            // 0x116ab0 ends this dispatch before gameplay clocks advance.
+            // Only accept the cut-in branch with the native timer in range.
+            if task.priority == 19 && result == 3 && device.is_some() {
+                let memory = &crate::native::LocalMemory;
+                // Attack start (0x10dc48) sets 40. Priority 19 decrements
+                // it at 0x1169d6 and skips gameplay while it stays positive.
+                let flags =
+                    word(memory, task.owner + layout::ROUND_FLAGS).ok_or("missing cut-in flags")?;
+                let remaining = word(memory, task.owner + 0x144).ok_or("missing cut-in timer")?;
+                if flags & 0x40000 != 0 && (1..40).contains(&remaining) {
+                    held = true;
+                    break;
+                }
             }
             if result != 1 {
                 report(json!({"event":"task_result","priority":task.priority,"code":result}));
@@ -1320,6 +1347,7 @@ impl Run {
             },
         )?;
         Ok(TickTrace {
+            held,
             effects,
             removed: 0,
             rng: rng_trace,
@@ -1382,6 +1410,7 @@ fn check_links(
                 ENEMY_NODE,
                 ENEMY_NODE + 4,
                 ENEMY_NODE + 8,
+                0x67fc,
                 0x6858,
                 0x68dc,
                 0x68e0,
@@ -1390,6 +1419,7 @@ fn check_links(
             Kind::Manager(_, 35) => &[0x4b50],
             Kind::Manager(_, 29) => &[0x18],
             Kind::Manager(_, 30) => &[0x8c],
+            Kind::Core("enemy_mesh") => &[0, 4, 0xc, 0x10, 0x14, 0x18, 0x1c, 0x20],
             Kind::Core("character_field") => &[0],
             Kind::Core("attack_controller") => &[0, 0xcc, 0xd0],
             Kind::Manager(_, 34) => &[0x3c, 0x64, 0x8c],

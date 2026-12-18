@@ -90,7 +90,7 @@ pub(super) fn quarantine(addresses: BTreeSet<usize>, live: &Allocations) -> Resu
             {
                 let b = t.entries.remove(index).unwrap();
                 if live.size(addr) != Some(b.bytes.len())
-                    || live.is_array(addr) != (b.bytes.len() == 0x108)
+                    || live.is_array(addr) != effect_size(b.bytes.len())
                 {
                     return Err("wrong discarded allocation kind");
                 }
@@ -128,7 +128,7 @@ impl Tape {
         let index = self.rewindable.iter().rposition(|b| b.bytes.len() == len)?;
         let slot = &self.rewindable[index];
         let addr = slot.ptr.addr();
-        if !self.discarded.contains(&addr) || live.is_array(addr) != (len == 0x108) {
+        if !self.discarded.contains(&addr) || live.is_array(addr) != effect_size(len) {
             return None;
         }
         let serial = live.reconstruct(addr, len, slot.serial)?;
@@ -222,10 +222,15 @@ pub(super) fn end_prediction() -> Result<Branch> {
     })
 }
 
+pub(crate) fn effect_size(len: usize) -> bool {
+    matches!(len, 67 | 8092 | 3468) || EFFECT_LAYOUTS.iter().any(|&(_, size)| len == size)
+}
+
 fn tracked_size(len: usize) -> bool {
     matches!(
         len,
         ENEMY_LEN
+            | 0x24
             | 0x1978
             | 0x1f88
             | 0x3c
@@ -236,8 +241,7 @@ fn tracked_size(len: usize) -> bool {
             | 0xa0
             | 0x1208
             | 0x10
-            | 0x108
-    )
+    ) || effect_size(len)
 }
 
 /// # Safety
@@ -284,7 +288,7 @@ pub(crate) fn take(len: usize, registry: &Mutex<Allocations>) -> Option<*mut u8>
         let b = t.entries.iter().find(|b| b.serial == serial)?;
         let live = registry.lock().ok()?;
         if b.bytes.len() != len
-            || live.is_array(b.ptr.addr()) != (len == 0x108)
+            || live.is_array(b.ptr.addr()) != effect_size(len)
             || live.born(b.ptr.addr()) != Some(serial)
             || live.size(b.ptr.addr()) != Some(len)
         {
@@ -333,7 +337,7 @@ pub(super) fn transition(
         let serial = live.born(address).ok_or("missing birth")?;
         if !allowed(r.kind)
             || r.kind.retained_len() != Some(r.len)
-            || live.is_array(address) != (r.kind == Kind::Core("sprite_effect_5"))
+            || live.is_array(address) != r.kind.uses_array()
             || live.size(address) != Some(r.len)
             || !TAPE.with_borrow(|t| {
                 t.entries
@@ -369,8 +373,33 @@ pub(super) fn transition(
                 })
                 .collect::<Vec<_>>()
         });
+        // Diagnose uncaptured children by their location in the snapshot.
+        // Never persist process addresses or raw memory in the log.
+        let mut missing = Vec::new();
+        for (address, size, born) in live
+            .births_after(prior)
+            .filter(|(_, _, born)| !serials.contains(born))
+            .take(8)
+        {
+            let mut links = Vec::new();
+            for region in after.regions.values() {
+                for (page, data) in region.pages.iter().enumerate() {
+                    for (index, bytes) in data.chunks_exact(4).enumerate() {
+                        let value = u32_at(bytes, 0);
+                        if value >= address && value - address < size && links.len() < 12 {
+                            links.push((
+                                format!("{:?}", region.kind),
+                                page * PAGE + index * 4,
+                                value - address,
+                            ));
+                        }
+                    }
+                }
+            }
+            missing.push((born, size, live.is_array(address), links));
+        }
         report(
-            json!({"event":"unaccounted","frame":after.frame(),"before":prior,"after":live.sequence(),"last":live.last_change,"births":events,"expected":serials}),
+            json!({"event":"unaccounted","missing":missing,"frame":after.frame(),"before":prior,"after":live.sequence(),"last":live.last_change,"births":events,"expected":serials}),
         );
         return Err("unaccounted allocator event");
     }

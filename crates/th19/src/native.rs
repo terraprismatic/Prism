@@ -452,7 +452,7 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
     }
     #[cfg(feature = "offline-lab")]
     if track_births()
-        && size != 0x108
+        && !crate::stage::replay::spawns::effect_size(size)
         && let Some(registry) = TRACKED.get()
         && let Some(address) = crate::stage::replay::spawns::take(size, registry)
     {
@@ -476,7 +476,7 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
             unsafe { registry.register(address.cast(), size) };
             #[cfg(feature = "offline-lab")]
             if track_births()
-                && size != 0x108
+                && !crate::stage::replay::spawns::effect_size(size)
                 && (size == crate::stage::ENEMY_LEN || lab::MODE.get().is_some_and(|m| m.is_late()))
             {
                 // SAFETY: The game's allocator has just returned this buffer.

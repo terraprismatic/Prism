@@ -145,7 +145,7 @@ fn roster(
         if !live.is_array(ptr) || live.size(ptr) != Some(bytes.len()) || !memory.read(ptr, bytes) {
             return Err("invalid corrected type 5 effect");
         }
-        out.insert(Some(first), ptr, Kind::Core("sprite_effect_5"), bytes)?;
+        out.insert(Some(first), ptr, Kind::SpriteEffect(5, 0x108), bytes)?;
     }
     Ok(out)
 }
@@ -209,7 +209,7 @@ impl Run {
                     .regions
                     .iter()
                     .filter_map(|(&addr, r)| {
-                        (r.kind == Kind::Core("sprite_effect_5")).then_some(addr)
+                        (r.kind == Kind::SpriteEffect(5, 0x108)).then_some(addr)
                     })
                     .collect::<Vec<_>>();
                 branch.frames.push_back(roster(
@@ -243,8 +243,8 @@ impl Run {
         let started = Instant::now();
         for (index, &words) in inputs.iter().enumerate() {
             let predicted = self.history.frames[index + 1].round;
-            poll.advance(words);
             let before = &branch.frames[index];
+            poll.advance(words);
             {
                 let live = registry.lock().map_err(|_| "registry unavailable")?;
                 retire::begin(before, &live)?;
@@ -259,10 +259,14 @@ impl Run {
             };
             let tick = Instant::now();
             let trace = self.tick(base, registry, &poll, births, branch.generation)?;
+            if trace.held {
+                poll = poll.device_only();
+            }
             branch.tick_us += tick.elapsed().as_micros() as u64;
             let current = Round::human_versus(memory, base).ok_or("late input crossed round")?;
             if current.address != first.round.address
-                || current.frame != predicted.frame
+                || before.frame().checked_add(u32::from(!trace.held)) != Some(current.frame)
+                || (!branch.retain && current.frame != predicted.frame)
                 || current.inputs != words
             {
                 return Err("incorrect frame or late input");
@@ -300,7 +304,8 @@ impl Run {
                     return Err("late hit or life history diverged");
                 }
                 let original = &branch.traces[index];
-                if trace.rng != original.rng
+                if trace.held != original.held
+                    || trace.rng != original.rng
                     || trace.rotations != original.rotations
                     || trace.effects != original.effects
                 {
@@ -486,7 +491,7 @@ impl Run {
             drop(live);
             let (recycled, reserved_bytes) = spawns::storage_stats();
             report(
-                json!({"event":"network_corrected","recycled":recycled,"reserved_bytes":reserved_bytes,"frame":corrected.frame,
+                json!({"event":"network_corrected","recycled":recycled,"reserved_bytes":reserved_bytes,"frame":audit.update,"native_frame":corrected.frame,
                 "predicted":predicted,"applied":inputs,"discarded":discarded,
                 "combat":branch.combat,"checkpoint_bytes":audit.bytes,
                 "matched_bytes":if repeat { audit.bytes } else { 0 },
@@ -510,7 +515,7 @@ impl Run {
                     Kind::Enemy(..) => counts[0] += 1,
                     Kind::Core("world_1" | "world_2" | "world_3") => counts[1] += 1,
                     Kind::Core("ecl_context") => counts[2] += 1,
-                    Kind::Core("sprite_effect_5") => counts[3] += 1,
+                    Kind::SpriteEffect(5, 0x108) => counts[3] += 1,
                     _ => {}
                 }
             }

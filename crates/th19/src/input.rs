@@ -135,6 +135,24 @@ impl Poll {
         }
     }
 
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    pub(crate) fn advance_device(&mut self, buttons: [u32; 2]) {
+        self.previous.clone_from(&self.current);
+        self.current = std::array::from_fn(|i| self.previous[i].device_poll(buttons[i]));
+    }
+
+    // Reconstruct the state immediately before priority 21, even when
+    // the native round task exits early and never calls priority 21.
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    pub(crate) fn device_only(&self) -> Self {
+        Self {
+            previous: self.previous.clone(),
+            current: std::array::from_fn(|i| {
+                self.previous[i].device_poll(self.current[i].buttons())
+            }),
+        }
+    }
+
     pub fn first_difference(&self) -> Option<(usize, usize)> {
         for (player, (old, new)) in self.previous.iter().zip(&self.current).enumerate() {
             let mut predicted = old.clone();
@@ -150,6 +168,30 @@ impl Poll {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    #[test]
+    fn a_freeze_preserves_gameplay_edges_until_the_first_resumed_tick() {
+        let mut poll = Poll {
+            previous: Default::default(),
+            current: Default::default(),
+        };
+        poll.advance([1, 2]);
+        for _ in 0..39 {
+            let mut prediction = poll.clone();
+            prediction.advance([8, 0]);
+            poll.advance_device([8, 0]);
+            assert_eq!(prediction.device_only(), poll);
+            assert_eq!(poll.current[0].0[GAME], 1);
+            assert_eq!(poll.current[1].0[GAME_DURATION + 1], 1);
+        }
+        poll.advance([8, 0]);
+        assert_eq!(poll.current[0].0[GAME + 3], 8);
+        assert_eq!(poll.current[0].0[GAME + 4], 1);
+        assert_eq!(poll.current[1].0[GAME + 4], 2);
+        assert_eq!(poll.current[0].0[DURATION + 3], 40);
+        assert_eq!(poll.current[0].0[GAME_DURATION + 3], 1);
+    }
 
     #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
     #[test]

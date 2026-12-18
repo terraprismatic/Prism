@@ -36,7 +36,8 @@ const BG_ALLOCATE: usize = 0x7a4d0;
 const BG_FREE: usize = 0x7a4db;
 unsafe extern "C" fn allocate_background(len: usize) -> *mut c_void {
     let native = CALLS.get().expect("initialized native module");
-    let effect = len == 0x108 && MODE.get().is_some_and(|m| m.is_late());
+    let effect = MODE.get().is_some_and(|m| m.is_late())
+        && (len == 0x108 || (network_lab() && crate::stage::replay::spawns::effect_size(len)));
     if effect
         && let Some(registry) = TRACKED.get()
         && let Some(ptr) = crate::stage::replay::spawns::take(len, registry)
@@ -291,6 +292,10 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         .map(|rva| alloc(rva, "effect_allocate"));
         let buffers = [
             free(0x68fc, "effect_free"),
+            free(0xc96d, "mesh_vertices_free"),
+            free(0xc9b3, "mesh_positions_free"),
+            free(0xca56, "mesh_links_free"),
+            free(0xca94, "mesh_links_free"),
             free(0xecf00, "effect_free"),
             free(0xca72a, "effect_free"),
             alloc(0xd7464, "stage_data_allocate"),

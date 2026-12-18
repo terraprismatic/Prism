@@ -131,7 +131,7 @@ pub(super) fn capture(
     }
     // A terminal audit has no next prediction. Check the same free list
     // horizon used by validate(), without extending the saved pool.
-    let reserve = if prior.is_some_and(|p| p.frame() == stage.frame()) {
+    let reserve = if prior.is_some_and(|p| p.update == stage.update) {
         VALIDATE_FREE
     } else {
         RESERVE
@@ -160,7 +160,7 @@ pub(super) fn reserve_session(
     let data = buffer
         .get_mut(..BLOCK * STRIDE)
         .ok_or("short sprite reserve scratch")?;
-    walk(stage, manager, RESERVE + 4 * BLOCK, |s, addr| {
+    walk(stage, manager, RESERVE + 8 * BLOCK, |s, addr| {
         if s.regions
             .get(&addr)
             .is_some_and(|r| r.kind == Kind::Core("sprites"))
@@ -233,7 +233,7 @@ pub(super) fn validate(memory: &impl GameMemory, manager: usize, stage: &Stage) 
         != stage
             .regions
             .values()
-            .filter(|r| matches!(r.kind, Kind::Core("sprite_effect" | "sprite_effect_5")))
+            .filter(|r| matches!(r.kind, Kind::Core("sprite_effect") | Kind::SpriteEffect(..)))
             .count()
     {
         return Err("prediction changed active sprite effects");
@@ -244,7 +244,7 @@ pub(super) fn validate(memory: &impl GameMemory, manager: usize, stage: &Stage) 
         if !stage
             .regions
             .get(&address)
-            .is_some_and(|r| matches!(r.kind, Kind::Core("sprite_effect" | "sprite_effect_5")))
+            .is_some_and(|r| matches!(r.kind, Kind::Core("sprite_effect") | Kind::SpriteEffect(..)))
         {
             return Err("untracked sprite effect");
         }
@@ -363,7 +363,6 @@ pub(super) fn rotations(
 // The update table at 0x196450 selects a native effect by +0x5f8.
 // Its mutable timer and particle history are a separate allocation at
 // +0x570. For example callback 7 checks (+0x408 % 4) before using RNG.
-const EFFECT_LENGTHS: [usize; 8] = [0, 0x1f10, 0x193c, 0x31c, 0x4b0, 0x108, 0xa24, 0x418];
 
 fn effects(
     stage: &mut Stage,
@@ -381,8 +380,7 @@ fn effects(
         }
         let callback = word(stage, sprite + 0x5f8).ok_or("missing effect callback")? as usize;
         let size = word(stage, sprite + 0x574).ok_or("missing effect length")? as usize;
-        if size == 0 || EFFECT_LENGTHS.get(callback) != Some(&size) || live.size(ptr) != Some(size)
-        {
+        if !EFFECT_LAYOUTS.contains(&(callback, size)) || live.size(ptr) != Some(size) {
             crate::probe::report(
                 serde_json::json!({"event":"unknown_animation_effect","callback":callback,"size":size,"registered":live.size(ptr)}),
             );
@@ -392,15 +390,68 @@ fn effects(
         if !memory.read(ptr, bytes) {
             return Err("unreadable animation effect");
         }
-        let kind = if name == "sprite_effect" && callback == 5 {
+        let kind = if name == "sprite_effect" && (callback == 5 || crate::native::network_lab()) {
             if !live.is_array(ptr) {
-                return Err("wrong allocator for type 5 sprite");
+                return Err("wrong allocator for sprite effect");
             }
-            Kind::Core("sprite_effect_5")
+            Kind::SpriteEffect(callback, size)
         } else {
             Kind::Core(name)
         };
         stage.insert(prior, ptr, kind, bytes)?;
+    }
+    Ok(())
+}
+
+// The optional child at enemy + 0x67fc is destroyed at 0x10ab11.
+// Its constructor at 0x10657b allocates two width*4-1 arrays and
+// two width*height arrays. Only the observed 17x17 layout is supported.
+pub(super) fn capture_meshes(
+    stage: &mut Stage,
+    prior: Option<&Stage>,
+    base: usize,
+    live: &Allocations,
+    scratch: &mut [u8],
+) -> Result<()> {
+    let enemies: Vec<_> = stage
+        .regions
+        .iter()
+        .filter_map(|(&addr, r)| match r.kind {
+            Kind::Enemy(side, _) => Some((addr, side)),
+            _ => None,
+        })
+        .collect();
+    for (enemy, side) in enemies {
+        let owner = word(stage, enemy + 0x67fc).ok_or("missing enemy mesh link")? as usize;
+        if owner == 0 {
+            continue;
+        }
+        let mut header = [0; 0x24];
+        if live.is_array(owner)
+            || !live.reader(owner, header.len())?.read(owner, &mut header)
+            || u32_at(&header, 0) != 17
+            || u32_at(&header, 4) != 17
+            || u32_at(&header, 0x1c) != side
+            || u32_at(&header, 0x20) != base + ROOT + side * super::super::STRIDE
+        {
+            return Err("unverified enemy mesh");
+        }
+        stage.insert(prior, owner, Kind::Core("enemy_mesh"), &header)?;
+        for (offset, name) in [
+            (0xc, "mesh_links"),
+            (0x10, "mesh_links"),
+            (0x14, "mesh_vertices"),
+            (0x18, "mesh_positions"),
+        ] {
+            let kind = Kind::Core(name);
+            let len = kind.retained_len().ok_or("unknown mesh buffer")?;
+            let ptr = u32_at(&header, offset);
+            let data = scratch.get_mut(..len).ok_or("short mesh scratch")?;
+            if !live.is_array(ptr) || !live.reader(ptr, len)?.read(ptr, data) {
+                return Err("invalid mesh allocation");
+            }
+            stage.insert(prior, ptr, kind, data)?;
+        }
     }
     Ok(())
 }

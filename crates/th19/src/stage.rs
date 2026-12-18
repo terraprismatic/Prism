@@ -91,9 +91,34 @@ enum Kind {
     Core(&'static str),
     Manager(usize, u32),
     Enemy(usize, usize),
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    SpriteEffect(usize, usize),
 }
 
+// Callback and array size in the Steam build. Script buffers with no
+// callback use count * 56 bytes at 0xc070d. Restrict them to observed sizes.
+#[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+const EFFECT_LAYOUTS: &[(usize, usize)] = &[
+    (0, 2 * 56),
+    (0, 17 * 56),
+    (1, 0x1f10),
+    (2, 0x193c),
+    (3, 0x31c),
+    (4, 0x4b0),
+    (5, 0x108),
+    (6, 0xa24),
+    (7, 0x418),
+];
+
 impl Kind {
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    fn uses_array(self) -> bool {
+        matches!(
+            self,
+            Self::SpriteEffect(..) | Self::Core("mesh_links" | "mesh_vertices" | "mesh_positions")
+        )
+    }
+
     // The offline lab also captures the priority 34 lists and secondary
     // ECL scripts. Only explicitly verified allocations can be retained.
     fn retained_len(self) -> Option<usize> {
@@ -109,7 +134,14 @@ impl Kind {
             Self::Core("laser_segment") => Some(0x3c),
             Self::Core("ecl_context") => Some(0x1208),
             Self::Core("ecl_node") => Some(0x10),
-            Self::Core("sprite_effect_5") => Some(0x108),
+            Self::Core("enemy_mesh") => Some(0x24),
+            Self::Core("mesh_links") => Some(17 * 4 - 1),
+            Self::Core("mesh_vertices") => Some(17 * 17 * 28),
+            Self::Core("mesh_positions") => Some(17 * 17 * 12),
+            #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+            Self::SpriteEffect(callback, len) => {
+                EFFECT_LAYOUTS.contains(&(callback, len)).then_some(len)
+            }
             _ => None,
         }
     }
@@ -129,6 +161,8 @@ pub struct Stage {
     #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
     watch_id: std::sync::Arc<()>,
     round: Round,
+    // Dispatcher update, including each poll during a native clock hold.
+    update: u32,
     regions: BTreeMap<usize, Region>,
     pub bullets: [usize; 2],
     pub enemies: [usize; 2],
@@ -162,6 +196,7 @@ impl Stage {
             #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
             watch_id: std::sync::Arc::new(()),
             round,
+            update: round.frame,
             regions: BTreeMap::new(),
             bullets: [0; 2],
             enemies: [0; 2],
@@ -424,9 +459,10 @@ impl History {
     }
 
     fn push(&mut self, stage: Stage) {
-        if self.latest().is_some_and(|s| {
-            !s.same_roots(&stage) || s.frame().checked_add(1) != Some(stage.frame())
-        }) {
+        if self
+            .latest()
+            .is_some_and(|s| !s.same_roots(&stage) || s.update.checked_add(1) != Some(stage.update))
+        {
             self.clear();
         }
         self.frames.push_back(stage);

@@ -59,7 +59,7 @@ if ($DuelLog) {
     }
     $DuelLog = (Get-Item -LiteralPath $DuelLog).FullName
     $source = & "$PSScriptRoot\verify-network.ps1" -Mode reference -Log $DuelLog
-    if ($source.HeldRoundFrames -and !$ProbeFreeze) { throw 'Paired rollback cannot restore held round clocks yet. Use -P1Log for forward replay.' }
+    if ($source.HeldRoundFrames -and !$ProbeFreeze) { throw 'Use -ProbeFreeze to test paired rollback through recorded cut-ins.' }
     $RoundSeed = $source.RoundSeed
     $DuelTicks = $source.Ticks - 18
     $tape = [Collections.Generic.List[string]]::new()
