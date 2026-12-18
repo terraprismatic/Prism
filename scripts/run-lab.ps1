@@ -16,6 +16,7 @@ param(
     [switch]$HumanP1,
     [string]$P1Log,
     [string]$DuelLog,
+    [switch]$ProbeFreeze,
     [switch]$WithReference,
     [switch]$Fire
 )
@@ -51,13 +52,14 @@ if ($P1Log) {
 }
 if ($HumanP1 -and (!$DuelTicks -or $Mode -ne 'reference')) { throw 'Use -HumanP1 with -Mode reference -DuelTicks N' }
 if ($DuelTicks -and ($Long -or $Mode -ne 'reference')) { throw 'Duel recording requires reference mode without -Long' }
+if ($ProbeFreeze -and !$DuelLog) { throw 'Use -ProbeFreeze with a reference -DuelLog' }
 if ($DuelLog) {
     if ($Mode -ne 'pair' -or $RoundSeed -or $DuelTicks -or $WithReference -or $Long) {
         throw 'Use -DuelLog with pair alone. Seed, duration and on-time comparison come from the log.'
     }
     $DuelLog = (Get-Item -LiteralPath $DuelLog).FullName
     $source = & "$PSScriptRoot\verify-network.ps1" -Mode reference -Log $DuelLog
-    if ($source.HeldRoundFrames) { throw 'Paired rollback cannot restore held round clocks yet. Use -P1Log for forward replay.' }
+    if ($source.HeldRoundFrames -and !$ProbeFreeze) { throw 'Paired rollback cannot restore held round clocks yet. Use -P1Log for forward replay.' }
     $RoundSeed = $source.RoundSeed
     $DuelTicks = $source.Ticks - 18
     $tape = [Collections.Generic.List[string]]::new()

@@ -383,6 +383,9 @@ fn effects(
         let size = word(stage, sprite + 0x574).ok_or("missing effect length")? as usize;
         if size == 0 || EFFECT_LENGTHS.get(callback) != Some(&size) || live.size(ptr) != Some(size)
         {
+            crate::probe::report(
+                serde_json::json!({"event":"unknown_animation_effect","callback":callback,"size":size,"registered":live.size(ptr)}),
+            );
             return Err("unverified animation effect");
         }
         let bytes = scratch.get_mut(..size).ok_or("short effect scratch")?;

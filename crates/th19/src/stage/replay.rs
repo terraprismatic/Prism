@@ -504,6 +504,24 @@ fn read_stage(
         attacks::capture(&mut stage, prior, base, live)?;
         return Ok(stage);
     }
+    // Priority 30 owns a separate character-specific field. Bullet
+    // collision at 0xf520d dispatches through it (0xe78e0). Reimu's
+    // callback at 0x16f10 reads the center and radius at +18/+1c/+9c.
+    for task in tasks.iter().filter(|t| t.priority == 30) {
+        let field = word(&stage, task.owner + 0x8c).ok_or("missing field link")? as usize;
+        let mut bytes = [0; 0xa0];
+        if live.size(field) != Some(bytes.len())
+            || live.is_array(field)
+            || !memory.read(field, &mut bytes)
+            || !matches!(
+                u32_at(&bytes, 0).checked_sub(base),
+                Some(0x1a8af0 | 0x1a8bf8)
+            )
+        {
+            return Err("unverified character field");
+        }
+        stage.insert(prior, field, Kind::Core("character_field"), &bytes)?;
+    }
     let scenery = tasks
         .iter()
         .find(|t| t.priority == 22)
@@ -559,6 +577,11 @@ impl Run {
         let capture_start = Instant::now();
         let mut live = registry.lock().map_err(|_| "registry unavailable")?;
         let recording = mode.network().is_some_and(|s| s.records_duel());
+        // Validate before a repeated counter can clear history and orphan
+        // retained allocations. The first poll establishes the session clock.
+        if let Some(session) = &self.network {
+            session.check_next(round.frame, recording)?;
+        }
         let tasks = read_schedule(memory, base, &live, recording)?;
         let spawning = mode != Mode::Stable;
         if (!spawning && self.generation != live.sequence())
@@ -1366,6 +1389,8 @@ fn check_links(
             Kind::Manager(_, 22) => &[0x35e8, 0x35ec, 0x35f0],
             Kind::Manager(_, 35) => &[0x4b50],
             Kind::Manager(_, 29) => &[0x18],
+            Kind::Manager(_, 30) => &[0x8c],
+            Kind::Core("character_field") => &[0],
             Kind::Core("attack_controller") => &[0, 0xcc, 0xd0],
             Kind::Manager(_, 34) => &[0x3c, 0x64, 0x8c],
             Kind::Core("world_1") => &[0x50, 0x54, 0x58],
@@ -1720,6 +1745,35 @@ fn compare(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn character_field_may_advance_but_cannot_be_replaced() {
+        let snapshot = |link: u32, table: u32, ticks: u32| {
+            let mut stage = Stage::empty(Round {
+                frame: 1048,
+                flags: layout::ROUND_ACTIVE,
+                inputs: [0; 2],
+                address: 1,
+            });
+            let mut manager = [0; 0xd0];
+            manager[0x8c..0x90].copy_from_slice(&link.to_le_bytes());
+            stage
+                .insert(None, 0x10000, Kind::Manager(0, 30), &manager)
+                .unwrap();
+            let mut field = [0; 0xa0];
+            field[..4].copy_from_slice(&table.to_le_bytes());
+            field[8..12].copy_from_slice(&ticks.to_le_bytes());
+            stage
+                .insert(None, 0x20000, Kind::Core("character_field"), &field)
+                .unwrap();
+            stage
+        };
+        let old = snapshot(0x20000, 0x5a8af0, 101);
+        let verify = |now: Stage| check_links(&now, &old, true, true);
+        assert!(verify(snapshot(0x20000, 0x5a8af0, 118)).is_ok());
+        assert!(verify(snapshot(0x30000, 0x5a8af0, 101)).is_err());
+        assert!(verify(snapshot(0x20000, 0x5a8bf8, 101)).is_err());
+    }
+
     #[test]
     fn resume_only_patches_changed_draw_bytes_after_a_complete_match() {
         let stage = |dirty: u8, physics: u8| {

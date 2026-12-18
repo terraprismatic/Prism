@@ -275,27 +275,6 @@ pub(super) fn compare(index: usize, row: &Value) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn trace_requires_bounded_buttons_and_complete_sequence() {
-        let valid = [
-            json!({"event":"cpu_seed","rng":[1,1,2,2]}),
-            json!({"event":"cpu_start","chars":[6,2],"matchup":2,"rules":Rules::default()}),
-            json!({"event":"cpu_tick","index":0,"sides":[{"buttons":255},{"buttons":1}]}),
-            json!({"event":"cpu_end","updates":1}),
-        ]
-        .map(|v| v.to_string())
-        .join("\n");
-        assert_eq!(parse(&valid).unwrap().buttons, vec![[255, 1]]);
-        assert!(parse(&valid.replace("255", "256")).is_none());
-        assert!(parse(&valid.replace("[6,2]", "[3,2]")).is_none());
-        assert!(parse(valid.rsplit_once('\n').unwrap().0).is_none());
-        assert!(parse(&valid.replace(r#""index":0"#, r#""index":1"#)).is_none());
-    }
-}
-
 // Separate the simulated input index from the native counter. After a
 // knockout, leave the dispatcher alone until lives and clock have reset.
 static WAITING: AtomicBool = AtomicBool::new(false);
@@ -360,4 +339,25 @@ pub(super) fn round_tick(t: u32, frame: u32, lives: [Option<u32>; 2], row: &Valu
         fail("round time limit reached");
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn trace_requires_bounded_buttons_and_complete_sequence() {
+        let valid = [
+            json!({"event":"cpu_seed","rng":[1,1,2,2]}),
+            json!({"event":"cpu_start","chars":[6,2],"matchup":2,"rules":Rules::default()}),
+            json!({"event":"cpu_tick","index":0,"sides":[{"buttons":255},{"buttons":1}]}),
+            json!({"event":"cpu_end","updates":1}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        assert_eq!(parse(&valid).unwrap().buttons, vec![[255, 1]]);
+        assert!(parse(&valid.replace("255", "256")).is_none());
+        assert!(parse(&valid.replace("[6,2]", "[3,2]")).is_none());
+        assert!(parse(valid.rsplit_once('\n').unwrap().0).is_none());
+        assert!(parse(&valid.replace(r#""index":0"#, r#""index":1"#)).is_none());
+    }
 }

@@ -297,6 +297,18 @@ pub(super) struct Session {
     worlds: world::Confirmations,
 }
 
+impl Session {
+    pub(super) fn check_next(&self, current: u32, recording: bool) -> Result<()> {
+        let logical = self.start.frame + self.ticks as u32;
+        if let Err(reason) = check_clock(self.native_frame, current, logical, recording) {
+            report(json!({"event":"network_clock_error","frame":logical,
+                "native_frame":current,"previous_native_frame":self.native_frame}));
+            return Err(reason);
+        }
+        Ok(())
+    }
+}
+
 impl Run {
     pub(super) fn network_update(
         &mut self,
@@ -383,7 +395,6 @@ impl Run {
         // polls. Record every update without modifying the game's clock.
         let frame = session.start.frame + session.ticks as u32;
         let recording = settings.records_duel();
-        check_clock(session.native_frame, now.frame, frame, recording)?;
         session.native_frame = now.frame;
         if session.start.address != now.address
             || PENDING.with_borrow(Option::is_some)
