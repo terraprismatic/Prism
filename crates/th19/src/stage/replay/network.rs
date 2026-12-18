@@ -21,6 +21,25 @@ pub(crate) struct Settings {
 }
 
 pub(crate) static P1_RECORDING: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+impl Settings {
+    pub(crate) fn records_duel(self) -> bool {
+        self.reference && matches!(self.script, Script::Duel(_))
+    }
+}
+
+// C3 and C4 cut-ins can also be triggered by chains, with no change
+// to either player's controls. Never infer a hold from the input mask.
+fn check_clock(previous: u32, current: u32, logical: u32, recording: bool) -> Result<()> {
+    if recording {
+        if !matches!(current.checked_sub(previous), Some(0 | 1)) {
+            return Err("invalid recording clock");
+        }
+    } else if current != logical {
+        return Err("unsupported round clock transition during rollback");
+    }
+    Ok(())
+}
+
 static START: std::sync::OnceLock<[u32; 4]> = std::sync::OnceLock::new();
 
 static LISTENER: Mutex<Option<TcpListener>> = Mutex::new(None);
@@ -363,15 +382,10 @@ impl Run {
         // Boss cut-ins can hold the native round clock across device
         // polls. Record every update without modifying the game's clock.
         let frame = session.start.frame + session.ticks as u32;
-        let recording = settings.human && reference;
-        if recording {
-            if now.frame < session.native_frame || now.frame - session.native_frame > 1 {
-                return Err("invalid recording clock");
-            }
-            session.native_frame = now.frame;
-        }
+        let recording = settings.records_duel();
+        check_clock(session.native_frame, now.frame, frame, recording)?;
+        session.native_frame = now.frame;
         if session.start.address != now.address
-            || (!recording && frame != now.frame)
             || PENDING.with_borrow(Option::is_some)
             || (session.poll != current
                 && (!recording
@@ -562,6 +576,28 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chained_holds_keep_every_poll_and_reject_skipped_ticks() {
+        let mut native = 420;
+        let mut logical = 420;
+        // No intervening charge releases required. Adjacent cut-ins
+        // without an advancing frame are one continuous clock hold.
+        for duration in [1, 12, 39, 39, 2] {
+            for _ in 0..duration {
+                logical += 1;
+                check_clock(native, native, logical, true).unwrap();
+                assert!(check_clock(native, native, logical, false).is_err());
+            }
+            logical += 1;
+            check_clock(native, native + 1, logical, true).unwrap();
+            native += 1;
+        }
+        assert_eq!(logical - native, 93);
+        for invalid in [native - 1, native + 2] {
+            assert!(check_clock(native, invalid, logical + 1, true).is_err());
+        }
+    }
 
     #[test]
     fn duel_recordings_require_bounded_input_pairs_and_a_seed() {

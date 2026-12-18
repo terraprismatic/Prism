@@ -458,7 +458,7 @@ fn read_stage(
             Ok(true)
         },
     )?;
-    let recording = crate::native::human_recording();
+    let recording = crate::native::duel_recording();
     if !recording {
         ecl::capture(&mut stage, prior, memory, live)?;
     }
@@ -558,7 +558,7 @@ impl Run {
     ) -> Result<()> {
         let capture_start = Instant::now();
         let mut live = registry.lock().map_err(|_| "registry unavailable")?;
-        let recording = mode.network().is_some_and(|s| s.human && s.reference);
+        let recording = mode.network().is_some_and(|s| s.records_duel());
         let tasks = read_schedule(memory, base, &live, recording)?;
         let spawning = mode != Mode::Stable;
         if (!spawning && self.generation != live.sequence())

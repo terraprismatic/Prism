@@ -74,9 +74,18 @@ $previousWork = 0
 $total = $start.ticks + 18
 $native = $start.frame
 $heldFrames = 0
-$hasClock = $events[2].PSObject.Properties.Name -contains 'native_frame'
+$firstTick = if ($events[2].event -eq 'network_corrected') { $events[3] } else { $events[2] }
+$hasClock = $firstTick.PSObject.Properties.Name -contains 'native_frame'
+$holds = [Collections.Generic.List[object]]::new()
 function Test-RoundClock($Tick, $Previous) {
-    if ($Tick.native_frame -eq $Previous -and $reference -and $duel -and $start.human_p1) { return }
+    if ($Tick.native_frame -eq $Previous -and $reference -and $duel) {
+        if (!$holds.Count -or $holds[-1].Native -ne $Previous) {
+            $holds.Add([pscustomobject]@{Native=$Previous; First=$Tick.frame; Last=$Tick.frame; Updates=0})
+        }
+        $holds[-1].Updates++
+        $holds[-1].Last = $Tick.frame
+        return
+    }
     if ($Tick.native_frame -ne $Previous+1) { throw "Invalid native clock after $Previous" }
 }
 for ($n = 0; $n -lt $total; $n++) {
@@ -234,6 +243,7 @@ if ($timed) {
     FinalCounts = $confirmed
     Ticks = $total
     HeldRoundFrames = $heldFrames
+    FreezeWindows = $holds.ToArray()
     Confirmed = $finish.verified
     Corrections = $firstPass.Count
     Depths4to7 = $depths[4..7] -join '/'

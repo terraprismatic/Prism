@@ -53,11 +53,11 @@ pub(crate) fn network_lab() -> bool {
 }
 
 #[cfg(feature = "offline-lab")]
-pub(crate) fn human_recording() -> bool {
+pub(crate) fn duel_recording() -> bool {
     lab::MODE
         .get()
         .and_then(|mode| mode.network())
-        .is_some_and(|s| s.human && s.reference)
+        .is_some_and(|s| s.records_duel())
 }
 
 #[cfg(feature = "offline-lab")]
