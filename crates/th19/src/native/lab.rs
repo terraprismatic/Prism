@@ -96,15 +96,18 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         return false;
     };
     use crate::stage::replay::Mode;
-    let Some((marker, seed)) = crate::stage::replay::network::parse_marker(mode.trim()) else {
+    let Some(config) = crate::stage::replay::network::parse_marker(mode.trim()) else {
         return false;
     };
+    let marker = config.mode;
+    let seed = config.seed;
     let network = |seat, audit| {
         Some(Mode::Network(crate::stage::replay::network::Settings {
             seat,
             audit,
             seed,
             reference: marker == "offline-reference-auto",
+            pair: config.pair,
         }))
     };
     let selected = match marker {
@@ -145,7 +148,12 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
     {
         return false;
     }
-    let _ = crate::probe::REPORT.set(folder.join("modules/prism-lab.jsonl"));
+    let log = if config.pair.is_some() && marker.starts_with("offline-guest") {
+        "modules/prism-guest.jsonl"
+    } else {
+        "modules/prism-lab.jsonl"
+    };
+    let _ = crate::probe::REPORT.set(folder.join(log));
     if !initialize() {
         return false;
     }
@@ -292,8 +300,59 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
             }
         }
     }
-    report(json!({"event":"offline_lab_loaded","pid":std::process::id()}));
+    let port = if let Some((0, _)) = config.pair {
+        let Ok(port) = crate::stage::replay::network::listen() else {
+            std::process::exit(1)
+        };
+        if !allow_second_window(native.base) {
+            report(json!({"event":"pair_error","reason":"could not release own window mutex"}));
+            std::process::exit(1)
+        }
+        Some(port)
+    } else {
+        None
+    };
+    report(json!({"event":"offline_lab_loaded","pid":std::process::id(),"port":port}));
     true
+}
+
+// Only the first window in an explicitly paired local trial gives up
+// its own "th19 App" mutex. v1.10c stores the handle at 0x1d198c in
+// WinMain, before Direct3D startup. The guest owns the normal mutex.
+fn allow_second_window(base: usize) -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn ReleaseMutex(handle: *mut c_void) -> i32;
+    }
+    #[link(
+        name = "api-ms-win-core-handle-l1-1-0",
+        kind = "raw-dylib",
+        import_name_type = "undecorated"
+    )]
+    unsafe extern "system" {
+        fn CompareObjectHandles(left: *mut c_void, right: *mut c_void) -> i32;
+    }
+    let name: Vec<_> = "th19 App\0".encode_utf16().collect();
+    // SAFETY: Only the hash-checked executable reaches here. Compare the
+    // object to a fresh handle by name and require this thread's ownership
+    // before clearing the startup slot. No other process is modified.
+    unsafe {
+        let slot = (base + 0x1d198c) as *mut *mut c_void;
+        let own = slot.read();
+        let check = OpenMutexW(0x100000, 0, name.as_ptr());
+        if check.is_null() {
+            return false;
+        }
+        let same = !own.is_null() && CompareObjectHandles(own, check) != 0;
+        CloseHandle(check);
+        if !same || ReleaseMutex(own) == 0 || CloseHandle(own) == 0 {
+            return false;
+        }
+        slot.write(std::ptr::null_mut());
+        true
+    }
 }
 
 unsafe extern "C" fn delete_pool(ptr: *mut c_void, _len: usize) {

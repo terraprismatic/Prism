@@ -1,5 +1,5 @@
-//! Two real rollback sessions on a virtual 60 Hz wire. Only button packets
-//! cross the link. No network access or process addresses are involved.
+//! GGRS sessions with a virtual 60 Hz clock. Local tests use an in-memory
+//! link. The paired lab moves the same packets between two processes.
 use crate::simulation::{from_native, to_native};
 use bincode::Options;
 use ggrs::{Frame, Message, NonBlockingSocket};
@@ -11,9 +11,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 type Result<T> = std::result::Result<T, &'static str>;
+pub(crate) mod pair;
 pub(crate) const GAME_TICKS: usize = 300;
 pub(crate) const BASE_RTT_MS: u64 = 166;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Packet {
     sent: usize,
     due: usize,
@@ -52,21 +54,10 @@ impl NonBlockingSocket<usize> for Socket {
         let sent = link.clock;
         // Keep the handshake local. Once playing, drop a whole tick of
         // traffic in one direction and let GGRS recover redundant inputs.
-        let phase = (sent + 13 * self.0) % 40;
-        let mut due = sent + link.latency;
-        if link.latency > 0 {
-            if phase == 10 {
-                link.stats.dropped += 1;
-                return;
-            }
-            due += match phase {
-                0..=9 => 0,
-                10..=18 => 1,
-                19..=27 => 2,
-                28..=35 | 38 => 3,
-                _ => 0,
-            };
-        }
+        let Some(due) = delivery(self.0, sent, link.latency) else {
+            link.stats.dropped += 1;
+            return;
+        };
         link.inbox[*address].push(Packet { sent, due, data });
     }
 
@@ -91,6 +82,22 @@ impl NonBlockingSocket<usize> for Socket {
         }
         messages
     }
+}
+
+fn delivery(sender: usize, sent: usize, latency: usize) -> Option<usize> {
+    if latency == 0 {
+        return Some(sent);
+    }
+    let phase = (sent + 13 * sender) % 40;
+    let jitter = match phase {
+        0..=9 => 0,
+        10 => return None,
+        11..=18 => 1,
+        19..=27 => 2,
+        28..=35 | 38 => 3,
+        _ => 0,
+    };
+    Some(sent + latency + jitter)
 }
 
 // A GGRS save identifies the prefix of the input stream. The native

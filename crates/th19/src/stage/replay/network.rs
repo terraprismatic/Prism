@@ -1,8 +1,13 @@
-//! Local-only GGRS bridge for the bounded Steam replay lab. The selected
-//! seat drives TH19. Its opponent is an input peer, not a second game.
+//! Local-only Steam replay lab. Each connected process owns a GGRS seat,
+//! private native checkpoints and a stream of confirmed world checksums.
 use super::*;
 use crate::input::InputBlock;
-use crate::netlab::{BASE_RTT_MS, GAME_TICKS, Match};
+use crate::netlab::{
+    BASE_RTT_MS, GAME_TICKS, Match, Stats,
+    pair::{Pair, Wire, valid_seed},
+};
+use sha2::{Digest, Sha256};
+use std::net::{Ipv4Addr, TcpListener};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Settings {
@@ -10,35 +15,84 @@ pub(crate) struct Settings {
     pub audit: bool,
     pub seed: Option<[u32; 4]>,
     pub reference: bool,
+    pub pair: Option<(u16, u128)>,
 }
 
 static START: std::sync::OnceLock<[u32; 4]> = std::sync::OnceLock::new();
 
-pub(crate) fn parse_marker(text: &str) -> Option<(&str, Option<[u32; 4]>)> {
+static LISTENER: Mutex<Option<TcpListener>> = Mutex::new(None);
+static WIRE: Mutex<Option<Wire>> = Mutex::new(None);
+
+pub(crate) fn listen() -> Result<u16> {
+    let listener =
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|_| "no loopback listener")?;
+    let port = listener
+        .local_addr()
+        .map_err(|_| "listener has no port")?
+        .port();
+    *LISTENER.lock().map_err(|_| "listener unavailable")? = Some(listener);
+    Ok(port)
+}
+
+pub(crate) struct Config<'a> {
+    pub mode: &'a str,
+    pub seed: Option<[u32; 4]>,
+    pub pair: Option<(u16, u128)>,
+}
+
+pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
     let mut lines = text.lines();
     let mode = lines.next()?;
-    let Some(line) = lines.next() else {
-        return Some((mode, None));
-    };
-    if !matches!(
+    let mut config = Config {
         mode,
-        "offline-host-auto"
-            | "offline-guest-auto"
-            | "offline-guest-single-auto"
-            | "offline-host-single-auto"
-            | "offline-reference-auto"
-    ) || lines.next().is_some()
-    {
-        return None;
+        seed: None,
+        pair: None,
+    };
+    if let Some(line) = lines.next() {
+        if !matches!(
+            mode,
+            "offline-host-auto"
+                | "offline-guest-auto"
+                | "offline-guest-single-auto"
+                | "offline-host-single-auto"
+                | "offline-reference-auto"
+        ) {
+            return None;
+        }
+        if let Some(raw) = line.strip_prefix("seed=") {
+            let seed = serde_json::from_str(raw).ok()?;
+            if !valid_seed(seed) {
+                return None;
+            }
+            config.seed = Some(seed);
+        } else {
+            let (port, key) = line.strip_prefix("pair=")?.split_once(',')?;
+            let port = port.parse::<u16>().ok()?;
+            if key.len() != 32
+                || !key.bytes().all(|b| b.is_ascii_hexdigit())
+                || mode == "offline-reference-auto"
+                || (port == 0) != mode.starts_with("offline-host")
+            {
+                return None;
+            }
+            config.pair = Some((port, u128::from_str_radix(key, 16).ok()?));
+        }
     }
-    let seed: [u32; 4] = serde_json::from_str(line.strip_prefix("seed=")?).ok()?;
-    if [seed[0], seed[2]]
-        .iter()
-        .any(|v| !(1..0x7fff_ffff).contains(v))
-    {
-        return None;
+    lines.next().is_none().then_some(config)
+}
+
+fn join(settings: Settings, before: [u32; 4]) -> Result<[u32; 4]> {
+    let Some((port, token)) = settings.pair else {
+        return Ok(settings.seed.unwrap_or(before));
+    };
+    let listener = LISTENER.lock().map_err(|_| "lost listener")?.take();
+    if listener.is_some() != (settings.seat == 0) {
+        return Err("wrong paired role");
     }
-    Some((mode, Some(seed)))
+    let mut wire = Wire::connect(listener, port, token)?;
+    let seed = wire.round(settings.seat == 0, before)?;
+    *WIRE.lock().map_err(|_| "lost paired socket")? = Some(wire);
+    Ok(seed)
 }
 
 // Called on the final scripted Human vs Human selection poll, before
@@ -51,8 +105,11 @@ pub(crate) fn prepare(base: usize, settings: Settings) {
     let Some(before) = Round::rng(memory, base) else {
         end(Err("missing initial RNG"))
     };
-    let seed = settings.seed.unwrap_or(before);
-    if settings.seed.is_some() {
+    let seed = match join(settings, before) {
+        Ok(seed) => seed,
+        Err(reason) => end(Err(reason)),
+    };
+    if settings.seed.is_some() || settings.pair.is_some() && settings.seat == 1 {
         for (rva, value) in layout::RNG_WORDS.into_iter().zip(seed) {
             // SAFETY: Four aligned image globals of verified v1.10c.
             // No address or offset comes from the other game.
@@ -108,8 +165,20 @@ pub(crate) fn after_poll(base: usize) {
     }
 }
 
+enum Driver {
+    Local(Box<Match>),
+    Live(Box<Pair>),
+    Reference,
+}
+
+fn checksum(value: &impl serde::Serialize) -> [u8; 32] {
+    Sha256::digest(bincode::serialize(value).expect("fixed world fields")).into()
+}
+
 pub(super) struct Session {
-    peers: Match,
+    driver: Driver,
+    delay: usize,
+    verified: usize,
     start: Round,
     draws: u32,
     poll: Poll,
@@ -144,20 +213,39 @@ impl Run {
             return Err("unsupported game speed");
         }
         if self.network.is_none() {
-            let peers = Match::new(BASE_RTT_MS)?;
+            let delay = usize::from(prism_rollback::recommended_delay(
+                std::time::Duration::from_millis(BASE_RTT_MS),
+            ));
             if settings.seed.is_some() && START.get().copied() != settings.seed {
                 return Err("missed round seed boundary");
             }
             let rules = crate::versus::Rules::read(memory, base).ok_or("unsupported rules")?;
             let initial = world::World::read(present, base)?;
+            let driver = if settings.pair.is_some() {
+                let wire = WIRE
+                    .lock()
+                    .map_err(|_| "paired socket unavailable")?
+                    .take()
+                    .ok_or("missed paired round handshake")?;
+                let seed = START.get().ok_or("unseeded paired game")?;
+                let digest = checksum(&(seed, rules, &initial));
+                Driver::Live(Box::new(Pair::start(wire, seat, digest)?))
+            } else if reference {
+                Driver::Reference
+            } else {
+                Driver::Local(Box::new(Match::new(BASE_RTT_MS)?))
+            };
             report(
                 json!({"event":"network_start","frame":now.frame,"seat":seat,"base_rtt_ms":BASE_RTT_MS,
-                "seed":START.get(),"seed_override":settings.seed.is_some(),"reference":reference,
+                "seed":START.get(),"seed_override":settings.seed.is_some() || (settings.pair.is_some() && seat==1),
+                "paired":settings.pair.is_some(),"reference":reference,
                 "rules":rules,"initial":initial,
-                "delay":peers.delay,"ticks":GAME_TICKS,"single_pass":!audit}),
+                "delay":delay,"ticks":GAME_TICKS,"single_pass":!audit}),
             );
             self.network = Some(Session {
-                peers,
+                driver,
+                delay,
+                verified: 0,
                 start: now,
                 draws,
                 poll: current.clone(),
@@ -183,7 +271,13 @@ impl Run {
             let verified = if reference {
                 session.ticks
             } else {
-                session.peers.verified
+                session.verified
+            };
+            let (stats, matched) = match &session.driver {
+                Driver::Local(pair) => (pair.stats(), 0),
+                Driver::Live(pair) if pair.matched == verified => (pair.stats(), pair.matched),
+                Driver::Live(_) => return Err("missing paired worlds"),
+                Driver::Reference => (Stats::default(), 0),
             };
             let mut tail = Vec::new();
             if reference {
@@ -195,7 +289,7 @@ impl Run {
                     &mut tail,
                 )?;
             }
-            if verified < GAME_TICKS + session.peers.delay
+            if verified < GAME_TICKS + session.delay
                 || session.worlds.through < verified
                 || now.inputs != [0; 2]
             {
@@ -203,16 +297,17 @@ impl Run {
             }
             report(
                 json!({"event":"network_complete","frame":now.frame,"inputs":now.inputs,
-                "verified":verified,"worlds":tail,"states":session.worlds.through,"stats":session.peers.stats(),"ticks":session.ticks,
+                "verified":verified,"worlds":tail,"states":session.worlds.through,"stats":stats,"matched":matched,"ticks":session.ticks,
                 "draws":draws.wrapping_sub(session.draws),"interval_us":interval_us,"elapsed_us":capture_start.duration_since(session.began).as_micros() as u64}),
             );
             end(Ok(()));
         }
-        let plan = if reference {
-            crate::netlab::on_time(session.ticks, session.peers.delay)
-        } else {
-            session.peers.advance(seat)?
+        let plan = match &mut session.driver {
+            Driver::Local(pair) => pair.advance(seat)?,
+            Driver::Live(pair) => pair.advance()?,
+            Driver::Reference => crate::netlab::on_time(session.ticks, session.delay),
         };
+        session.verified = plan.confirmed[0].min(plan.confirmed[1]);
         if plan.frame != session.ticks {
             return Err("wrong network tick");
         }
@@ -298,6 +393,13 @@ impl Run {
             confirmed,
             &mut worlds,
         )?;
+        if let Driver::Live(pair) = &mut session.driver
+            && let Err(reason) = pair.compare(plan.frame, worlds.iter().map(checksum)) {
+                report(
+                    json!({"event":"paired_mismatch","after":pair.matched,"through":session.verified,"frame":now.frame}),
+                );
+                return Err(reason);
+        }
         session.poll = prior.clone();
         session.poll.advance(plan.next);
         PENDING.set(Some(Pending {

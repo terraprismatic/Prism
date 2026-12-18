@@ -1,7 +1,7 @@
 # Run a bounded offline test on a clean, windowed Steam installation.
 param(
     [Parameter(Mandatory)][string]$Loader,
-    [ValidateSet('late','stream','host','guest','reference','pressure','waves','loop','sequence','order')][string]$Mode = 'late',
+    [ValidateSet('late','stream','host','guest','pair','reference','pressure','waves','loop','sequence','order')][string]$Mode = 'late',
     [string]$RoundSeed,
     [string]$Steam = "${env:ProgramFiles(x86)}\Steam",
     [string]$Game = "$Steam\steamapps\common\th19",
@@ -10,6 +10,7 @@ param(
     [switch]$Fire
 )
 $ErrorActionPreference = 'Stop'
+if ($Mode -eq 'pair') { $Navigate = $true }
 if ($RoundSeed -and (!$Navigate -or $Mode -notin 'host','guest','reference')) { throw 'Round seeds require automated network navigation' }
 if ($Mode -eq 'reference' -and !$RoundSeed) { throw 'Reference requires a round seed' }
 if ($RoundSeed) {
@@ -19,8 +20,8 @@ if ($RoundSeed) {
         if ($values[$id] -eq 0 -or $values[$id] -ge 2147483647) { throw 'Invalid RNG state' }
     }
 }
-if ($SinglePass -and $Mode -notin 'host','guest') { throw 'Use -SinglePass only with host or guest' }
-if ($Fire -and $Mode -in 'host','guest','reference') { throw 'The network lab scripts both players. Omit -Fire.' }
+if ($SinglePass -and $Mode -notin 'host','guest','pair') { throw 'Use -SinglePass only with host, guest or pair' }
+if ($Fire -and $Mode -in 'host','guest','reference','pair') { throw 'The network lab scripts both players. Omit -Fire.' }
 if ($Fire -and !$Navigate) { throw 'Use -Navigate with -Fire' }
 $repo = Split-Path -Parent $PSScriptRoot
 $Loader = (Get-Item -LiteralPath $Loader).FullName
@@ -52,11 +53,15 @@ if ((Get-Process th19 -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath
 New-Item -ItemType Directory -Path $mods | Out-Null
 try {
     [IO.File]::Copy($lab, $plugin)
-    $auto = $Navigate -and $Mode -in 'host','guest','reference'
-    $marker = "offline-$Mode"
+    $auto = $Navigate -and $Mode -in 'host','guest','pair','reference'
+    $marker = if ($Mode -eq 'pair') { 'offline-host' } else { "offline-$Mode" }
     if ($SinglePass) { $marker += '-single' }
     if ($auto) { $marker += '-auto' }
     if ($RoundSeed) { $marker += "`nseed=[$($values -join ',')]" }
+    if ($Mode -eq 'pair') {
+        $token = [guid]::NewGuid().ToString('N')
+        $marker += "`npair=0,$token"
+    }
     Set-Content -LiteralPath "$mods\prism-lab.txt" -Encoding Ascii -Value $marker
     [IO.File]::Copy($Loader, $proxy)
     Start-Process -FilePath "$Steam\steam.exe" -ArgumentList '-applaunch','2400340' -WindowStyle Hidden
@@ -65,6 +70,22 @@ try {
     $session = Get-Content -LiteralPath $logPath -TotalCount 1 | ConvertFrom-Json
     if ($process.Path -ne $exe -or $session.event -ne 'offline_lab_loaded' -or $session.pid -ne $process.Id) {
         throw 'Unexpected game or loader'
+    }
+    if ($Mode -eq 'pair') {
+        if (!$session.port) { throw 'Missing local host port' }
+        $second = $marker.Replace('offline-host','offline-guest').Replace('pair=0,',"pair=$($session.port),")
+        Set-Content -LiteralPath "$mods\prism-lab.txt" -Encoding Ascii -Value $second
+        $info = New-Object System.Diagnostics.ProcessStartInfo
+        $info.FileName = $exe
+        $info.WorkingDirectory = $Game
+        $info.UseShellExecute = $false
+        $info.WindowStyle = 'Hidden'
+        $info.EnvironmentVariables['SteamAppId'] = '2400340'
+        $info.EnvironmentVariables['SteamGameId'] = '2400340'
+        $guest = [System.Diagnostics.Process]::Start($info)
+        Write-Output "Host $($process.Id) and guest $($guest.Id)"
+        $guest.WaitForExit()
+        Write-Output "Guest exit code $($guest.ExitCode)"
     }
     try {
         if ($Navigate -and !$auto) { & "$PSScriptRoot\play-lab.ps1" -Fire:$Fire }
@@ -78,7 +99,7 @@ try {
         Write-Warning "Game still running. Leaving the lab in $Game until it closes."
     } elseif ((Get-Item -LiteralPath $mods).LinkType -or
         (Get-ChildItem -LiteralPath $mods -Force | Where-Object { $_.LinkType -or $_.PSIsContainer -or
-            $_.Name -notin 'prism-lab.jsonl','prism-lab.txt','th19_prism.dll' }) -or
+            $_.Name -notin 'prism-lab.jsonl','prism-guest.jsonl','prism-lab.txt','th19_prism.dll' }) -or
         ((Test-Path -LiteralPath $plugin) -and (Get-FileHash -LiteralPath $plugin).Hash -ne $pluginHash) -or
         ((Test-Path -LiteralPath $proxy) -and (Get-FileHash -LiteralPath $proxy).Hash -ne $hash)) {
         throw 'Unexpected files. Lab left in place.'
@@ -95,6 +116,12 @@ if ($Mode -in 'late','stream') {
     $rows = & "$PSScriptRoot\verify-late.ps1" -Log $logPath -Stream:($Mode -eq 'stream') -RequireFire:$Fire
     $rows | Measure-Object -Property Depth,Spawns,Removed,DifferentBirthTicks,DifferentEnemyTicks,
         DifferentCombatTicks,Cancelled,LiveDraws,CorrectionUs,ThroughReplayUs -Sum -Minimum -Maximum | Format-Table Property,Count,Sum,Minimum,Maximum
+} elseif ($Mode -eq 'pair') {
+    $guestLog = Join-Path $archive 'modules\prism-guest.jsonl'
+    if ($guest.ExitCode -ne 0 -or (Get-Content -LiteralPath $guestLog -TotalCount 1 | ConvertFrom-Json).pid -ne $guest.Id) {
+        throw 'Unexpected guest process or guest failure'
+    }
+    & "$PSScriptRoot\verify-sync.ps1" -HostLog $logPath -GuestLog $guestLog -SinglePass:$SinglePass
 } elseif ($Mode -in 'host','guest','reference') {
     & "$PSScriptRoot\verify-network.ps1" -Log $logPath -Mode $Mode -SinglePass:$SinglePass
 } elseif ($Mode -eq 'order') {
