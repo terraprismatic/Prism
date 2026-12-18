@@ -8,12 +8,33 @@ param(
     [switch]$Navigate,
     [switch]$SinglePass,
     [switch]$Long,
+    [ValidateRange(300,18000)][int]$DuelTicks,
+    [string]$DuelLog,
     [switch]$WithReference,
     [switch]$Fire
 )
 $ErrorActionPreference = 'Stop'
 if ($WithReference -and $Mode -ne 'pair') { throw 'Use -WithReference with -Mode pair' }
 if ($Mode -eq 'pair') { $Navigate = $true }
+if ($DuelTicks -and ($Long -or $Mode -ne 'reference')) { throw 'Duel recording requires reference mode without -Long' }
+if ($DuelLog) {
+    if ($Mode -ne 'pair' -or $RoundSeed -or $DuelTicks -or $WithReference -or $Long) {
+        throw 'Use -DuelLog with pair alone. Seed, duration and on-time comparison come from the log.'
+    }
+    $DuelLog = (Get-Item -LiteralPath $DuelLog).FullName
+    $source = & "$PSScriptRoot\verify-network.ps1" -Mode reference -Log $DuelLog
+    $RoundSeed = $source.RoundSeed
+    $DuelTicks = $source.Ticks - 18
+    $tape = [Collections.Generic.List[string]]::new()
+    foreach ($line in [IO.File]::ReadLines($DuelLog)) {
+        $row = ConvertFrom-Json -InputObject $line
+        if ($row.event -eq 'network_start' -and !$row.duel) { throw 'Expected a duel recording' }
+        if ($row.event -eq 'network_tick' -and $row.index -ge 1 -and $row.index -le $DuelTicks) {
+            $tape.Add("[$($row.next -join ',')]")
+        }
+    }
+    if ($tape.Count -ne $DuelTicks) { throw 'Missing duel inputs' }
+}
 if (($Long -or $RoundSeed) -and (!$Navigate -or $Mode -notin 'host','guest','pair','reference')) { throw 'Long runs and seeds require automated network navigation' }
 if ($Mode -eq 'reference' -and !$RoundSeed) { throw 'Reference requires a round seed' }
 if ($RoundSeed) {
@@ -60,6 +81,8 @@ try {
     $marker = if ($Mode -eq 'pair') { 'offline-host' } else { "offline-$Mode" }
     if ($SinglePass) { $marker += '-single' }
     if ($auto) { $marker += '-auto' }
+    if ($DuelTicks) { $marker += "`nduel=$DuelTicks" }
+    if ($DuelLog) { $marker += "`ntape=[$($tape -join ',')]" }
     if ($Long) { $marker += "`nlong" }
     if ($Mode -eq 'pair') {
         $token = [guid]::NewGuid().ToString('N')
@@ -103,7 +126,7 @@ try {
     try {
         if ($Navigate -and !$auto) { & "$PSScriptRoot\play-lab.ps1" -Fire:$Fire }
     } catch { Write-Warning $_.Exception.Message }
-    if (!$process.WaitForExit(120000)) {
+    if (!$process.WaitForExit(120000 + 30 * $DuelTicks)) {
         Write-Warning 'Lab still open. Waiting for the game to close before archiving.'
         $process.WaitForExit()
     }
@@ -136,6 +159,7 @@ if ($Mode -in 'late','stream') {
         throw 'Unexpected guest process or guest failure'
     }
     $verify = @{ HostLog=$logPath; GuestLog=$guestLog; SinglePass=$SinglePass; RequirePair=$true }
+    if ($DuelLog) { $verify.ReferenceLog=$DuelLog }
     $pair = & "$PSScriptRoot\verify-sync.ps1" @verify
     if ($WithReference) {
         $comparison = & $PSCommandPath -Loader $Loader -Steam $Steam -Game $Game -Mode reference -RoundSeed $pair.Seed -Navigate -Long:$Long

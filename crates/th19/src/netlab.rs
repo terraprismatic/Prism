@@ -18,12 +18,14 @@ pub(crate) const TAIL: usize = 18;
 pub(crate) enum Script {
     Short,
     Long,
+    Duel(usize),
 }
 impl Script {
     pub fn ticks(self) -> usize {
         match self {
             Self::Short => 300,
             Self::Long => 1200,
+            Self::Duel(n) => n,
         }
     }
 }
@@ -158,10 +160,14 @@ impl Simulation for Timeline {
 
 // Different changing directions, fire, focus and release on both sides.
 // The final neutral tail drains all meaningful inputs through both peers.
+pub(crate) static TAPE: std::sync::OnceLock<Vec<[u32; 2]>> = std::sync::OnceLock::new();
 impl Script {
     fn controls(self, t: usize) -> [u32; 2] {
         if t >= self.ticks() {
             return [0; 2];
+        }
+        if matches!(self, Self::Duel(_)) {
+            return TAPE.get().expect("validated local recording")[t];
         }
         let p1 = [0x41, 1, 0x81, 9][(t / 14) % 4];
         let p2 = [0x41, 0x81, 9, 0x89, 0x49, 1, 0x41, 0x81, 0, 1][(t / 5) % 10];
@@ -194,10 +200,14 @@ pub(crate) struct Plan {
 // Separate control run. The game receives the original scheduled words
 // after input delay, with neither predictions nor any native rewind.
 pub(crate) fn on_time(frame: usize, delay: usize, script: Script) -> Plan {
+    reference_plan(frame, script.expected(frame, delay))
+}
+
+pub(crate) fn reference_plan(frame: usize, next: [u32; 2]) -> Plan {
     Plan {
         frame,
         redo: Vec::new(),
-        next: script.expected(frame, delay),
+        next,
         confirmed: [frame + 1; 2],
         depths: [0; 2],
     }
@@ -290,6 +300,26 @@ impl Match {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorded_duel_drains_after_delayed_last_input() {
+        let script = Script::Duel(300);
+        let tape: Vec<_> = (0..300).map(|i| [i % 128, 255 - i % 128]).collect();
+        TAPE.set(tape.clone()).unwrap();
+        let mut pair = Match::new(BASE_RTT_MS, script).unwrap();
+        for t in 0..300 + TAIL {
+            let plan = pair.advance(t % 2).unwrap();
+            assert_eq!(
+                plan.next[t % 2],
+                if (1..=300).contains(&t) {
+                    tape[t - 1][t % 2]
+                } else {
+                    0
+                }
+            );
+        }
+        assert!(pair.verified > 300);
+    }
 
     #[test]
     fn both_seats_converge_under_jitter_loss_and_reordering() {

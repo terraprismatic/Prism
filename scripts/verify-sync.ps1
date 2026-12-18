@@ -68,6 +68,7 @@ if ($ReferenceLog) {
         }
     }
 }
+$peak = @{ enemies=0; bullets=0; attacks=0; lasers=0 }
 $advances = @(0,0)
 $hits = @(0,0)
 $lostLives = @(0,0)
@@ -107,8 +108,15 @@ for ($i=0; $i -le $through; $i++) {
     foreach ($hash in $hashes) {
         if ($hash -cnotmatch '^[a-f0-9]{64}$') { throw "Invalid world hash at frame $frame" }
     }
+    foreach ($name in $fields) {
+        if ($peak.ContainsKey($name)) {
+            $peak[$name] = [math]::Max([int]$peak[$name], [int]($state.$name[0] + $state.$name[1]))
+        }
+    }
+    $serialized = ConvertTo-Json -InputObject $state -Compress -Depth 8
     foreach ($run in $runs[1..($runs.Count-1)]) {
         $other = $run.Worlds[$i]
+        if ($serialized -ceq (ConvertTo-Json -InputObject $other -Compress -Depth 8)) { continue }
         foreach ($field in $fields) {
             Assert-PrismEqual $state.$field $other.$field "$($run.Mode) frame $frame $field"
         }
@@ -140,6 +148,10 @@ for ($i=0; $i -le $through; $i++) {
     LostLives = $lostLives -join '/'
     WaveChanges = $advances -join '/'
     DifferentCursorFrames = $unequal
+    PeakEnemies = $peak.enemies
+    PeakBullets = $peak.bullets
+    PeakAttacks = $(if ($attacks) { $peak.attacks })
+    PeakLasers = $(if ($lasers) { $peak.lasers })
     BulletFrames = $active
     AttackFrames = $(if ($attacks) { $attackFrames })
     LaserFrames = $(if ($lasers) { $laserFrames })

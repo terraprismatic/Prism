@@ -36,6 +36,7 @@ pub(crate) fn listen() -> Result<u16> {
 }
 
 pub(crate) struct Config<'a> {
+    pub tape: Option<Vec<[u32; 2]>>,
     pub mode: &'a str,
     pub script: Script,
     pub seed: Option<[u32; 4]>,
@@ -47,6 +48,7 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
     let mode = lines.next()?;
     let mut config = Config {
         mode,
+        tape: None,
         script: Script::Short,
         seed: None,
         pair: None,
@@ -64,6 +66,27 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
         }
         if line == "long" && config.script == Script::Short {
             config.script = Script::Long;
+        } else if let Some(raw) = line.strip_prefix("duel=") {
+            if config.script != Script::Short {
+                return None;
+            }
+            let ticks = raw.parse().ok()?;
+            if !(300..=18000).contains(&ticks) {
+                return None;
+            }
+            config.script = Script::Duel(ticks);
+        } else if let Some(raw) = line.strip_prefix("tape=") {
+            let Script::Duel(ticks) = config.script else {
+                return None;
+            };
+            if config.tape.is_some() || mode == "offline-reference-auto" || raw.len() > ticks * 12 {
+                return None;
+            }
+            let inputs: Vec<[u32; 2]> = serde_json::from_str(raw).ok()?;
+            if inputs.len() != ticks || inputs.iter().flatten().any(|v| *v > 255) {
+                return None;
+            }
+            config.tape = Some(inputs);
         } else if let Some(raw) = line.strip_prefix("seed=") {
             if config.seed.is_some() {
                 return None;
@@ -88,6 +111,12 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
         }
     }
     if config.pair.is_some() && config.seed.is_some() && mode.starts_with("offline-guest") {
+        return None;
+    }
+    if matches!(config.script, Script::Duel(_))
+        && ((config.seed.is_none() && !mode.starts_with("offline-guest"))
+            || (mode != "offline-reference-auto" && config.tape.is_none()))
+    {
         return None;
     }
     Some(config)
@@ -115,6 +144,19 @@ pub(crate) fn prepare(base: usize, settings: Settings) {
         return;
     }
     let memory = &crate::native::LocalMemory;
+    if matches!(settings.script, Script::Duel(_)) {
+        let Some(mut rules) = crate::versus::Rules::read(memory, base) else {
+            end(Err("missing duel rules"))
+        };
+        rules.minutes = 5;
+        rules.lives = [2; 2];
+        let words = rules.encode().expect("validated rules");
+        for (offset, value) in crate::versus::RULE_WORDS.into_iter().zip(words).skip(1) {
+            // SAFETY: Only the active v1.10c Versus block at final character
+            // selection. Persisted menu settings are a separate allocation.
+            unsafe { ((base + offset) as *mut u32).write_volatile(value) };
+        }
+    }
     let Some(before) = Round::rng(memory, base) else {
         end(Err("missing initial RNG"))
     };
@@ -234,12 +276,16 @@ impl Run {
                 return Err("missed round seed boundary");
             }
             let rules = crate::versus::Rules::read(memory, base).ok_or("unsupported rules")?;
+            let duel = matches!(script, Script::Duel(_));
+            if duel && (rules.minutes != 5 || rules.lives != [2; 2] || rules.difficulty != 3) {
+                return Err("wrong duel rules");
+            }
             let initial = world::World::read(present, base)?;
             report(
                 json!({"event":"network_start","frame":now.frame,"seat":seat,"base_rtt_ms":BASE_RTT_MS,
                 "seed":START.get(),"seed_override":settings.seed.is_some() || (settings.pair.is_some() && seat==1),
                 "paired":settings.pair.is_some(),"pipeline":if settings.pair.is_some() {PIPELINE} else {0},"reference":reference,
-                "rules":rules,"initial":initial,
+                "rules":rules,"initial":initial,"duel":duel,"tape":crate::netlab::TAPE.get(),
                 "delay":delay,"ticks":script.ticks(),"single_pass":!audit}),
             );
             let driver = if settings.pair.is_some() {
@@ -249,7 +295,15 @@ impl Run {
                     .take()
                     .ok_or("missed paired round handshake")?;
                 let seed = START.get().ok_or("unseeded paired game")?;
-                let digest = checksum(&(seed, rules, script.ticks(), delay, audit, &initial));
+                let digest = checksum(&(
+                    seed,
+                    rules,
+                    script.ticks(),
+                    delay,
+                    audit,
+                    &initial,
+                    crate::netlab::TAPE.get(),
+                ));
                 Driver::Live(Box::new(Pair::start(wire, seat, digest, script)?))
             } else if reference {
                 Driver::Reference
@@ -319,6 +373,13 @@ impl Run {
         let plan = match &mut session.driver {
             Driver::Local(pair) => pair.advance(seat)?,
             Driver::Live(pair) => pair.advance()?,
+            Driver::Reference if matches!(script, Script::Duel(_)) => {
+                let next = match session.ticks.checked_sub(session.delay) {
+                    Some(t) if t < script.ticks() => bots::input(present, base, t)?,
+                    _ => [0; 2],
+                };
+                crate::netlab::reference_plan(session.ticks, next)
+            }
             Driver::Reference => crate::netlab::on_time(session.ticks, session.delay, script),
         };
         session.verified = plan.confirmed[0].min(plan.confirmed[1]);
@@ -433,6 +494,23 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duel_recordings_require_bounded_input_pairs_and_a_seed() {
+        let reference = "offline-reference-auto\nduel=300\nseed=[1,0,42,0]";
+        assert_eq!(parse_marker(reference).unwrap().script, Script::Duel(300));
+        let host = reference.replace("reference", "host");
+        assert!(parse_marker(&host).is_none());
+        let tape = serde_json::to_string(&vec![[1, 255]; 300]).unwrap();
+        let marker = format!("{host}\ntape={tape}");
+        assert_eq!(parse_marker(&marker).unwrap().tape.unwrap().len(), 300);
+        assert!(parse_marker(&marker.replace("255", "256")).is_none());
+        assert!(parse_marker(&marker.replace("300", "301")).is_none());
+        assert!(parse_marker(&marker.replace("host", "reference")).is_none());
+        for ticks in [0, 299, 18001] {
+            assert!(parse_marker(&reference.replace("300", &ticks.to_string())).is_none());
+        }
+    }
 
     #[test]
     fn only_auto_menu_hosts_can_override_a_paired_seed() {

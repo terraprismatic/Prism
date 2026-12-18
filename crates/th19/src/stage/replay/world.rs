@@ -95,18 +95,23 @@ fn shot_hash(stage: &Stage, pool: usize, side: usize) -> Result<String> {
         let Some(offset) = node.checked_sub(pool + 0x60) else {
             return Err("missing bullet node");
         };
-        if !offset.is_multiple_of(0x1088) || offset / 0x1088 >= 2000 || get(stage, node)? != node {
+        // Read adjacent fields together. At full capacity this avoids
+        // 24,000 region lookups per confirmed world across the two pools.
+        let mut link = [0; 8];
+        let mut motion = [0; 24];
+        if !offset.is_multiple_of(0x1088)
+            || offset / 0x1088 >= 2000
+            || !stage.read(node, &mut link)
+            || u32_at(&link, 0) != node
+            || !stage.read(node + 0x650, &mut motion)
+        {
             return Err("invalid confirmed bullet");
         }
         hash.update((offset as u32).to_le_bytes());
         // Position, velocity and state used at 0xf189b..0xf18fd.
-        digest_fields(
-            &mut hash,
-            stage,
-            node,
-            &[0x650, 0x654, 0x658, 0x65c, 0x660, 0x664, 0x1044],
-        )?;
-        node = get(stage, node + 4)?;
+        hash.update(motion);
+        hash.update((get(stage, node + 0x1044)? as u32).to_le_bytes());
+        node = u32_at(&link, 4);
     }
     if node != 0 {
         return Err("wrong confirmed bullet count");
@@ -340,6 +345,88 @@ mod tests {
         assert_ne!(a, shot(0x10000, 11, 60).unwrap());
         assert_ne!(a, shot(0x10000, 10, 61).unwrap());
         assert!(shot(0x10000, 2000, 60).is_err());
+    }
+
+    // A real match may never fill the two fixed pools. Exercise all
+    // slots, including the final nodes, without modifying game memory.
+    #[test]
+    fn dense_history_restores_both_full_pools_and_changing_actor_lists() {
+        let mut history = History::default();
+        let mut pool = vec![0; 0x815728];
+        let mut enemy = vec![0; ENEMY_LEN];
+        let mut signatures = Vec::new();
+        for t in 0..=MAX_REWIND {
+            let mut stage = empty();
+            stage.round.frame += t as u32;
+            let mut hashes = Vec::new();
+            for side in 0..2 {
+                let base = 0x1000000 + side * 0x2000000;
+                let manager = base + 0x900000;
+                let node = |i| base + 0x60 + 0x1088 * i;
+                put(&mut pool, 0x8156d8, node(0));
+                for i in 0..2000 {
+                    let offset = node(i) - base;
+                    put(&mut pool, offset, node(i));
+                    put(
+                        &mut pool,
+                        offset + 4,
+                        if i == 1999 { 0 } else { node(i + 1) },
+                    );
+                    put(&mut pool, offset + 0x650, t + i);
+                }
+                stage.bullets[side] = bullet_count(&pool, base).unwrap();
+                stage
+                    .insert(history.latest(), base, Kind::Manager(side, 37), &pool)
+                    .unwrap();
+                let count = 128 + (t + side) % 2;
+                stage.enemies[side] = count;
+                let actor = |i| manager + 0x10000 + i * ENEMY_LEN;
+                let first = ((actor(0) + ENEMY_NODE) as u32).to_le_bytes();
+                stage
+                    .insert(
+                        history.latest(),
+                        manager + 0x4b50,
+                        Kind::Manager(side, 35),
+                        &first,
+                    )
+                    .unwrap();
+                for i in 0..count {
+                    put(
+                        &mut enemy,
+                        ENEMY_NODE + 4,
+                        if i + 1 == count {
+                            0
+                        } else {
+                            actor(i + 1) + ENEMY_NODE
+                        },
+                    );
+                    put(&mut enemy, 0x6858, i);
+                    put(&mut enemy, 0x1230, t + i);
+                    stage
+                        .insert(history.latest(), actor(i), Kind::Enemy(side, i), &enemy)
+                        .unwrap();
+                }
+                hashes.push((
+                    shot_hash(&stage, base, side).unwrap(),
+                    actor_hash(&stage, manager, side).unwrap(),
+                ));
+            }
+            assert_eq!(stage.bullets, [2000; 2]);
+            assert_eq!(hashes[0].0, hashes[1].0);
+            assert_ne!(hashes[0].1, hashes[1].1);
+            assert!(!signatures.contains(&hashes));
+            signatures.push(hashes);
+            history.push(stage);
+        }
+        let mut image = StageImage::new(history.latest().unwrap());
+        for depth in (0..=MAX_REWIND).rev() {
+            let stage = history.checkpoint(depth).unwrap();
+            let changes = image.restore(stage).unwrap();
+            if depth < MAX_REWIND {
+                assert_eq!((changes.created, changes.removed), (1, 1));
+            }
+            image.verify(stage).unwrap();
+        }
     }
 
     #[test]

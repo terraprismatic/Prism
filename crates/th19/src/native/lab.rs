@@ -99,6 +99,11 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
     let Some(config) = crate::stage::replay::network::parse_marker(mode.trim()) else {
         return false;
     };
+    if let Some(tape) = config.tape
+        && crate::netlab::TAPE.set(tape).is_err()
+    {
+        return false;
+    }
     let marker = config.mode;
     let seed = config.seed;
     let network = |seat, audit| {

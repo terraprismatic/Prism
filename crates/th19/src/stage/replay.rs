@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use trial::Allocations;
 mod animations;
 mod attacks;
+mod bots;
 mod ecl;
 mod late;
 mod loop_test;
@@ -272,7 +273,11 @@ pub(crate) fn observe(
         // Bound the wait even when every candidate checkpoint is rejected.
         // Count live gameplay ticks across rounds, never menus or pauses.
         run.searched += 1;
-        let limit = if mode == Mode::Life { 3600 } else { 1800 };
+        let limit = match mode {
+            Mode::Network(settings) => settings.script.ticks() as u32 + 1800,
+            Mode::Life => 3600,
+            _ => 1800,
+        };
         if run.searched > limit {
             report(json!({"event":"replay_end","result":{"Err":format!("no eligible replay window in {limit} gameplay updates")}}));
             std::process::exit(2);

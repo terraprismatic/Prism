@@ -124,6 +124,24 @@ For these modes, `-Navigate` selects the `-auto` marker and pulses the game's ow
 
 The selected seat supplies both players' predicted inputs to the live device poll. An arriving correction rewinds to the first wrong prediction and reruns the native tasks with the updated input pair for each tick. The lab replaces every checkpoint in that interval, including any still-unconfirmed frames. A subsequent correction can rewind into that replacement history. The second pass checks each corrected stage against the first, including input clocks, enemy and effect lifetimes, combat state and RNG. The next live dispatch must advance from the adopted input state. A gap, failed capture or lost round ends the test. The verifier reconstructs the edited timeline, checks that confirmed inputs never change and independently validates the button sequence.
 
+### Record and replay an automated duel
+
+On clean Steam v1.10c, close the game and select 640x480 windowed mode before testing. Leave both players idle. The first command records an on-time reference. The second reads the verified button pairs, starts two games and compares their confirmed worlds against each other and the recording.
+
+```powershell
+$loader = 'target/lab-30/d3d9.dll'
+$run = ./scripts/run-lab.ps1 -Loader $loader -Mode reference -Navigate -DuelTicks 3600 -RoundSeed '1912017045,1912017045,2065653140,2065653140'
+./scripts/run-lab.ps1 -Loader $loader -Mode pair -SinglePass -DuelLog $run[-1].Log
+```
+
+Use the verified loader location on your machine. Omit `-SinglePass` to repeat corrections for byte comparisons. The two test players operate in Human vs Human, aim at enemy positions, dodge projected bullet paths, stagger shot releases and attempt a bomb on hit. Only the reference uses reactive controllers. Each peer feeds its own recorded seat to GGRS and checks both seats after confirmation. The initial handshake covers the recording. The lab sets the active timer to 300 seconds and lives to two per side, preserves the other Versus options and verifies Lunatic. Keep the same settings for replay.
+
+The recording length counts 60 Hz updates starting at frame 420, followed by 18 neutral ticks. The accepted range is 300 to 18,000. A round ending before the tail drains fails the test. This cannot yet record across rounds.
+
+A 3,600-input Reimu/Marisa run with the seed above and 166 ms simulated base RTT matched all 3,612 mutually confirmed updates against the reference across 1,197 corrections. Wave cursors differed between sides for 883 frames. Peak combined populations were 42 enemies, 50 bullets, four attacks and one laser. Neither player lost a life. Host and guest averaged 59.72 and 59.98 draws/s with 48 intervals above 20 ms each, including a 277 ms initial host interval. The 95th percentiles were 16.82 and 17.24 ms.
+
+The i686 offline-lab test `dense_history_restores_both_full_pools_and_changing_actor_lists` separately fills both 2,000-slot pools and models 257 enemies. It checks hashes and private image restoration over nine snapshots. Live dispatch, rendering and time under that load remain unmeasured.
+
 ### Two independent games
 
 Use a clean Steam v1.10c installation set to 640x480 windowed mode. Close the game first. Use the verified loader described above. Leave both windows idle during the test.

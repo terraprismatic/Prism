@@ -22,11 +22,17 @@ $pipeline = if ($start.PSObject.Properties.Name -contains 'pipeline') { $start.p
 if (($paired -and ($reference -or $pipeline -notin 0,4)) -or (!$paired -and $pipeline)) {
     throw 'Invalid paired mode'
 }
+$duel = $start.PSObject.Properties.Name -contains 'duel' -and $start.duel -eq $true
+if ($duel) {
+    if ($start.ticks -lt 300 -or $start.ticks -gt 18000 -or $start.rules.minutes -ne 5 -or
+        $start.rules.difficulty -ne 3 -or ($start.rules.lives -join ',') -ne '2,2' -or
+        (!$reference -and $start.tape.Count -ne $start.ticks)) { throw 'Invalid duel or recording' }
+}
 $timed = $start.PSObject.Properties.Name -contains 'single_pass'
 if (($timed -and ($start.single_pass -isnot [bool] -or $start.single_pass -ne ($SinglePass.IsPresent -or $reference))) -or
     (!$timed -and $SinglePass)) { throw 'Wrong audit mode for this log' }
 if ($events[0].event -ne 'offline_lab_loaded' -or $start.event -ne 'network_start' -or
-    $start.seat -ne $seat -or $start.base_rtt_ms -ne 166 -or $start.delay -ne 1 -or $start.ticks -notin 300,1200) {
+    $start.seat -ne $seat -or $start.base_rtt_ms -ne 166 -or $start.delay -ne 1 -or (!$duel -and $start.ticks -notin 300,1200)) {
     throw 'Wrong network lab or latency profile'
 }
 function Assert-NetworkPair($Words) {
@@ -38,6 +44,12 @@ function Assert-NetworkPair($Words) {
 function Get-ReferencePair([int]$Frame) {
     $t = $Frame - $start.delay
     if ($t -lt 0 -or $t -ge $start.ticks) { return '0,0' }
+    if ($duel) {
+        if ($reference) { $pair = $tick.next } else { $pair = $start.tape[$t] }
+        Assert-NetworkPair $pair
+        if ($pair[0] -gt 255 -or $pair[1] -gt 255) { throw 'Invalid duel input' }
+        return $pair -join ','
+    }
     $left = @(65,1,129,9)[[int][math]::Floor($t / 14) % 4]
     $right = @(65,129,9,137,73,1,65,129,0,1)[[int][math]::Floor($t / 5) % 10]
     return "$left,$right"
