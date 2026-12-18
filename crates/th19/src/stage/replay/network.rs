@@ -436,6 +436,17 @@ impl Run {
             );
             end(Ok(()));
         }
+        // End a human trace after recording the final life loss, before
+        // TH19 tears down the round. Keep it as a replayable input prefix.
+        if recording {
+            let combat = Combat::read(present, base)?;
+            if (0..2).any(|side| combat.lives[side] == 0 && combat.state[side] == 2) {
+                report(
+                    json!({"event":"recording_knockout","frame":frame,"native_frame":now.frame,"ticks":session.ticks,"world":world::World::read(present,base)?}),
+                );
+                end(Ok(()));
+            }
+        }
         let plan = match &mut session.driver {
             Driver::Local(pair) => pair.advance(seat)?,
             Driver::Live(pair) => pair.advance()?,

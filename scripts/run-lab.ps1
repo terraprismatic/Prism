@@ -196,6 +196,10 @@ if ($Mode -in 'late','stream') {
         $pair
     }
 } elseif ($Mode -in 'host','guest','reference') {
+    if ($HumanP1 -and ((Get-Content -LiteralPath $logPath -Tail 2)[0] | ConvertFrom-Json).event -eq 'recording_knockout') {
+        Write-Output "Final life lost. Saved partial input recording for -P1Log at $logPath"
+        return
+    }
     & "$PSScriptRoot\verify-network.ps1" -Log $logPath -Mode $Mode -SinglePass:$SinglePass
 } elseif ($Mode -eq 'order') {
     & "$PSScriptRoot\verify-order.ps1" -Log $logPath
