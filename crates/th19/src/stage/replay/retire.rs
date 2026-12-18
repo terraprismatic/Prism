@@ -259,7 +259,9 @@ pub(super) fn adopt(
             if start.regions.contains_key(&addr) {
                 continue;
             }
-            if now.regions.contains_key(&addr)
+            if corrected
+                .iter()
+                .any(|frame| frame.regions.contains_key(&addr))
                 || held.contains_key(&addr)
                 || r.kind.retained_len() != Some(r.len)
                 || live.size(addr) != Some(r.len)

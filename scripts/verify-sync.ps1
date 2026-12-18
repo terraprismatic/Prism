@@ -13,7 +13,7 @@ function Read-PrismRun([string]$Log, [string]$Mode) {
     $summary = & "$PSScriptRoot\verify-network.ps1" -Log $Log -Mode $Mode -SinglePass:($SinglePass -and $Mode -ne 'reference')
     $rows = @(Get-Content -LiteralPath $Log | ForEach-Object { ConvertFrom-Json -InputObject $_ })
     $start = $rows | Where-Object event -eq network_start
-    if ($summary.States -lt 301 -or $start.seed.Count -ne 4 -or
+    if ($summary.States -lt ($start.ticks+$start.delay) -or $start.seed.Count -ne 4 -or
         ($Mode -ne 'host' -and !$start.seed_override)) { throw "Missing synchronized seed or states for $Mode" }
     $worlds = @($start.initial) + @(foreach ($row in $rows) {
         if ($row.event -in 'network_tick','network_complete') { $row.worlds }
@@ -59,6 +59,15 @@ foreach ($run in $runs) {
         Assert-PrismEqual $a.Start.$field $run.Start.$field "$($run.Mode) setup $field"
     }
 }
+# If the local input schedules end on different confirmation counts,
+# the reference can also check the extra states on the faster seat.
+if ($ReferenceLog) {
+    foreach ($peer in @($a,$b)) {
+        for ($i=$through+1; $i -le $peer.Summary.States; $i++) {
+            Assert-PrismEqual $peer.Worlds[$i] $runs[2].Worlds[$i] "$($peer.Mode) reference tail $i"
+        }
+    }
+}
 $advances = @(0,0)
 $unequal = 0
 $active = 0
@@ -90,6 +99,8 @@ for ($i=0; $i -le $through; $i++) {
     FirstFrame = $a.Start.frame
     LastFrame = $a.Start.frame + $through
     Paired = $a.Summary.Paired
+    ReusedSlots = $a.Summary.ReusedSlots + $b.Summary.ReusedSlots
+    PeakReservedBytes = $runs[0..1].Summary.PeakReservedBytes -join '/'
     HostGuestHz = $runs[0..1].Summary.DiagnosticHz -join '/'
     HostGuestP95Ms = $runs[0..1].Summary.FrameP95Ms -join '/'
     HostGuestOver20Ms = $runs[0..1].Summary.FramesOver20Ms -join '/'

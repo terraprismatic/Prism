@@ -108,6 +108,7 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
             seed,
             reference: marker == "offline-reference-auto",
             pair: config.pair,
+            script: config.script,
         }))
     };
     let selected = match marker {

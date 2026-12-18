@@ -223,7 +223,7 @@ impl Run {
                 )?);
             }
             branch.combat.push(Combat::read(first, base)?);
-            spawns::start_fresh(branch.generation)?;
+            spawns::start_fresh(branch.generation, branch.retain)?;
         }
         if !verify_pages(
             memory,
@@ -249,8 +249,9 @@ impl Run {
                 let live = registry.lock().map_err(|_| "registry unavailable")?;
                 retire::begin(before, &live)?;
             }
-            // New storage comes from the game's allocator. Only the
-            // diagnostic repeat receives the first pass's allocation slots.
+            // A network correction can rewind detached constructor slots
+            // from earlier corrections. Only the repeat requires their
+            // exact allocation order.
             let births: &[u64] = if recording {
                 &[]
             } else {
@@ -483,13 +484,16 @@ impl Run {
             // already destroyed by the game can be returned here.
             unsafe { crate::native::release_retired(expired) };
             drop(live);
-            report(json!({"event":"network_corrected","frame":corrected.frame,
+            let (recycled, reserved_bytes) = spawns::storage_stats();
+            report(
+                json!({"event":"network_corrected","recycled":recycled,"reserved_bytes":reserved_bytes,"frame":corrected.frame,
                 "predicted":predicted,"applied":inputs,"discarded":discarded,
                 "combat":branch.combat,"checkpoint_bytes":audit.bytes,
                 "matched_bytes":if repeat { audit.bytes } else { 0 },
                 "tick_us":tick_us,"stage_us":branch.stage_us,"validated_us":validated_us,
                 "restore_us":restore_us,"update_us":update_us,"capture_through_replay_us":first_pass_us,
-                "predicted_x":predicted_x,"x":corrected_x}));
+                "predicted_x":predicted_x,"x":corrected_x}),
+            );
             return Ok(());
         }
         self.progress.arm(corrected, draws)?;

@@ -95,6 +95,21 @@ impl Allocations {
         self.sequence += 1;
     }
 
+    // No heap operation occurs. Only the first construction in a later
+    // correction gets a new identity. The diagnostic repeat must see the
+    // same serial, address, underlying allocation and allocator family.
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    pub(super) fn reconstruct(&mut self, addr: usize, len: usize, old: u64) -> Option<u64> {
+        let entry = self.live.get_mut(&addr)?;
+        if entry.1 != len || entry.2 != old {
+            return None;
+        }
+        self.sequence = self.sequence.checked_add(1)?;
+        entry.2 = self.sequence;
+        self.last_change = Some(("reconstruct", Some(len), self.sequence));
+        Some(self.sequence)
+    }
+
     #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
     pub(crate) fn born(&self, address: usize) -> Option<u64> {
         self.live.get(&address).map(|v| v.2)

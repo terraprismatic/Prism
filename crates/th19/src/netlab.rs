@@ -12,7 +12,21 @@ use std::time::Duration;
 
 type Result<T> = std::result::Result<T, &'static str>;
 pub(crate) mod pair;
-pub(crate) const GAME_TICKS: usize = 300;
+pub(crate) const TAIL: usize = 18;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Script {
+    Short,
+    Long,
+}
+impl Script {
+    pub fn ticks(self) -> usize {
+        match self {
+            Self::Short => 300,
+            Self::Long => 1200,
+        }
+    }
+}
 pub(crate) const BASE_RTT_MS: u64 = 166;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -144,16 +158,25 @@ impl Simulation for Timeline {
 
 // Different changing directions, fire, focus and release on both sides.
 // The final neutral tail drains all meaningful inputs through both peers.
-fn controls(t: usize) -> [u32; 2] {
-    if t >= GAME_TICKS {
-        return [0; 2];
+impl Script {
+    fn controls(self, t: usize) -> [u32; 2] {
+        if t >= self.ticks() {
+            return [0; 2];
+        }
+        let p1 = [0x41, 1, 0x81, 9][(t / 14) % 4];
+        let p2 = [0x41, 0x81, 9, 0x89, 0x49, 1, 0x41, 0x81, 0, 1][(t / 5) % 10];
+        [p1, p2]
     }
-    let p1 = [0x41, 1, 0x81, 9][(t / 14) % 4];
-    let p2 = [0x41, 0x81, 9, 0x89, 0x49, 1, 0x41, 0x81, 0, 1][(t / 5) % 10];
-    [p1, p2]
+    fn expected(self, frame: usize, delay: usize) -> [u32; 2] {
+        frame
+            .checked_sub(delay)
+            .map(|t| self.controls(t))
+            .unwrap_or_default()
+    }
 }
 
 pub(crate) struct Match {
+    script: Script,
     peers: [Rollback<Timeline, usize>; 2],
     link: Rc<RefCell<Link>>,
     pub delay: usize,
@@ -170,18 +193,18 @@ pub(crate) struct Plan {
 
 // Separate control run. The game receives the original scheduled words
 // after input delay, with neither predictions nor any native rewind.
-pub(crate) fn on_time(frame: usize, delay: usize) -> Plan {
+pub(crate) fn on_time(frame: usize, delay: usize, script: Script) -> Plan {
     Plan {
         frame,
         redo: Vec::new(),
-        next: frame.checked_sub(delay).map(controls).unwrap_or_default(),
+        next: script.expected(frame, delay),
         confirmed: [frame + 1; 2],
         depths: [0; 2],
     }
 }
 
 impl Match {
-    pub fn new(rtt_ms: u64) -> Result<Self> {
+    pub fn new(rtt_ms: u64, script: Script) -> Result<Self> {
         let delay = recommended_delay(Duration::from_millis(rtt_ms));
         let link = Rc::new(RefCell::new(Link::default()));
         let peer = |id, seat| {
@@ -202,6 +225,7 @@ impl Match {
                 link.borrow_mut().latency = (rtt_ms * 60).div_ceil(2000) as usize;
                 link.borrow_mut().stats = Stats::default();
                 return Ok(Self {
+                    script,
                     peers,
                     link,
                     delay: delay.into(),
@@ -221,7 +245,7 @@ impl Match {
         let mut depths = [0; 2];
         for (id, peer) in self.peers.iter_mut().enumerate() {
             let tick = peer
-                .tick(from_native(controls(frame)[id]))
+                .tick(from_native(self.script.controls(frame)[id]))
                 .map_err(|_| "local session error")?;
             let Tick::Advanced {
                 frame: next,
@@ -245,7 +269,7 @@ impl Match {
         // Never feed reference inputs back into prediction or resimulation.
         for (peer, count) in self.peers.iter().zip(confirmed) {
             for i in self.verified..count {
-                let expected = i.checked_sub(self.delay).map(controls).unwrap_or_default();
+                let expected = self.script.expected(i, self.delay);
                 if peer.game().words[i] != expected {
                     return Err("confirmed inputs differ from on-time reference");
                 }
@@ -270,10 +294,10 @@ mod tests {
     #[test]
     fn both_seats_converge_under_jitter_loss_and_reordering() {
         for ms in [66, 133, BASE_RTT_MS, 200, 233, 266, 333, 433] {
-            let mut pair = Match::new(ms).unwrap();
+            let mut pair = Match::new(ms, Script::Short).unwrap();
             let mut history = [Vec::new(), Vec::new()];
             let mut histogram = [[0; 9]; 2];
-            for i in 0..GAME_TICKS + 18 {
+            for i in 0..Script::Short.ticks() + TAIL {
                 let seat = i % 2;
                 let plan = pair
                     .advance(seat)
@@ -295,8 +319,10 @@ mod tests {
                 "base {ms} ms, delay {}, verified {}, {stats:?}, depths {histogram:?}",
                 pair.delay, pair.verified
             );
-            assert!(stats.dropped > 0 && stats.reordered > 0 && stats.received > GAME_TICKS);
-            assert!(pair.verified >= GAME_TICKS + pair.delay);
+            assert!(
+                stats.dropped > 0 && stats.reordered > 0 && stats.received > Script::Short.ticks()
+            );
+            assert!(pair.verified >= Script::Short.ticks() + pair.delay);
             assert_eq!(history[0], history[1]);
             if ms == BASE_RTT_MS {
                 assert!(histogram.iter().all(|h| h[4..=7].iter().all(|&n| n > 0)));

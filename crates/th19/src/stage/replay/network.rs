@@ -3,7 +3,7 @@
 use super::*;
 use crate::input::InputBlock;
 use crate::netlab::{
-    BASE_RTT_MS, GAME_TICKS, Match, Stats,
+    BASE_RTT_MS, Match, Script, Stats, TAIL,
     pair::{PIPELINE, Pair, Wire, valid_seed},
 };
 use sha2::{Digest, Sha256};
@@ -13,6 +13,7 @@ use std::net::{Ipv4Addr, TcpListener};
 pub(crate) struct Settings {
     pub seat: usize,
     pub audit: bool,
+    pub script: Script,
     pub seed: Option<[u32; 4]>,
     pub reference: bool,
     pub pair: Option<(u16, u128)>,
@@ -36,6 +37,7 @@ pub(crate) fn listen() -> Result<u16> {
 
 pub(crate) struct Config<'a> {
     pub mode: &'a str,
+    pub script: Script,
     pub seed: Option<[u32; 4]>,
     pub pair: Option<(u16, u128)>,
 }
@@ -45,10 +47,11 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
     let mode = lines.next()?;
     let mut config = Config {
         mode,
+        script: Script::Short,
         seed: None,
         pair: None,
     };
-    if let Some(line) = lines.next() {
+    for line in lines {
         if !matches!(
             mode,
             "offline-host-auto"
@@ -59,7 +62,12 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
         ) {
             return None;
         }
-        if let Some(raw) = line.strip_prefix("seed=") {
+        if line == "long" && config.script == Script::Short {
+            config.script = Script::Long;
+        } else if let Some(raw) = line.strip_prefix("seed=") {
+            if config.seed.is_some() {
+                return None;
+            }
             let seed = serde_json::from_str(raw).ok()?;
             if !valid_seed(seed) {
                 return None;
@@ -68,7 +76,8 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
         } else {
             let (port, key) = line.strip_prefix("pair=")?.split_once(',')?;
             let port = port.parse::<u16>().ok()?;
-            if key.len() != 32
+            if config.pair.is_some()
+                || key.len() != 32
                 || !key.bytes().all(|b| b.is_ascii_hexdigit())
                 || mode == "offline-reference-auto"
                 || (port == 0) != mode.starts_with("offline-host")
@@ -78,19 +87,23 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
             config.pair = Some((port, u128::from_str_radix(key, 16).ok()?));
         }
     }
-    lines.next().is_none().then_some(config)
+    if config.pair.is_some() && config.seed.is_some() && mode.starts_with("offline-guest") {
+        return None;
+    }
+    Some(config)
 }
 
 fn join(settings: Settings, before: [u32; 4]) -> Result<[u32; 4]> {
+    let proposed = settings.seed.unwrap_or(before);
     let Some((port, token)) = settings.pair else {
-        return Ok(settings.seed.unwrap_or(before));
+        return Ok(proposed);
     };
     let listener = LISTENER.lock().map_err(|_| "lost listener")?.take();
     if listener.is_some() != (settings.seat == 0) {
         return Err("wrong paired role");
     }
     let mut wire = Wire::connect(listener, port, token)?;
-    let seed = wire.round(settings.seat == 0, before)?;
+    let seed = wire.round(settings.seat == 0, proposed)?;
     *WIRE.lock().map_err(|_| "lost paired socket")? = Some(wire);
     Ok(seed)
 }
@@ -201,6 +214,7 @@ impl Run {
             seat,
             audit,
             reference,
+            script,
             ..
         } = settings;
         let present = self.history.checkpoint(0)?;
@@ -226,7 +240,7 @@ impl Run {
                 "seed":START.get(),"seed_override":settings.seed.is_some() || (settings.pair.is_some() && seat==1),
                 "paired":settings.pair.is_some(),"pipeline":if settings.pair.is_some() {PIPELINE} else {0},"reference":reference,
                 "rules":rules,"initial":initial,
-                "delay":delay,"ticks":GAME_TICKS,"single_pass":!audit}),
+                "delay":delay,"ticks":script.ticks(),"single_pass":!audit}),
             );
             let driver = if settings.pair.is_some() {
                 let wire = WIRE
@@ -235,12 +249,12 @@ impl Run {
                     .take()
                     .ok_or("missed paired round handshake")?;
                 let seed = START.get().ok_or("unseeded paired game")?;
-                let digest = checksum(&(seed, rules, &initial));
-                Driver::Live(Box::new(Pair::start(wire, seat, digest)?))
+                let digest = checksum(&(seed, rules, script.ticks(), delay, audit, &initial));
+                Driver::Live(Box::new(Pair::start(wire, seat, digest, script)?))
             } else if reference {
                 Driver::Reference
             } else {
-                Driver::Local(Box::new(Match::new(BASE_RTT_MS)?))
+                Driver::Local(Box::new(Match::new(BASE_RTT_MS, script)?))
             };
             self.network = Some(Session {
                 driver,
@@ -267,7 +281,7 @@ impl Run {
         // consecutive entries. The last interval ends at network_complete.
         let interval_us = capture_start.duration_since(session.last).as_micros() as u64;
         session.last = capture_start;
-        if session.ticks >= GAME_TICKS + 18 {
+        if session.ticks >= script.ticks() + TAIL {
             let (stats, final_counts, matched) = match &mut session.driver {
                 Driver::Local(pair) => (pair.stats(), None, 0),
                 Driver::Live(pair) => {
@@ -289,7 +303,7 @@ impl Run {
                     &mut tail,
                 )?;
             }
-            if verified < GAME_TICKS + session.delay
+            if verified < script.ticks() + session.delay
                 || session.worlds.through < verified
                 || now.inputs != [0; 2]
             {
@@ -305,7 +319,7 @@ impl Run {
         let plan = match &mut session.driver {
             Driver::Local(pair) => pair.advance(seat)?,
             Driver::Live(pair) => pair.advance()?,
-            Driver::Reference => crate::netlab::on_time(session.ticks, session.delay),
+            Driver::Reference => crate::netlab::on_time(session.ticks, session.delay, script),
         };
         session.verified = plan.confirmed[0].min(plan.confirmed[1]);
         if plan.frame != session.ticks {
@@ -413,5 +427,37 @@ impl Run {
             "worlds":worlds,"interval_us":interval_us,"total_us":capture_start.elapsed().as_micros() as u64}),
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_auto_menu_hosts_can_override_a_paired_seed() {
+        let token = "12345678123456781234567812345678";
+        let marker = format!("offline-host-single-auto\nlong\npair=0,{token}\nseed=[1,0,42,0]");
+        let host = parse_marker(&marker).unwrap();
+        assert_eq!(host.seed, Some([1, 0, 42, 0]));
+        assert_eq!(host.script, Script::Long);
+        let marker = format!("offline-guest-auto\npair=1234,{token}");
+        let guest = parse_marker(&marker).unwrap();
+        assert_eq!(guest.pair.unwrap().0, 1234);
+        assert_eq!(host.pair.unwrap().1, guest.pair.unwrap().1);
+        assert!(parse_marker(&format!("{marker}\nseed=[1,0,1,0]")).is_none());
+        for invalid in [
+            "offline-guest\nseed=[1,0,2,0]",
+            "offline-host-auto\nseed=[0,0,1,0]",
+            "offline-reference-auto\nseed=[1,0,2147483647,0]",
+            "offline-guest-auto\nseed=[1,0,1]",
+            "offline-host-auto\nseed=[1,0,1,0]\nseed=[1,0,1,0]",
+            "offline-host-auto\nlong\nlong",
+            "offline-host-auto\npair=0,abc",
+            "offline-guest-auto\npair=0,12345678123456781234567812345678",
+            "offline-reference-auto\npair=10,12345678123456781234567812345678",
+        ] {
+            assert!(parse_marker(invalid).is_none(), "{invalid}");
+        }
     }
 }

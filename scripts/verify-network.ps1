@@ -26,7 +26,7 @@ $timed = $start.PSObject.Properties.Name -contains 'single_pass'
 if (($timed -and ($start.single_pass -isnot [bool] -or $start.single_pass -ne ($SinglePass.IsPresent -or $reference))) -or
     (!$timed -and $SinglePass)) { throw 'Wrong audit mode for this log' }
 if ($events[0].event -ne 'offline_lab_loaded' -or $start.event -ne 'network_start' -or
-    $start.seat -ne $seat -or $start.base_rtt_ms -ne 166 -or $start.delay -ne 1 -or $start.ticks -ne 300) {
+    $start.seat -ne $seat -or $start.base_rtt_ms -ne 166 -or $start.delay -ne 1 -or $start.ticks -notin 300,1200) {
     throw 'Wrong network lab or latency profile'
 }
 function Assert-NetworkPair($Words) {
@@ -50,6 +50,9 @@ $confirmed = @(0,0)
 $previous = -1
 $draws = 0
 $overlap = 0
+$recycled = 0
+$reserved = 0
+$discarded = 0
 $replayed = 0
 $changed = 0
 $firstPass = @()
@@ -98,6 +101,15 @@ for ($n = 0; $n -lt $total; $n++) {
             $commit.capture_through_replay_us -lt ($commit.restore_us + $commit.update_us) -or
             $commit.capture_through_replay_us -gt $tick.total_us) {
             throw "Incomplete native correction at $frame"
+        }
+        if ($commit.PSObject.Properties.Name -contains 'recycled') {
+            if ($commit.recycled -lt $recycled -or $commit.recycled -gt $discarded -or
+                $commit.reserved_bytes -lt 0 -or $commit.reserved_bytes -gt (64 * 0x68e4)) {
+                throw "Invalid detached storage at $frame"
+            }
+            $recycled = $commit.recycled
+            $reserved = [math]::Max([int]$reserved,[int]$commit.reserved_bytes)
+            $discarded += $commit.discarded
         }
         $corrections += $tick.total_us
         if ($from -lt $previous) { $overlap++ }
@@ -193,6 +205,8 @@ if ($timed) {
     Corrections = $firstPass.Count
     Depths4to7 = $depths[4..7] -join '/'
     Overlapping = $overlap
+    ReusedSlots = $recycled
+    PeakReservedBytes = $reserved
     Replayed = $replayed
     RemotePositionChanges = $changed
     Dropped = $finish.stats.dropped

@@ -7,13 +7,14 @@ param(
     [string]$Game = "$Steam\steamapps\common\th19",
     [switch]$Navigate,
     [switch]$SinglePass,
+    [switch]$Long,
     [switch]$WithReference,
     [switch]$Fire
 )
 $ErrorActionPreference = 'Stop'
 if ($WithReference -and $Mode -ne 'pair') { throw 'Use -WithReference with -Mode pair' }
 if ($Mode -eq 'pair') { $Navigate = $true }
-if ($RoundSeed -and (!$Navigate -or $Mode -notin 'host','guest','reference')) { throw 'Round seeds require automated network navigation' }
+if (($Long -or $RoundSeed) -and (!$Navigate -or $Mode -notin 'host','guest','pair','reference')) { throw 'Long runs and seeds require automated network navigation' }
 if ($Mode -eq 'reference' -and !$RoundSeed) { throw 'Reference requires a round seed' }
 if ($RoundSeed) {
     if ($RoundSeed -notmatch '^[0-9]+(,[0-9]+){3}$') { throw 'Expected four unsigned decimal seed words' }
@@ -59,12 +60,14 @@ try {
     $marker = if ($Mode -eq 'pair') { 'offline-host' } else { "offline-$Mode" }
     if ($SinglePass) { $marker += '-single' }
     if ($auto) { $marker += '-auto' }
-    if ($RoundSeed) { $marker += "`nseed=[$($values -join ',')]" }
+    if ($Long) { $marker += "`nlong" }
     if ($Mode -eq 'pair') {
         $token = [guid]::NewGuid().ToString('N')
         $marker += "`npair=0,$token"
     }
-    Set-Content -LiteralPath "$mods\prism-lab.txt" -Encoding Ascii -Value $marker
+    $first = $marker
+    if ($RoundSeed) { $first += "`nseed=[$($values -join ',')]" }
+    Set-Content -LiteralPath "$mods\prism-lab.txt" -Encoding Ascii -Value $first
     [IO.File]::Copy($Loader, $proxy)
     Start-Process -FilePath "$Steam\steam.exe" -ArgumentList '-applaunch','2400340' -WindowStyle Hidden
     if ($auto) {
@@ -129,12 +132,13 @@ if ($Mode -in 'late','stream') {
 } elseif ($Mode -eq 'pair') {
     $guestLog = Join-Path $archive 'modules\prism-guest.jsonl'
     if ($guest.ExitCode -ne 0 -or (Get-Content -LiteralPath $guestLog -TotalCount 1 | ConvertFrom-Json).pid -ne $guest.Id) {
+        Get-Content -LiteralPath $guestLog -Tail 2
         throw 'Unexpected guest process or guest failure'
     }
     $verify = @{ HostLog=$logPath; GuestLog=$guestLog; SinglePass=$SinglePass; RequirePair=$true }
     $pair = & "$PSScriptRoot\verify-sync.ps1" @verify
     if ($WithReference) {
-        $comparison = & $PSCommandPath -Loader $Loader -Steam $Steam -Game $Game -Mode reference -RoundSeed $pair.Seed -Navigate
+        $comparison = & $PSCommandPath -Loader $Loader -Steam $Steam -Game $Game -Mode reference -RoundSeed $pair.Seed -Navigate -Long:$Long
         $reference = $comparison[-1]
         if ($reference.Seat -ne 'reference') { throw 'Missing on-time run' }
         Write-Output $reference.Log

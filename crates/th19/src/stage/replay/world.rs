@@ -180,3 +180,93 @@ impl Confirmations {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty() -> Stage {
+        Stage::empty(Round {
+            address: 1,
+            flags: layout::ROUND_ACTIVE,
+            inputs: [0; 2],
+            frame: 420,
+        })
+    }
+
+    fn put(bytes: &mut [u8], offset: usize, value: usize) {
+        bytes[offset..offset + 4].copy_from_slice(&(value as u32).to_le_bytes());
+    }
+
+    #[test]
+    fn enemies_follow_dispatch_order_independent_of_heap_addresses() {
+        let actors = |addresses: [usize; 2], generations: [usize; 2], x: usize| {
+            let mut stage = empty();
+            stage.enemies[0] = 2;
+            let first = ((addresses[0] + ENEMY_NODE) as u32).to_le_bytes();
+            stage
+                .insert(None, 0x10000 + 0x4b50, Kind::Manager(0, 35), &first)
+                .unwrap();
+            for (i, &address) in addresses.iter().enumerate() {
+                let mut enemy = vec![0; ENEMY_LEN];
+                put(&mut enemy, 0x6858, generations[i]);
+                put(&mut enemy, 0x1230, x);
+                if i == 0 {
+                    put(&mut enemy, ENEMY_NODE + 4, addresses[1] + ENEMY_NODE);
+                }
+                stage
+                    .insert(None, address, Kind::Enemy(0, generations[i]), &enemy)
+                    .unwrap();
+            }
+            actor_hash(&stage, 0x10000, 0).unwrap()
+        };
+        let original = actors([0x20000, 0x30000], [17, 18], 40);
+        assert_eq!(original, actors([0x50000, 0x40000], [17, 18], 40));
+        assert_ne!(original, actors([0x20000, 0x30000], [18, 17], 40));
+        assert_ne!(original, actors([0x20000, 0x30000], [17, 18], 41));
+    }
+
+    #[test]
+    fn projectile_identity_is_relative_to_the_pool() {
+        let shot = |pool: usize, slot: usize, velocity: usize| {
+            let mut stage = empty();
+            stage.bullets[1] = 1;
+            let address = pool + 0x60 + slot * 0x1088;
+            let mut bullet = vec![0; 0x1088];
+            put(&mut bullet, 0, address);
+            put(&mut bullet, 0x65c, velocity);
+            stage
+                .insert(None, address, Kind::Manager(1, 37), &bullet)
+                .unwrap();
+            stage
+                .insert(
+                    None,
+                    pool + 0x8156d8,
+                    Kind::Manager(1, 37),
+                    &(address as u32).to_le_bytes(),
+                )
+                .unwrap();
+            shot_hash(&stage, pool, 1)
+        };
+        let a = shot(0x10000, 10, 60).unwrap();
+        assert_eq!(a, shot(0x30000, 10, 60).unwrap());
+        assert_ne!(a, shot(0x10000, 11, 60).unwrap());
+        assert_ne!(a, shot(0x10000, 10, 61).unwrap());
+        assert!(shot(0x10000, 2000, 60).is_err());
+    }
+
+    #[test]
+    fn missing_or_reversed_confirmations_cannot_advance_the_cursor() {
+        let history = History::default();
+        let mut confirmed = Confirmations { through: 1 };
+        let mut out = Vec::new();
+        for next in [0, 1, 2] {
+            assert_eq!(
+                confirmed.collect(&history, 1, 420, next, &mut out).is_ok(),
+                next == 1
+            );
+            assert_eq!(confirmed.through, 1);
+            assert!(out.is_empty());
+        }
+    }
+}

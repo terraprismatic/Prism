@@ -127,6 +127,7 @@ struct Batch {
 }
 
 pub(crate) struct Pair {
+    script: Script,
     wire: Wire,
     seat: usize,
     peer: Rollback<Timeline, usize>,
@@ -139,7 +140,7 @@ pub(crate) struct Pair {
 }
 
 impl Pair {
-    pub fn start(mut wire: Wire, seat: usize, initial: [u8; 32]) -> Result<Self> {
+    pub fn start(mut wire: Wire, seat: usize, initial: [u8; 32], script: Script) -> Result<Self> {
         if wire.exchange(&initial)? != initial {
             return Err("different initial native worlds or rules");
         }
@@ -155,6 +156,7 @@ impl Pair {
         )
         .map_err(|_| "failed to start paired rollback")?;
         let mut session = Self {
+            script,
             wire,
             seat,
             peer,
@@ -222,7 +224,7 @@ impl Pair {
 
     pub fn advance(&mut self) -> Result<Plan> {
         let frame = self.link.borrow().clock;
-        if frame >= GAME_TICKS + 18 {
+        if frame >= self.script.ticks() + TAIL {
             return Err("paired input limit exceeded");
         }
         if let Some(due) = frame.checked_sub(PIPELINE) {
@@ -231,7 +233,7 @@ impl Pair {
         let previous = self.peer.game().confirmed;
         let tick = self
             .peer
-            .tick(from_native(controls(frame)[self.seat]))
+            .tick(from_native(self.script.controls(frame)[self.seat]))
             .map_err(|_| "paired session failed")?;
         let Tick::Advanced {
             frame: next,
@@ -251,7 +253,7 @@ impl Pair {
         depths[1 - self.seat] = self.remote_depth;
         confirmed[1 - self.seat] = self.remote_confirmed;
         for i in previous..game.confirmed {
-            if game.words[i] != i.checked_sub(self.delay).map(controls).unwrap_or_default() {
+            if game.words[i] != self.script.expected(i, self.delay) {
                 return Err("paired confirmation differs from script");
             }
         }
@@ -296,7 +298,7 @@ impl Pair {
 
     pub fn finish(&mut self) -> Result<[usize; 2]> {
         let end = self.link.borrow().clock;
-        if end != GAME_TICKS + 18 {
+        if end != self.script.ticks() + TAIL {
             return Err("incomplete paired session");
         }
         for frame in end - PIPELINE..end {
@@ -321,13 +323,13 @@ mod tests {
         let mut wire = Wire::connect(listener, port, 123)?;
         let seed = wire.round(id == 0, [5 + id as u32; 4])?;
         assert_eq!(seed, [5; 4]);
-        let mut pair = Pair::start(wire, id, [7; 32])?;
+        let mut pair = Pair::start(wire, id, [7; 32], Script::Long)?;
         assert_eq!(pair.delay, 1);
         let mut count = 0;
-        for n in 0..GAME_TICKS + 18 {
+        for n in 0..Script::Long.ticks() + TAIL {
             let plan = pair.advance()?;
             let end = plan.confirmed[id].min(n);
-            assert_eq!(plan.next[id], on_time(n, 1).next[id]);
+            assert_eq!(plan.next[id], on_time(n, 1, Script::Long).next[id]);
             pair.compare(
                 &plan,
                 (count..end).map(|i| {
@@ -363,8 +365,8 @@ mod tests {
                 } else {
                     let (frames, stats) = result.unwrap();
                     assert!(
-                        frames > GAME_TICKS
-                            && stats.received > GAME_TICKS
+                        frames > Script::Long.ticks()
+                            && stats.received > Script::Long.ticks()
                             && stats.dropped > 0
                             && stats.reordered > 0
                     );
