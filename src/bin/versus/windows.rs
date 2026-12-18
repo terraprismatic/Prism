@@ -36,14 +36,14 @@ pub fn prompt(label: &str) -> Result<String> {
 
 struct Setup {
     dir: PathBuf,
-    steam: PathBuf,
+    steam: Option<PathBuf>,
     game: PathBuf,
     loader: Vec<u8>,
     adapter: Vec<u8>,
     manifest: Manifest,
 }
 impl Setup {
-    fn read() -> Result<Self> {
+    fn read(local: bool) -> Result<Self> {
         let dir = env::current_exe()?
             .parent()
             .ok_or("Missing trial directory")?
@@ -53,18 +53,21 @@ impl Setup {
             .unwrap_or_else(|| {
                 PathBuf::from(env::var_os("ProgramFiles(x86)").unwrap_or_default()).join("Steam")
             });
-        if !steam.join("steam.exe").is_file() {
-            return Err("Set PRISM_STEAM to the directory containing steam.exe".into());
-        }
-        let mut game = env::var_os("PRISM_TH19")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| steam.join("steamapps/common/th19"));
-        if !game.join(GAME).is_file() {
-            game = rfd::FileDialog::new()
-                .set_title("Select the Steam folder containing th19.exe")
+        let default = steam.join("steamapps/common/th19");
+        let game = if let Some(game) = env::var_os("PRISM_TH19") {
+            PathBuf::from(game)
+        } else if default.join(GAME).is_file()
+            && (local
+                || prompt("Enter for Steam, or B to browse for a different TH19 folder")?
+                    .is_empty())
+        {
+            default
+        } else {
+            rfd::FileDialog::new()
+                .set_title("Select the v1.10c folder containing th19.exe")
                 .pick_folder()
-                .ok_or("No Steam installation selected")?;
-        }
+                .ok_or("No TH19 installation selected")?
+        };
         let game = game.canonicalize()?;
         let cfg = fs::read(
             PathBuf::from(env::var_os("APPDATA").ok_or("Missing APPDATA")?)
@@ -78,7 +81,7 @@ impl Setup {
             return Err("Close TH19 first".into());
         }
         if game.join(PROXY).try_exists()? || game.join("modules").try_exists()? {
-            return Err("Existing d3d9.dll or modules folder found. Use a clean Steam install. See the trial guide for recovery.".into());
+            return Err("Existing d3d9.dll or modules folder found. Use a clean install. See the trial guide for recovery.".into());
         }
         let loader = fs::read(dir.join("th19loader.dll"))
             .map_err(|_| "Extract the complete trial zip including th19loader.dll")?;
@@ -87,13 +90,26 @@ impl Setup {
         }
         let adapter = fs::read(dir.join("th19_prism.dll"))
             .map_err(|_| "Missing th19_prism.dll in the trial directory")?;
-        println!("Checking Steam v1.10c and game data...");
+        println!("Checking TH19 v1.10c and game data...");
         let manifest = Installation::scan(&game, Profile::Stock)?.manifest;
-        if !identify(manifest.executable)
-            .is_some_and(|b| b.edition == "Steam" && b.version == "v1.10c")
+        let steam = match identify(manifest.executable)
+            .filter(|b| b.version == "v1.10c")
+            .map(|b| b.edition)
         {
-            return Err("This trial requires the stock Steam v1.10c executable".into());
-        }
+            Some("Standalone") => {
+                prism_th19::layout::verify_image(&fs::read(game.join(GAME))?)?;
+                None
+            }
+            Some("Steam") if steam.join("steam.exe").is_file() => Some(steam),
+            Some("Steam") => {
+                return Err("Set PRISM_STEAM to the directory containing steam.exe".into());
+            }
+            _ => return Err("Use stock standalone or Steam v1.10c.".into()),
+        };
+        println!(
+            "Detected {}. Both players must select the same build.",
+            manifest.build_label()
+        );
         Ok(Self {
             dir,
             steam,
@@ -125,10 +141,16 @@ impl Setup {
         staging.create(MODULE, &self.adapter)?;
         staging.create(MARKER, first.marker()?.as_bytes())?;
         staging.create(PROXY, &self.loader)?;
-        println!("Steam will start the game. Do not touch the menus or pause.");
-        Command::new(self.steam.join("steam.exe"))
-            .args(["-applaunch", "2400340"])
-            .spawn()?;
+        println!("Starting TH19. Do not touch the menus or pause.");
+        if let Some(steam) = &self.steam {
+            Command::new(steam.join("steam.exe"))
+                .args(["-applaunch", "2400340"])
+                .spawn()?;
+        } else {
+            Command::new(self.game.join(GAME))
+                .current_dir(&self.game)
+                .spawn()?;
+        }
         staging.started = true;
         *started = true;
         let first_log = if first.marker()?.starts_with("offline-host") {
@@ -139,11 +161,13 @@ impl Setup {
         self.wait_for_load(first_log).await?;
         if let Some(guest) = second {
             fs::write(self.game.join(MARKER), guest.marker()?)?;
-            Command::new(self.game.join(GAME))
-                .current_dir(&self.game)
-                .env("SteamAppId", "2400340")
-                .env("SteamGameId", "2400340")
-                .spawn()?;
+            let mut second = Command::new(self.game.join(GAME));
+            if self.steam.is_some() {
+                second
+                    .env("SteamAppId", "2400340")
+                    .env("SteamGameId", "2400340");
+            }
+            second.current_dir(&self.game).spawn()?;
             self.wait_for_load(GUEST).await?;
         }
         Ok(())
@@ -165,7 +189,7 @@ impl Setup {
             }
             sleep(Duration::from_millis(100)).await;
         }
-        Err("Steam did not start the verified adapter in time".into())
+        Err("TH19 did not start the verified adapter in time".into())
     }
 
     async fn archive(&self, logs: &Path) -> Result<()> {
@@ -311,14 +335,14 @@ fn write_invite(dir: &Path, kind: &str, text: String) -> Result<()> {
 
 pub async fn run() -> Result<()> {
     println!(
-        "\nPRISM    /    TH19    /    PRIVATE TRIAL\nSteam v1.10c    Lunatic    Reimu vs Marisa    2 lives    300 seconds\n"
+        "\nPRISM    /    TH19    /    PRIVATE TRIAL\nv1.10c    Lunatic    Reimu vs Marisa    2 lives    300 seconds\n"
     );
     let mode = env::args().nth(1);
     let local = mode.as_deref() == Some("--local-test");
     if mode.is_some() && !local {
         return Err("Run without arguments or use --local-test".into());
     }
-    let setup = Setup::read()?;
+    let setup = Setup::read(local)?;
     let folder = setup.dir.join("logs").join(format!(
         "{}-{:04x}",
         std::time::SystemTime::now()

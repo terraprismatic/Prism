@@ -1,12 +1,16 @@
 //! Local Human vs Human test module for the th19loader ABI.
-//! Included in the opt-in private trial DLL. Only the v1.10c Steam executable
-//! and the specific original call instructions below are supported.
+//! Included in the opt-in private trial DLL. Only the two verified v1.10c
+//! builds and the specific original call instructions below are supported.
 use super::*;
 use std::sync::atomic::AtomicBool;
 
 const STEAM: [u8; 28] = [
     0xa2, 0xbb, 0xb4, 0xff, 0x6c, 0x7e, 0xe5, 0xbd, 0x11, 0x26, 0xb5, 0x36, 0x41, 0x67, 0x62, 0xf2,
     0xbe, 0xa3, 0xb8, 0x3e, 0xbf, 0x35, 0x1f, 0x24, 0xcb, 0x66, 0xaf, 0x64,
+];
+const STANDALONE: [u8; 28] = [
+    0xf7, 0xcf, 0xd5, 0xdc, 0x38, 0xa4, 0xca, 0xb6, 0xef, 0xd9, 0x16, 0x46, 0x26, 0x4b, 0x09, 0xf2,
+    0x1c, 0xd7, 0x94, 0x09, 0xd5, 0x68, 0xf2, 0x3b, 0x7c, 0xbf, 0xd3, 0x59,
 ];
 pub(super) static MODE: OnceLock<crate::stage::replay::Mode> = OnceLock::new();
 mod playback;
@@ -16,10 +20,11 @@ static VERIFIED: AtomicBool = AtomicBool::new(false);
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn CheckVersion(hash: *const u8, len: usize) -> bool {
-    // SAFETY: th19loader passes the executable's SHA3-224 digest.
-    let ok = len == STEAM.len()
-        && !hash.is_null()
-        && unsafe { std::slice::from_raw_parts(hash, len) } == STEAM;
+    let ok = len == STEAM.len() && !hash.is_null() && {
+        // SAFETY: th19loader passes the executable's SHA3-224 digest.
+        let digest = unsafe { std::slice::from_raw_parts(hash, len) };
+        digest == STEAM || digest == STANDALONE
+    };
     VERIFIED.store(ok, Ordering::Release);
     ok
 }

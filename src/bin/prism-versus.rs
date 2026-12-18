@@ -1,4 +1,4 @@
-//! Private Steam v1.10c trial, packaged separately from the preview.
+//! Private v1.10c trial, packaged separately from the preview.
 #[cfg(windows)]
 #[path = "versus/windows.rs"]
 mod app;
@@ -22,5 +22,5 @@ async fn main() -> std::process::ExitCode {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("The private Steam trial requires Windows.");
+    eprintln!("The private trial requires Windows.");
 }

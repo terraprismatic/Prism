@@ -2,7 +2,7 @@
 
 Prism is a Windows development preview. The standard launcher connects two players, negotiates Versus rules and runs an input and movement test over WebRTC.
 
-**[Private Steam trial](docs/private-trial.md)** — The separate `prism-versus.exe` test build connects two native v1.10c games over WebRTC for one Reimu vs. Marisa round. It checks the installations and adapter builds, agrees on the seed and delay, and compares confirmed gameplay hashes. Start here for a private test with a friend. Cross-country play and complete competitive rounds remain unverified.
+**[Private v1.10c trial](docs/private-trial.md)** — The separate `prism-versus.exe` test build connects two native v1.10c games over WebRTC for one Reimu vs. Marisa round. Both players need the same edition, either stock standalone or stock Steam. It checks the installations and adapter builds, agrees on the seed and delay, and compares confirmed gameplay hashes. Start here for a private test with a friend. Cross-country play and complete competitive rounds remain unverified.
 
 The [offline development module](docs/rollback.md#two-independent-games) can run two Steam v1.10c games side by side, synchronize their round seed, simulate delayed inputs and compare confirmed gameplay after native rollback. A third, independent game can replay the same inputs on time to check the result. The tests use scripted controls, close the games afterward and stay out of the preview package.
 

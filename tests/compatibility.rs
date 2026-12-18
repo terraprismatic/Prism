@@ -23,6 +23,23 @@ fn sample() -> Manifest {
 }
 
 #[test]
+fn trial_editions_share_a_version_but_require_matching_executables() {
+    let standalone = sample();
+    let mut steam = standalone.clone();
+    steam.executable =
+        executable("fe8b1584420d3c2cca08d66f3ab54d0b7a0b383f18a2eae5b3c9607f67405b72");
+    assert_eq!(standalone.build_label(), "Standalone v1.10c");
+    assert_eq!(steam.build_label(), "Steam v1.10c");
+    for (local, peer) in [(&steam, &standalone), (&standalone, &steam)] {
+        assert_eq!(local.compare(local), Ok(()));
+        assert!(matches!(
+            local.compare(peer),
+            Err(Mismatch::GameBuild { .. })
+        ));
+    }
+}
+
+#[test]
 fn distinguishes_builds_stacks_and_patch_revisions() {
     let stock = sample();
     assert_eq!(identify(stock.executable).unwrap().version, "v1.10c");

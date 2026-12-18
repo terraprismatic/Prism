@@ -1,4 +1,4 @@
-# Package the experimental Steam trial separately from the public preview.
+# Package the experimental v1.10c trial separately from the public preview.
 param([string]$LoaderSource = 'target/juno-ref')
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)

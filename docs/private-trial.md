@@ -1,4 +1,4 @@
-# Prism Versus | Private Steam trial
+# Prism Versus | Private v1.10c trial
 
 One experimental round of Touhou 19 v1.10c for two trusted players.
 The host plays Reimu on the left. The guest plays Marisa on the right.
@@ -7,14 +7,20 @@ two lives per player, all cards and manual barriers are fixed for this trial.
 
 ## Before connecting
 
-1. Both players should extract the SAME zip into a writable folder outside
-   the game folder. Run prism-versus.exe from the extracted folder.
-2. Start Steam, sign in and close TH19. Use stock Steam v1.10c. Set the
-   game to 640x480 windowed and configure your P1 controls beforehand.
+1. Both players need the same stock v1.10c edition, either standalone
+   on both PCs or Steam on both PCs. Prism checks the exact executable
+   and game archives. Modified and unpacked builds are unsupported.
+2. Set the game to 640x480 windowed and configure your P1 controls.
+   Close TH19. Steam players should also sign in to Steam.
    Leave the game directory free of d3d9.dll and the modules folder.
    Use a clean install if you have Junowen or another loader installed.
    Do not run through thcrap. The balance patch is unsupported here.
-3. Keep the console open until Prism finishes cleanup. A normal test
+3. Extract the SAME trial zip into a writable folder outside the game
+   folder on each PC. Run prism-versus.exe. When prompted, press Enter
+   for the default Steam installation or type B and press Enter to
+   select the folder containing th19.exe. Without a default installation,
+   Prism opens the folder picker automatically. Check the detected edition.
+4. Keep the console open until Prism finishes cleanup. A normal test
    temporarily installs th19loader and the Prism module. Prism checks
    the executable and game data before play. It never edits th19.exe.
 
@@ -29,7 +35,7 @@ two lives per player, all cards and manual barriers are fixed for this trial.
    Use a private channel. These files contain connection credentials and
    network addresses. Never post them or include them with game logs.
    Delete both files after the attempt. Use new files for each retry.
-4. Steam starts TH19 automatically once both players agree. Leave all
+4. Prism starts TH19 automatically once both players agree. Leave all
    buttons released and let the menus navigate by themselves. Keep the
    game focused. Play when the launcher says GO after the neutral intro.
    The extra device poll adds about one frame even at delay zero.
@@ -55,12 +61,13 @@ two lives per player, all cards and manual barriers are fixed for this trial.
 - PRISM_STEAM can point to the Steam folder. PRISM_TH19 can point to
   the game folder. PRISM_STUN_URL can override the default STUN URL.
 - If the launcher itself is interrupted, close TH19 before restarting.
-  Check the Steam game folder. Move the trial's d3d9.dll and modules
+  Check the selected game folder. Move the trial's d3d9.dll and modules
   folder to a backup folder if left behind. Verify the DLLs match the
   extracted th19loader.dll and th19_prism.dll before moving anything.
   Keep unrelated files intact. The JSONL logs may still be in modules.
 - For a short two-window test without a friend, run
   prism-versus.exe --local-test
+  Set PRISM_TH19 to your standalone folder if Steam is also installed.
   This uses automated inputs and 75 ms extra one-way input latency.
 
 ## Included loader
