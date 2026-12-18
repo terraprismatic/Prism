@@ -9,6 +9,7 @@ static SOURCE: OnceLock<Trace> = OnceLock::new();
 
 struct Trace {
     control: bool,
+    diagnostic: bool,
     seed: [u32; 4],
     rules: Rules,
     ticks: Vec<Value>,
@@ -64,6 +65,7 @@ fn parse(text: &str) -> Option<Trace> {
     }
     Some(Trace {
         control: false,
+        diagnostic: false,
         seed: seed?,
         rules: rules?,
         ticks,
@@ -71,7 +73,7 @@ fn parse(text: &str) -> Option<Trace> {
     })
 }
 
-pub(super) fn load(path: &std::path::Path, control: bool) -> bool {
+pub(super) fn load(path: &std::path::Path, control: bool, diagnostic: bool) -> bool {
     if !path.metadata().is_ok_and(|m| m.len() <= 16 * 1024 * 1024) {
         return false;
     }
@@ -80,6 +82,7 @@ pub(super) fn load(path: &std::path::Path, control: bool) -> bool {
         .and_then(|text| parse(&text))
         .is_some_and(|mut trace| {
             trace.control = control;
+            trace.diagnostic = diagnostic;
             SOURCE.set(trace).is_ok()
         })
 }
@@ -156,6 +159,76 @@ pub(super) fn poll(base: usize) {
     }
 }
 
+// Compare transient objects in native list order, excluding heap addresses.
+// Store raw float bits so the first differing operand is reproducible.
+fn detail(base: usize, side: usize) -> Option<Value> {
+    let read = |addr| crate::observe::word(&LocalMemory, addr);
+    let root = base + layout::P1_ROOT - 4 + side * 0x3c;
+    let pool = read(root)? as usize;
+    let manager = read(root + 8)? as usize;
+    let mut node = read(pool + 0x8156d8)? as usize;
+    let mut shots = Vec::new();
+    while node != 0 {
+        let offset = node.checked_sub(pool + 0x60)?;
+        if !offset.is_multiple_of(0x1088)
+            || offset / 0x1088 >= 2000
+            || shots.len() >= 2000
+            || read(node)? as usize != node
+        {
+            return None;
+        }
+        shots.push([
+            (offset / 0x1088) as u32,
+            read(node + 0x650)?,
+            read(node + 0x654)?,
+            read(node + 0x65c)?,
+            read(node + 0x660)?,
+            read(node + 0x1044)?,
+        ]);
+        node = read(node + 4)? as usize;
+    }
+    let mut actors = Vec::new();
+    node = read(manager + 0x4b50)? as usize;
+    while node != 0 {
+        let addr = node.checked_sub(0x152c)?;
+        if actors.len() >= 256 {
+            return None;
+        }
+        actors.push([
+            read(addr + 0x6858)?,
+            read(addr + 0x1278)?,
+            read(addr + 0x127c)?,
+            read(addr + 0x516c)?,
+            read(addr + 0x5170)?,
+        ]);
+        node = read(node + 4)? as usize;
+    }
+    let input = base + layout::P1_INPUT + side * layout::INPUT_BLOCK_LEN;
+    let edges = [
+        read(input + 0x29c)?,
+        read(input + 0x2a0)?,
+        read(input + 0x2a8)?,
+        read(input + 0x2ac)?,
+    ];
+    Some(
+        json!({"shots":shots,"actors":actors,"edges":edges,"card":read(base+layout::VERSUS_GLOBALS+side*0xc8+0x94)?}),
+    )
+}
+
+pub(super) fn details(base: usize, index: u32) {
+    if !SOURCE
+        .get()
+        .is_some_and(|trace| trace.control || trace.diagnostic)
+    {
+        return;
+    }
+    let sides = [detail(base, 0), detail(base, 1)];
+    if sides.iter().any(Option::is_none) {
+        fail("invalid detail list");
+    }
+    report(json!({"event":"comparison_detail","index":index,"sides":sides}));
+}
+
 pub(super) fn compare(index: usize, row: &Value) {
     let Some(trace) = SOURCE.get() else {
         return;
@@ -165,17 +238,19 @@ pub(super) fn compare(index: usize, row: &Value) {
     };
     // The control seeds native CPU play but never injects input. Keep
     // a full 1200-update diagnostic window even after a mismatch.
-    if trace.control {
+    if trace.control || trace.diagnostic {
         static DIFFERENT: AtomicU32 = AtomicU32::new(0);
         if row != expected && DIFFERENT.fetch_add(1, Ordering::Relaxed) == 0 {
             report(
-                json!({"event":"control_mismatch","index":index,"expected":expected,"actual":row}),
+                json!({"event":if trace.control {"control_mismatch"} else {"playback_mismatch"},"index":index,"expected":expected,"actual":row}),
             );
         }
         if index + 1 == trace.ticks.len().min(1200) {
             let different = DIFFERENT.load(Ordering::Relaxed);
-            report(json!({"event":"control_complete","updates":index+1,"different":different}));
-            std::process::exit(i32::from(different != 0));
+            report(
+                json!({"event":if trace.control {"control_complete"} else {"comparison_complete"},"updates":index+1,"different":different}),
+            );
+            std::process::exit(i32::from(trace.control && different != 0));
         }
         return;
     }

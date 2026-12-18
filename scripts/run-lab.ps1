@@ -4,6 +4,7 @@ param(
     [ValidateSet('cpu','late','stream','host','guest','pair','reference','pressure','waves','loop','sequence','order')][string]$Mode = 'late',
     [string]$CpuLog,
     [switch]$CpuControl,
+    [switch]$CpuCompare,
     [string]$RoundSeed,
     [string]$Steam = "${env:ProgramFiles(x86)}\Steam",
     [string]$Game = "$Steam\steamapps\common\th19",
@@ -18,6 +19,7 @@ param(
     [switch]$Fire
 )
 $ErrorActionPreference = 'Stop'
+if ($CpuCompare -and (!$CpuLog -or $CpuControl)) { throw 'Use -CpuCompare with -CpuLog only' }
 if ($CpuControl -and !$CpuLog) { throw '-CpuControl requires a CPU recording' }
 if ($CpuLog) {
     if ($Mode -ne 'cpu') { throw 'Use -CpuLog with -Mode cpu' }
@@ -111,7 +113,7 @@ try {
     $auto = $Navigate -and $Mode -in 'cpu','host','guest','pair','reference'
     $marker = if ($Mode -eq 'pair') { 'offline-host' } else { "offline-$Mode" }
     if ($CpuLog) {
-        $marker = if ($CpuControl) { 'offline-control' } else { 'offline-playback' }
+        $marker = if ($CpuControl) { 'offline-control' } elseif ($CpuCompare) { 'offline-compare' } else { 'offline-playback' }
         [IO.File]::Copy($CpuLog, "$mods\cpu-source.jsonl")
     }
     if ($SinglePass) { $marker += '-single' }
@@ -188,6 +190,10 @@ if ($null -ne $process.ExitCode -and $process.ExitCode -ne 0) { throw "Lab faile
 if ($Mode -eq 'cpu') {
     if ($CpuLog) {
         $end = Get-Content -LiteralPath $logPath -Tail 1 | ConvertFrom-Json
+        if ($CpuCompare) {
+            if ($end.event -ne 'comparison_complete' -or $end.updates -ne [math]::Min(1200,[int]$source.Updates)) { throw 'Incomplete CPU comparison' }
+            return
+        }
         if ($CpuControl) {
             if ($end.event -ne 'control_complete' -or $end.different -ne 0 -or $end.updates -ne [math]::Min(1200,[int]$source.Updates)) { throw 'CPU control mismatch or incomplete trace' }
             return

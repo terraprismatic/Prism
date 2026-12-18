@@ -132,6 +132,8 @@ One round ended at native frame 12,895 with 13,831 recorded updates, 24 holds an
 
 To check CPU determinism, pass the archived recording as `-Mode cpu -CpuLog path/to/prism-lab.jsonl -CpuControl`. This restores the seed at selection and lets the native CPUs play up to 1,200 updates. It logs the first mismatch and counts all mismatching updates. Omit `-CpuControl` to play the recorded button pairs through Human vs Human instead. That diagnostic stops at the first difference in the recorded fields. Both modes use the game?s own simulation. Neither mode performs rollback or copies world state from a file.
 
+Run `scripts/compare-cpu.ps1 -Loader target/lab-30/d3d9.dll -CpuLog PATH` for three sequential 1,200-update tests. The first restores the seed with native CPUs. The next two use `-CpuCompare` to drive Human vs Human from the device buttons and collect differences beyond the first mismatch. Python 3.10+ checks the saved logs. The verifier requires both Human vs Human runs to agree on every captured field, including individual shot and actor records. It reports CPU differences separately. In the first Seiran/Sanae test, the two Human vs Human runs agreed for 1,200 updates. Their first enemy position difference from CPU mode occurred at update 86 and their first bullet count difference at 358.
+
 ### Record and replay an automated duel
 
 On clean Steam v1.10c, close the game and select 640x480 windowed mode before testing. Leave both players idle. The first command records an on-time reference. The second reads the verified button pairs, starts two games and compares their confirmed worlds against each other and the recording.

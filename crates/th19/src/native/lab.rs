@@ -127,11 +127,15 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         }))
     };
     let selected = match marker {
-        "offline-cpu-auto" | "offline-playback-auto" | "offline-control-auto" => {
+        "offline-cpu-auto"
+        | "offline-playback-auto"
+        | "offline-control-auto"
+        | "offline-compare-auto" => {
             if marker != "offline-cpu-auto"
                 && !playback::load(
                     &folder.join("modules/cpu-source.jsonl"),
                     marker == "offline-control-auto",
+                    marker == "offline-compare-auto",
                 )
             {
                 return false;
@@ -677,6 +681,7 @@ pub(super) fn cpu_update(base: usize) {
         fail("unreadable CPU side");
     }
     let row = json!({"event":"cpu_tick","index":t,"frame":frame,"rng":Round::rng(&LocalMemory,base),"lives":lives,"sides":sides});
+    playback::details(base, t);
     report(row.clone());
     playback::compare(t as usize, &row);
     if (frame > 420 && lives.contains(&Some(0))) || frame >= 18000 {
