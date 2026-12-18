@@ -48,7 +48,7 @@ impl Wire {
             .and_then(|_| stream.set_read_timeout(Some(TIMEOUT)))
             .map_err(|_| "local stream setup failed")?;
         let mut wire = Self(stream);
-        let hello = (2u32, token);
+        let hello = (3u32, token);
         if !host {
             wire.send(&hello)?;
         }
@@ -133,6 +133,7 @@ pub(crate) struct Pair {
     peer: Rollback<Timeline, usize>,
     link: Rc<RefCell<Link>>,
     pub delay: usize,
+    local_inputs: Vec<u32>,
     remote_confirmed: usize,
     remote_depth: usize,
     pub matched: usize,
@@ -140,11 +141,17 @@ pub(crate) struct Pair {
 }
 
 impl Pair {
-    pub fn start(mut wire: Wire, seat: usize, initial: [u8; 32], script: Script) -> Result<Self> {
+    pub fn start(
+        mut wire: Wire,
+        seat: usize,
+        initial: [u8; 32],
+        script: Script,
+        delay: u8,
+    ) -> Result<Self> {
         if wire.exchange(&initial)? != initial {
             return Err("different initial native worlds or rules");
         }
-        let delay = recommended_delay(Duration::from_millis(BASE_RTT_MS));
+
         let link = Rc::new(RefCell::new(Link::default()));
         let local = if seat == 0 { Seat::Host } else { Seat::Guest };
         let peer = Rollback::start(
@@ -162,6 +169,7 @@ impl Pair {
             peer,
             link,
             delay: delay.into(),
+            local_inputs: Vec::new(),
             remote_confirmed: 0,
             remote_depth: 0,
             matched: 0,
@@ -222,18 +230,27 @@ impl Pair {
         Ok(other.ready)
     }
 
-    pub fn advance(&mut self) -> Result<Plan> {
+    // Live seats have no knowledge of the opponent's controls. Retain
+    // only our actual submissions to verify delay and local authority.
+    pub fn advance(&mut self, submitted: Option<u32>) -> Result<Plan> {
         let frame = self.link.borrow().clock;
         if frame >= self.script.ticks() + TAIL {
             return Err("paired input limit exceeded");
         }
+        let input = match (self.script, submitted) {
+            (Script::Live(limit), Some(word)) if word <= 255 && (frame < limit || word == 0) => {
+                word
+            }
+            (Script::Live(_), _) | (_, Some(_)) => return Err("invalid paired input source"),
+            (_, None) => self.script.controls(frame)[self.seat],
+        };
         if let Some(due) = frame.checked_sub(PIPELINE) {
             self.receive(due)?;
         }
         let previous = self.peer.game().confirmed;
         let tick = self
             .peer
-            .tick(from_native(self.script.controls(frame)[self.seat]))
+            .tick(from_native(input))
             .map_err(|_| "paired session failed")?;
         let Tick::Advanced {
             frame: next,
@@ -252,9 +269,21 @@ impl Pair {
         let mut confirmed = [game.confirmed; 2];
         depths[1 - self.seat] = self.remote_depth;
         confirmed[1 - self.seat] = self.remote_confirmed;
-        for i in previous..game.confirmed {
-            if game.words[i] != self.script.expected(i, self.delay) {
-                return Err("paired confirmation differs from script");
+        if submitted.is_some() {
+            self.local_inputs.push(input);
+            for i in frame - depth..=frame {
+                let expected = i
+                    .checked_sub(self.delay)
+                    .map_or(0, |t| self.local_inputs[t]);
+                if game.words[i][self.seat] != expected {
+                    return Err("paired rollback changed local input");
+                }
+            }
+        } else {
+            for i in previous..game.confirmed {
+                if game.words[i] != self.script.expected(i, self.delay) {
+                    return Err("paired confirmation differs from script");
+                }
             }
         }
         Ok(Plan {
@@ -296,7 +325,11 @@ impl Pair {
         Ok(())
     }
 
-    pub fn finish(&mut self) -> Result<[usize; 2]> {
+    pub fn confirmed(&self) -> usize {
+        self.peer.game().confirmed
+    }
+
+    pub fn finish(&mut self, last: Option<[u8; 32]>) -> Result<[usize; 2]> {
         let end = self.link.borrow().clock;
         if end != self.script.ticks() + TAIL {
             return Err("incomplete paired session");
@@ -304,10 +337,23 @@ impl Pair {
         for frame in end - PIPELINE..end {
             self.receive(frame)?;
         }
-        self.check_worlds()?;
+        // At high input delay the final input can be confirmed before
+        // the native dispatcher has played it. Its world is only available
+        // at the boundary after the last tick.
         let mut counts = [self.remote_confirmed; 2];
-        counts[self.seat] = self.peer.game().confirmed;
-        if self.matched != counts[0].min(counts[1]) || self.wire.exchange(&counts)? != counts {
+        counts[self.seat] = self.confirmed();
+        let (remote_counts, other) = self.wire.exchange(&(counts, last))?;
+        if counts != remote_counts {
+            return Err("different final counts");
+        }
+        for (seat, digest) in [(self.seat, last), (1 - self.seat, other)] {
+            if digest.is_some() != (counts[seat] == end) {
+                return Err("wrong final checksum count");
+            }
+            self.hashes[seat].extend(digest);
+        }
+        self.check_worlds()?;
+        if self.matched != counts[0].min(counts[1]) {
             return Err("missing paired worlds");
         }
         Ok(counts)
@@ -323,11 +369,11 @@ mod tests {
         let mut wire = Wire::connect(listener, port, 123)?;
         let seed = wire.round(id == 0, [5 + id as u32; 4])?;
         assert_eq!(seed, [5; 4]);
-        let mut pair = Pair::start(wire, id, [7; 32], Script::Long)?;
+        let mut pair = Pair::start(wire, id, [7; 32], Script::Long, 1)?;
         assert_eq!(pair.delay, 1);
         let mut count = 0;
         for n in 0..Script::Long.ticks() + TAIL {
-            let plan = pair.advance()?;
+            let plan = pair.advance(None)?;
             let end = plan.confirmed[id].min(n);
             assert_eq!(plan.next[id], on_time(n, 1, Script::Long).next[id]);
             pair.compare(
@@ -339,9 +385,70 @@ mod tests {
             )?;
             count = end;
         }
-        let counts = pair.finish()?;
+        let counts = pair.finish(None)?;
         assert_eq!(counts[0].min(counts[1]), pair.matched);
         Ok((pair.matched, pair.stats()))
+    }
+
+    #[test]
+    fn live_inputs_are_confirmed_at_the_selected_delay() {
+        const N: usize = 300;
+        for delay in 0..=prism_rollback::MAX_DELAY {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let run = move |listener: Option<TcpListener>| -> Result<usize> {
+                let seat = usize::from(listener.is_none());
+                let wire = Wire::connect(listener, port, 321)?;
+                let mut pair = Pair::start(wire, seat, [9; 32], Script::Live(N), delay)?;
+                assert!(pair.advance(None).is_err());
+                assert!(pair.advance(Some(256)).is_err());
+                let input = |t: usize, side: usize| {
+                    if t < N {
+                        ((t * 73 + side * 37 + 1) % 256) as u32
+                    } else {
+                        0
+                    }
+                };
+                let mut through = 0;
+                let mut history = Vec::new();
+                for t in 0..N + TAIL {
+                    if t == N {
+                        assert!(pair.advance(Some(1)).is_err());
+                    }
+                    let plan = pair.advance(Some(input(t, seat)))?;
+                    assert!(t - plan.redo.len() >= through);
+                    history.truncate(t - plan.redo.len());
+                    history.extend_from_slice(&plan.redo);
+                    history.push(plan.next);
+                    let end = plan.confirmed[seat].min(t);
+                    pair.compare(
+                        &plan,
+                        (through..end).map(|i| {
+                            let expected = i
+                                .checked_sub(delay as usize)
+                                .map_or([0; 2], |n| [input(n, 0), input(n, 1)]);
+                            assert_eq!(history[i], expected, "seat {seat} delay {delay} frame {i}");
+                            [history[i][0] as u8; 32]
+                        }),
+                    )?;
+                    through = end;
+                }
+                let last = (pair.confirmed() == N + TAIL).then(|| {
+                    assert_eq!(history.last(), Some(&[0; 2]));
+                    [0; 32]
+                });
+                pair.finish(last)?;
+                Ok(pair.matched)
+            };
+            let host = std::thread::spawn(move || run(Some(listener)));
+            let guest = run(None);
+            let host = host.join().unwrap();
+            assert!(
+                host.is_ok() && host == guest,
+                "delay {delay} host {host:?} guest {guest:?}"
+            );
+            assert!(host.unwrap() >= N + delay as usize);
+        }
     }
 
     #[test]
@@ -352,7 +459,7 @@ mod tests {
             let start = move |listener: Option<TcpListener>, token, world| {
                 let seat = usize::from(listener.is_none());
                 let wire = Wire::connect(listener, port, token)?;
-                Pair::start(wire, seat, [world; 32], Script::Short).map(|_| ())
+                Pair::start(wire, seat, [world; 32], Script::Short, 1).map(|_| ())
             };
             let host = std::thread::spawn(move || start(Some(listener), 123, 1));
             let guest = start(None, if mismatch { 456 } else { 123 }, 2);

@@ -31,8 +31,12 @@ function Test-PrismMutation([string]$Event, [scriptblock]$Change, [string]$Expec
     throw "No $Event to modify"
 }
 try {
+    if ($baseline.LivePair) {
+        Test-PrismMutation network_tick { param($r) $r.submitted = $r.submitted -bxor 1 } 'Wrong local delay'
+        Test-PrismMutation network_tick { param($r) $r.submitted = 256 } 'Invalid local input'
+    }
     Test-PrismMutation network_start { param($r) $r.seed[0]++ } 'setup seed'
-    Test-PrismMutation network_start { param($r) $r.rules = @{} } 'setup rules'
+    Test-PrismMutation network_start { param($r) $r.rules | Add-Member -NotePropertyName changed -NotePropertyValue 1 } 'setup rules'
     Test-PrismMutation network_tick { param($r) $r.worlds[0].rng[2]++ } 'frame [0-9]+ rng'
     Test-PrismMutation network_tick { param($r) $r.worlds[0].table = '0'*64 } 'frame [0-9]+ table'
     Test-PrismMutation network_tick { param($r) $r.worlds[0].wave.cursor[1]++ } 'frame [0-9]+ wave'

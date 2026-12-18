@@ -48,6 +48,11 @@ use crate::stage::{
 mod lab;
 
 #[cfg(feature = "offline-lab")]
+pub(crate) fn lab_base() -> usize {
+    CALLS.get().expect("initialized lab").base
+}
+
+#[cfg(feature = "offline-lab")]
 pub(crate) fn network_lab() -> bool {
     lab::MODE.get().is_some_and(|m| m.network().is_some())
 }

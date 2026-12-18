@@ -123,6 +123,21 @@ fn shot_hash(stage: &Stage, pool: usize, side: usize) -> Result<String> {
 fn attack_hash(stage: &Stage, base: usize, root: usize) -> Result<(usize, String)> {
     let owner = attacks::controller(stage, root)?;
     let mut hash = Sha256::new();
+    let bomb = get(stage, get(stage, root + 0x1c)? + 0x14)?;
+    if bomb != 0 {
+        let class = get(stage, bomb)?
+            .checked_sub(base)
+            .ok_or("invalid bomb class")?;
+        hash.update(b"bomb");
+        hash.update((class as u32).to_le_bytes());
+        // Duration, current timer, power and side. Skip sprite IDs and pointers.
+        digest_fields(
+            &mut hash,
+            stage,
+            bomb,
+            &[4, 8, 0xc, 0x10, 0x88, 0x8c, 0xb0, 0xb4, 0xc0],
+        )?;
+    }
     let mut count = 0;
     digest_fields(
         &mut hash,

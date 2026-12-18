@@ -14,6 +14,9 @@ param(
     [switch]$Long,
     [ValidateRange(300,18000)][int]$DuelTicks,
     [switch]$HumanP1,
+    [switch]$LivePair,
+    [ValidateRange(0,9)][int]$Delay,
+    [string[]]$ReferenceTape,
     [string]$P1Log,
     [string]$DuelLog,
     [switch]$ProbeFreeze,
@@ -31,6 +34,16 @@ if ($CpuLog) {
 }
 if ($WithReference -and $Mode -ne 'pair') { throw 'Use -WithReference with -Mode pair' }
 if ($Mode -in 'cpu','pair') { $Navigate = $true }
+$manualDelay = $PSBoundParameters.ContainsKey('Delay')
+if ($manualDelay -and !$LivePair -and !$ReferenceTape) { throw 'Use -Delay with -LivePair' }
+if ($LivePair -and ($Mode -ne 'pair' -or !$DuelTicks -or $DuelLog -or $P1Log)) {
+    throw 'Use -LivePair with -Mode pair and -DuelTicks, without recordings'
+}
+if ($ReferenceTape -and ($Mode -ne 'reference' -or !$DuelTicks -or $ReferenceTape.Count -ne $DuelTicks -or $HumanP1 -or
+    @($ReferenceTape | Where-Object {
+        $_ -notmatch '^\[(0|[1-9][0-9]{0,2}),(0|[1-9][0-9]{0,2})\]$' -or
+        [int]$Matches[1] -gt 255 -or [int]$Matches[2] -gt 255
+    }).Count)) { throw 'Invalid reference tape' }
 if ($P1Log) {
     if (!$HumanP1 -or $RoundSeed) { throw 'Use -P1Log with -HumanP1 and omit -RoundSeed' }
     $buttons = [Collections.Generic.List[byte]]::new()
@@ -50,8 +63,8 @@ if ($P1Log) {
     }
     if (!$buttons.Count) { throw 'No P1 input in recording' }
 }
-if ($HumanP1 -and (!$DuelTicks -or $Mode -ne 'reference')) { throw 'Use -HumanP1 with -Mode reference -DuelTicks N' }
-if ($DuelTicks -and ($Long -or $Mode -ne 'reference')) { throw 'Duel recording requires reference mode without -Long' }
+if ($HumanP1 -and !$LivePair -and (!$DuelTicks -or $Mode -ne 'reference')) { throw 'Use -HumanP1 with a reference or live duel' }
+if ($DuelTicks -and ($Long -or (!$LivePair -and $Mode -ne 'reference'))) { throw 'Use reference or live duel mode without -Long' }
 if ($ProbeFreeze -and !$DuelLog) { throw 'Use -ProbeFreeze with a reference -DuelLog' }
 if ($DuelLog) {
     if ($Mode -ne 'pair' -or $RoundSeed -or $DuelTicks -or $WithReference -or $Long) {
@@ -59,6 +72,7 @@ if ($DuelLog) {
     }
     $DuelLog = (Get-Item -LiteralPath $DuelLog).FullName
     $source = & "$PSScriptRoot\verify-network.ps1" -Mode reference -Log $DuelLog
+    if ($source.Delay -ne 1) { throw 'DuelLog playback requires a one-frame reference' }
     if ($source.HeldRoundFrames -and !$ProbeFreeze) { throw 'Use -ProbeFreeze to test paired rollback through recorded cut-ins.' }
     $RoundSeed = $source.RoundSeed
     $DuelTicks = $source.Ticks - 18
@@ -122,7 +136,10 @@ try {
     }
     if ($SinglePass) { $marker += '-single' }
     if ($auto) { $marker += '-auto' }
-    if ($DuelTicks) { $marker += "`nduel=$DuelTicks" }
+    if ($LivePair) { $marker += "`nlive=$DuelTicks" }
+    elseif ($DuelTicks) { $marker += "`nduel=$DuelTicks" }
+    if ($manualDelay) { $marker += "`ndelay=$Delay" }
+    if ($ReferenceTape) { $marker += "`ntape=[$($ReferenceTape -join ',')]" }
     if ($HumanP1) { $marker += "`nhuman" }
     if ($P1Log) { $marker += "`np1=[$($buttons -join ',')]" }
     if ($DuelLog) { $marker += "`ntape=[$($tape -join ',')]" }
@@ -226,9 +243,16 @@ if ($Mode -in 'late','stream') {
     }
     $verify = @{ HostLog=$logPath; GuestLog=$guestLog; SinglePass=$SinglePass; RequirePair=$true }
     if ($DuelLog) { $verify.ReferenceLog=$DuelLog }
-    $pair = & "$PSScriptRoot\verify-sync.ps1" @verify
+    $replay = @{}
+    if ($WithReference -and $LivePair) {
+        $inputs = [Collections.Generic.List[string]]::new()
+        $pair = & "$PSScriptRoot\verify-sync.ps1" @verify -InputSink $inputs
+        $replay = @{ DuelTicks=$DuelTicks; ReferenceTape=$inputs.ToArray(); Delay=$pair.Delay }
+    } else {
+        $pair = & "$PSScriptRoot\verify-sync.ps1" @verify
+    }
     if ($WithReference) {
-        $comparison = & $PSCommandPath -Loader $Loader -Steam $Steam -Game $Game -Mode reference -RoundSeed $pair.Seed -Navigate -Long:$Long
+        $comparison = & $PSCommandPath -Loader $Loader -Steam $Steam -Game $Game -Mode reference -RoundSeed $pair.Seed -Navigate -Long:$Long @replay
         $reference = $comparison[-1]
         if ($reference.Seat -ne 'reference') { throw 'Missing on-time run' }
         Write-Output $reference.Log

@@ -127,6 +127,8 @@ impl Kind {
             Self::Core("world_1") => Some(0x78),
             Self::Core("world_2") => Some(0x6ec),
             Self::Core("world_3") => Some(0xa0),
+            Self::Core("reimu_bomb") => Some(0x12c),
+            Self::Core("marisa_bomb") => Some(0xfc),
             Self::Core("attack") => Some(0x77c),
             Self::Core("attack_large") => Some(0x7b8),
             Self::Core("laser_1978") => Some(0x1978),

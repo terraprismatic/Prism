@@ -17,6 +17,40 @@ pub(super) fn controller(stage: &Stage, root: usize) -> Result<usize> {
     Ok(word(stage, manager + 0x18).ok_or("missing attack controller")? as usize)
 }
 
+// Priority 32 calls the current bomb at 0xedac5. The child is
+// created separately at 0x13c2bc or 0x13d7dc. Its destructor at
+// 0xed67b resolves the owning manager through the side root.
+fn capture_bomb(
+    stage: &mut Stage,
+    prior: Option<&Stage>,
+    base: usize,
+    side: usize,
+    live: &Allocations,
+) -> Result<()> {
+    let root = base + ROOT + side * STRIDE;
+    let manager = word(stage, root + 0x1c).ok_or("missing bomb manager")? as usize;
+    let child = word(stage, manager + 0x14).ok_or("missing bomb link")? as usize;
+    if child == 0 {
+        return Ok(());
+    }
+    let (len, table, kind) = match live.size(child) {
+        Some(0x12c) => (0x12c, 0x1a8b50, Kind::Core("reimu_bomb")),
+        Some(0xfc) => (0xfc, 0x1a8c28, Kind::Core("marisa_bomb")),
+        _ => return Err("unknown bomb size"),
+    };
+    let mut data = [0; 0x12c];
+    let bytes = &mut data[..len];
+    if live.is_array(child)
+        || !live.reader(child, len)?.read(child, bytes)
+        || u32_at(bytes, 0).checked_sub(base) != Some(table)
+        || u32_at(bytes, 0xc0) != side
+        || u32_at(bytes, 0xc4) != root
+    {
+        return Err("invalid bomb owner");
+    }
+    stage.insert(prior, child, kind, bytes)
+}
+
 pub(super) fn capture(
     stage: &mut Stage,
     prior: Option<&Stage>,
@@ -25,6 +59,7 @@ pub(super) fn capture(
 ) -> Result<()> {
     for side in 0..2 {
         let root = base + ROOT + side * STRIDE;
+        capture_bomb(stage, prior, base, side, live)?;
         capture_lasers(stage, prior, base, side, live)?;
         let owner = controller(stage, root)?;
         // Steam v1.10c, Reimu and Marisa only. Controller constructors
@@ -160,6 +195,59 @@ mod tests {
 
     fn write(bytes: &mut [u8], offset: usize, n: usize) {
         bytes[offset..offset + 4].copy_from_slice(&(n as u32).to_le_bytes());
+    }
+
+    #[test]
+    fn bomb_storage_requires_the_right_class_side_root_and_allocator() {
+        let base = 0x400000;
+        let manager = 0x10000;
+        let child = 0x20000;
+        let mut original = Stage::empty(Round {
+            address: 1,
+            frame: 420,
+            flags: layout::ROUND_ACTIVE,
+            inputs: [0; 2],
+        });
+        let mut header = [0; 0x40];
+        write(&mut header, 0x14, child);
+        original
+            .insert(None, manager, Kind::Manager(0, 32), &header)
+            .unwrap();
+        original
+            .insert(
+                None,
+                base + ROOT + 0x1c,
+                Kind::Core("roots"),
+                &(manager as u32).to_le_bytes(),
+            )
+            .unwrap();
+        for (len, vt) in [(0xfc, 0x1a8c28), (0x12c, 0x1a8b50)] {
+            let mut live = Allocations::default();
+            let mut bytes = vec![0; len];
+            // SAFETY: Only this test owns the buffer. The registry is
+            // used solely while the allocation remains live.
+            unsafe { live.bind(child, bytes.as_mut_ptr(), len) };
+            let check = || capture_bomb(&mut original.clone(), None, base, 0, &live);
+            write(&mut bytes, 0, base + vt);
+            write(&mut bytes, 0xc4, base + ROOT);
+            assert_eq!(check(), Ok(()));
+            for (offset, value) in [(0xc0, 1), (0xc4, base + ROOT + STRIDE), (0, base + vt + 4)] {
+                let saved = u32_at(&bytes, offset);
+                write(&mut bytes, offset, value);
+                assert!(check().is_err());
+                write(&mut bytes, offset, saved);
+            }
+            // SAFETY: The same live buffer is rebound as array storage.
+            unsafe { live.register_array(bytes.as_mut_ptr(), len) };
+            let mut bad = header;
+            write(&mut bad, 0x14, bytes.as_ptr().addr());
+            let mut stage = original.clone();
+            stage.regions.remove(&manager);
+            stage
+                .insert(None, manager, Kind::Manager(0, 32), &bad)
+                .unwrap();
+            assert!(capture_bomb(&mut stage, None, base, 0, &live).is_err());
+        }
     }
 
     #[test]

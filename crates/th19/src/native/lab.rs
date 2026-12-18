@@ -119,6 +119,7 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
     let network = |seat, audit| {
         Some(Mode::Network(crate::stage::replay::network::Settings {
             human: config.human,
+            delay: config.delay,
             seat,
             audit,
             seed,
@@ -202,6 +203,35 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         (layout::FREE, prism_free as *const ()),
     ];
     if selected.is_some_and(|m| m.network().is_some()) {
+        use crate::stage::replay::shake;
+        if shake::enabled() {
+            // Register one wrapper at priority 22. The next normal
+            // priority is 25. Bomb effects run between the two.
+            for (rva, target, name, handler) in [
+                (
+                    0xed2fcusize,
+                    0xd5a60usize,
+                    "background_registration",
+                    shake::register as *const (),
+                ),
+                (0x13c59c, 0xb9f00, "reimu_shake", shake::start as *const ()),
+                (0x13da3c, 0xb9f00, "marisa_shake", shake::start as *const ()),
+            ] {
+                let mut instruction = [0xe8, 0, 0, 0, 0];
+                instruction[1..]
+                    .copy_from_slice(&(target.wrapping_sub(rva + 5) as u32).to_le_bytes());
+                sites.push((
+                    layout::CallSite {
+                        rva,
+                        target,
+                        name,
+                        instruction,
+                        target_prefix: &[0x55, 0x8b, 0xec, 0x6a, 0xff],
+                    },
+                    handler,
+                ));
+            }
+        }
         // Managers 37 and 38 also have scalar deleting destructors
         // calling sized delete. Its verified thunk forwards just the
         // first argument to the same cdecl free as the normal wrapper.
@@ -266,6 +296,14 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         // with flag zero before the final release. Priority 36 also
         // destroys a segment owned by each supported laser.
         let network_releases = [
+            // Priority 32 replaces or destroys the current bomb. The
+            // character-specific virtual methods free it on expiry.
+            (0xed816, "bomb_replace"),
+            (0xedcfd, "bomb_destroy"),
+            (0x13c44d, "reimu_bomb_free"),
+            (0x13c4bd, "reimu_bomb_expire"),
+            (0x13d8ed, "marisa_bomb_free"),
+            (0x13d95d, "marisa_bomb_expire"),
             (0x13b363, "attack_free"),
             (0x13bbe6, "attack_free"),
             (0x13d0e6, "attack_free"),

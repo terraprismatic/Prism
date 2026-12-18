@@ -230,6 +230,8 @@ fn tracked_size(len: usize) -> bool {
     matches!(
         len,
         ENEMY_LEN
+            | 0xfc
+            | 0x12c
             | 0x24
             | 0x1978
             | 0x1f88

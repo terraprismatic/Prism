@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][string]$GuestLog,
     [string]$ReferenceLog,
     [switch]$RequirePair,
-    [switch]$SinglePass
+    [switch]$SinglePass,
+    [Collections.Generic.List[string]]$InputSink
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -43,6 +44,22 @@ $b = Read-PrismRun $GuestLog 'guest'
 $runs = @($a,$b)
 if ($a.Summary.Paired -ne $b.Summary.Paired -or ($RequirePair -and !$a.Summary.Paired)) {
     throw 'Expected a connected pair of games'
+}
+if ($a.Summary.LivePair -ne $b.Summary.LivePair) { throw 'Different input sources' }
+if ($a.Summary.LivePair) {
+    # Compare every confirmed word against the seat that supplied it,
+    # including extra confirmations on the faster peer.
+    foreach ($run in $runs) {
+        for ($i=1; $i -lt $run.Worlds.Count; $i++) {
+            $t = $i - 1 - $run.Start.delay
+            foreach ($side in 0,1) {
+                $word = if ($t -lt 0) { 0 } else { $runs[$side].Ticks[$t].submitted }
+                if ($run.Worlds[$i].inputs[$side] -ne $word) {
+                    throw "Incorrect confirmed input from seat $side at update $i"
+                }
+            }
+        }
+    }
 }
 if ($a.Summary.Paired) {
     if ($a.Process -eq $b.Process -or $a.Summary.Pipeline -ne $b.Summary.Pipeline) {
@@ -144,7 +161,16 @@ for ($i=0; $i -le $through; $i++) {
         if ($previous.combat.lives[$side] -eq $state.combat.lives[$side]+1) { $lostLives[$side]++ }
     }
 }
+if ($null -ne $InputSink) {
+    if (!$a.Summary.LivePair) { throw 'Expected live input sources' }
+    for ($i=0; $i -lt $a.Start.ticks; $i++) {
+        $InputSink.Add("[$($a.Ticks[$i].submitted),$($b.Ticks[$i].submitted)]")
+    }
+}
 [pscustomobject]@{
+    LivePair = $a.Summary.LivePair
+    Delay = $a.Summary.Delay
+    HostGuestDepths4to8 = $runs[0..1].Summary.Depths4to8 -join ' and '
     Seed = $a.Summary.RoundSeed
     Processes = $runs.Process -join ','
     FirstFrame = $a.Start.frame

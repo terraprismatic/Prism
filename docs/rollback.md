@@ -180,7 +180,7 @@ Use a clean Steam v1.10c installation set to 640x480 windowed mode. Close the ga
 Each game runs a separate GGRS seat with its own native checkpoints. The launcher starts the host through Steam. In pair mode only, the verified host releases its own startup mutex after confirming its identity and ownership. The guest then starts with the normal game mutex. The test changes no executable on disk. The launcher archives the temporary module, loader and logs under `target/lab-pair-*/` after both games exit.
 
 * The host chooses all four RNG words at the final P2 confirmation before stage construction. Omit `-RoundSeed` for a new seed. The guest applies the host's words locally and checks the result. At frame 420 both processes compare the seed, rules, test settings and initial world before any prediction.
-* Each seat only submits its own scripted input. A session-specific loopback connection carries serialized packets. The virtual link introduces five to eight ticks of one-way travel, reordering and packet loss at 166 ms base RTT and one tick of automatic delay. The receiver can wait four ticks to read a batch without changing delivery time. This lets the windows pace their draws independently. The verifier cross-checks each delayed counter against the sender's log and checks the final drain.
+* Each seat only submits its own input. A session-specific loopback connection carries serialized packets. The virtual link introduces five to eight ticks of one-way travel, reordering and packet loss at 166 ms base RTT and one tick of automatic delay. The receiver can wait four ticks to read a batch without changing delivery time. This lets the windows pace their draws independently. The verifier cross-checks each delayed counter against the sender's log and checks the final drain.
 * Each peer fingerprints only states reached after confirmed input pairs. Corrections can replace an overlapping suffix. The lab checks its confirmed prefix before dropping any checkpoint, reads the corrected suffix after adoption and compares hashes in order as both sides confirm. An unequal initial state, missing frame or different hash stops the test. Checkpoints and native addresses stay inside the process that captured them.
 * The comparison covers input words, RNG, character and card IDs, movement, lives and player states, the shared enemy order, both wave cursors, ordered enemy and projectile fields, attack timers and lists, and supported laser segments. Each side can advance its own wave cursor at a different time. The same side must agree across the games. These fields cover selected gameplay state. Renderer data, sound and unobserved game state are outside this check.
 * The default test repeats every correction and audits each checkpoint. `-SinglePass` measures pacing with one simulation pass. `-Long` extends the 300 scripted updates to 1,200. Both lengths finish with 18 neutral updates to confirm the last scripted inputs. `-WithReference` launches a third game after the pair exits. It applies the same seed and delayed controls without prediction or resimulation, then compares every finalized state from each peer.
@@ -193,9 +193,23 @@ To rerun the verifier, pass the archived paths. Omit `-SinglePass` for an audit 
 
 To test the verifier itself, run `./scripts/test-sync.ps1 -HostLog path/to/prism-lab.jsonl -GuestLog path/to/prism-guest.jsonl -SinglePass`. This checks a clean pair and changes one field at a time in a temporary copy of the guest log. Omit `-SinglePass` for audit logs.
 
-#### Paired results on Steam v1.10c
+#### Live inputs from independent games
 
-The longer example above ran on Lunatic with Reimu and Marisa. The host and guest each drew 1,218 frames in 20.30 seconds. Their initial state at round frame 420 and all 1,212 mutually confirmed updates through frame 1632 matched each other and the on-time game. The reference also matched the guest's extra finalized state. Both seats confirmed all scripted input before the neutral tail ended.
+Use `-LivePair` for a Lunatic duel with two lives and a five-minute timer. Each process chooses its own input from its current predicted world. During rollback the game reuses the original submissions, including decisions made on an incorrect prediction. The verifier checks each finalized input against the corresponding sender's log. With `-WithReference` the launcher combines those logs after both games exit and sends the inputs to a fresh game at the agreed delay.
+
+```powershell
+./scripts/run-lab.ps1 -Loader C:\path\to\d3d9.dll -Mode pair -LivePair -DuelTicks 300 -SinglePass -WithReference -Delay 0 -RoundSeed '1881858429,1881858429,1744536991,1744536991'
+```
+
+Omit `-Delay` for automatic selection or set it to 0 through 9 frames. Both sides use reactive lab controllers by default. The experimental `-HumanP1` option reads the host's previous device poll for Reimu, so even zero configured delay includes that polling interval. Leave the menus alone and focus the host game for play. Choose a short `-DuelTicks` window that can finish before the round ends. The lab needs 18 more neutral ticks to finish confirmation.
+
+The zero-delay example exercised Marisa's bomb after a hit. Prism checkpoints the supported priority 32 bomb controllers and runs the native shake callback on up to two saved effect records. Restoring the remaining shake time matters because the callback advances the secondary RNG. The on-time game keeps the normal priority 24 task scheduler.
+
+Both games matched the on-time replay for 310 confirmed updates across 132 corrections, including 19 eight-frame rewinds. Host and guest averaged 59.63 and 59.81 draws/s. The 95th percentile frame intervals were 21.40 and 20.20 ms. This short run peaked at 33 enemies and had no bullets. A separate ten-second run at automatic delay matched 612 confirmed updates against its on-time replay. A nine-frame delay run confirmed all 318 updates across both games with no rewinds.
+
+#### Scripted pair results on Steam v1.10c
+
+The `-Long` example ran on Lunatic with Reimu and Marisa. The host and guest each drew 1,218 frames in 20.30 seconds. Their initial state at round frame 420 and all 1,212 mutually confirmed updates through frame 1632 matched each other and the on-time game. The reference also matched the guest's extra finalized state. Both seats confirmed all scripted input before the neutral tail ended.
 
 | Single-pass seat | Corrections at depths 4 / 5 / 6 / 7 | Updates replayed | Draws/s | Frame p95 | Longest frame | Frames over 20 ms |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |

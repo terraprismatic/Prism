@@ -23,16 +23,22 @@ if (($paired -and ($reference -or $pipeline -notin 0,4)) -or (!$paired -and $pip
     throw 'Invalid paired mode'
 }
 $duel = $start.PSObject.Properties.Name -contains 'duel' -and $start.duel -eq $true
+$livePair = $start.PSObject.Properties.Name -contains 'live_pair' -and $start.live_pair
+$hasTape = $start.PSObject.Properties.Name -contains 'tape' -and $null -ne $start.tape
+if ($livePair -and (!$duel -or !$paired -or $hasTape)) { throw 'Invalid live pair' }
 if ($duel) {
     if ($start.ticks -lt 300 -or $start.ticks -gt 18000 -or $start.rules.minutes -ne 5 -or
         $start.rules.difficulty -ne 3 -or ($start.rules.lives -join ',') -ne '2,2' -or
-        (!$reference -and $start.tape.Count -ne $start.ticks)) { throw 'Invalid duel or recording' }
+        (!$livePair -and !$reference -and !$hasTape) -or
+        ($hasTape -and $start.tape.Count -ne $start.ticks)) { throw 'Invalid duel or recording' }
 }
 $timed = $start.PSObject.Properties.Name -contains 'single_pass'
 if (($timed -and ($start.single_pass -isnot [bool] -or $start.single_pass -ne ($SinglePass.IsPresent -or $reference))) -or
     (!$timed -and $SinglePass)) { throw 'Wrong audit mode for this log' }
 if ($events[0].event -ne 'offline_lab_loaded' -or $start.event -ne 'network_start' -or
-    $start.seat -ne $seat -or $start.base_rtt_ms -ne 166 -or $start.delay -ne 1 -or (!$duel -and $start.ticks -notin 300,1200)) {
+    $start.seat -ne $seat -or $start.base_rtt_ms -ne 166 -or $start.delay -notin (0..9) -or
+    ($start.delay -ne 1 -and !$livePair -and !($duel -and $reference -and $hasTape)) -or
+    (!$duel -and $start.ticks -notin 300,1200)) {
     throw 'Wrong network lab or latency profile'
 }
 function Assert-NetworkPair($Words) {
@@ -45,7 +51,7 @@ function Get-ReferencePair([int]$Frame) {
     $t = $Frame - $start.delay
     if ($t -lt 0 -or $t -ge $start.ticks) { return '0,0' }
     if ($duel) {
-        if ($reference) { $pair = $tick.next } else { $pair = $start.tape[$t] }
+        if ($reference -and !$hasTape) { $pair = $tick.next } else { $pair = $start.tape[$t] }
         Assert-NetworkPair $pair
         if ($pair[0] -gt 255 -or $pair[1] -gt 255) { throw 'Invalid duel input' }
         return $pair -join ','
@@ -55,6 +61,7 @@ function Get-ReferencePair([int]$Frame) {
     return "$left,$right"
 }
 $history = @{}
+$submissions = @{}
 $states = 0
 $depths = @(0) * 9
 $i = 2
@@ -120,6 +127,15 @@ for ($n = 0; $n -lt $total; $n++) {
     Assert-NetworkPair $tick.confirmed
     Assert-NetworkPair $tick.next
     Assert-NetworkPair $tick.live
+    if ($livePair) {
+        if (($tick.submitted -isnot [int] -and $tick.submitted -isnot [long]) -or $tick.submitted -lt 0 -or
+            $tick.submitted -gt 255 -or ($n -ge $start.ticks -and $tick.submitted -ne 0)) {
+            throw "Invalid local input at $frame"
+        }
+        $submissions[$n] = $tick.submitted
+        $expected = if ($n -lt $start.delay) { 0 } else { $submissions[($n - [int]$start.delay)] }
+        if ($tick.next[$seat] -ne $expected) { throw "Wrong local delay at $frame" }
+    }
     if ($reference -and (($tick.depths -join ',') -ne '0,0' -or
         $tick.confirmed[0] -ne ($n+1) -or $tick.confirmed[1] -ne ($n+1))) {
         throw "Reference predicted inputs at $frame"
@@ -178,7 +194,7 @@ for ($n = 0; $n -lt $total; $n++) {
         }
     }
     for ($k = $confirmed[$seat]; $k -lt $tick.confirmed[$seat]; $k++) {
-        if ($history[$k] -ne (Get-ReferencePair $k)) { throw "Confirmed input mismatch at $k" }
+        if (!$livePair -and $history[$k] -ne (Get-ReferencePair $k)) { throw "Confirmed input mismatch at $k" }
     }
     $confirmed = $tick.confirmed
     if ($worldCheck) {
@@ -218,11 +234,11 @@ if ($events.Count -ne $i -or $end.event -ne 'replay_end' -or $end.result.PSObjec
     $finish.verified -ne [math]::Min($confirmed[0],$confirmed[1]) -or $finish.verified -lt ($start.ticks+$start.delay) -or
     ($finish.inputs -join ',') -ne '0,0' -or $history[($total-1)] -ne '0,0' -or
     $finish.draws -lt $draws -or $draws -lt 1 -or (!$reference -and ($finish.stats.dropped -lt 1 -or $finish.stats.reordered -lt 1 -or
-    $finish.stats.received -lt $total -or $changed -lt 1 -or $depths[4..7] -contains 0 -or
-    ($seat -eq 0 -and !$overlap)))) { throw 'Incomplete network lab, missing depth or coverage' }
+    $finish.stats.received -lt $total -or (!$livePair -and ($changed -lt 1 -or $depths[4..7] -contains 0 -or
+    ($seat -eq 0 -and !$overlap)))))) { throw 'Incomplete network lab, missing depth or coverage' }
 if ($worldCheck) {
     foreach ($world in $finish.worlds) {
-        if (!$reference -or $world.frame -ne $finish.frame -or ($world.inputs -join ',') -ne $history[$states]) {
+        if ((!$reference -and !$livePair) -or $states -ne $total-1 -or $world.frame -ne $finish.frame -or ($world.inputs -join ',') -ne $history[$states]) {
             throw 'Invalid final world'
         }
         if ($confirmedClock) {
@@ -253,6 +269,8 @@ if ($timed) {
     RoundSeed = $(if ($worldCheck) { $start.seed -join ',' })
     SinglePass = $SinglePass.IsPresent -or $reference
     Paired = $paired
+    LivePair = $livePair
+    Delay = $start.delay
     Pipeline = $pipeline
     FinalCounts = $confirmed
     Ticks = $total
@@ -261,6 +279,7 @@ if ($timed) {
     Confirmed = $finish.verified
     Corrections = $firstPass.Count
     Depths4to7 = $depths[4..7] -join '/'
+    Depths4to8 = $depths[4..8] -join '/'
     Overlapping = $overlap
     ReusedSlots = $recycled
     PeakReservedBytes = $reserved
@@ -271,12 +290,12 @@ if ($timed) {
     Draws = $finish.draws
     DiagnosticHz = [math]::Round(1000000 * $total / $finish.elapsed_us,2)
     DrawsPerSecond = [math]::Round(1000000 * $finish.draws / $finish.elapsed_us,2)
-    CorrectionMedianMs = $(if (!$reference) { $work[[math]::Floor($work.Count / 2)] / 1000 })
-    CorrectionMaxMs = $(if (!$reference) { $work[-1] / 1000 })
+    CorrectionMedianMs = $(if ($work.Count) { $work[[math]::Floor($work.Count / 2)] / 1000 })
+    CorrectionMaxMs = $(if ($work.Count) { $work[-1] / 1000 })
     CorrectionsOverBudget = @($work | Where-Object { $_ * 60 -gt 1000000 }).Count
     FrameP95Ms = $(if ($timed) { $intervals[[math]::Ceiling($total * 0.95) - 1] / 1000 })
     FrameMaxMs = $(if ($timed) { $intervals[-1] / 1000 })
     FramesOver20Ms = $(if ($timed) { @($intervals | Where-Object { $_ -gt 20000 }).Count })
-    FirstPassMedianMs = $(if (!$reference) { $sorted[[math]::Floor($sorted.Count / 2)] / 1000 })
-    FirstPassMaxMs = $(if (!$reference) { $sorted[-1] / 1000 })
+    FirstPassMedianMs = $(if ($sorted.Count) { $sorted[[math]::Floor($sorted.Count / 2)] / 1000 })
+    FirstPassMaxMs = $(if ($sorted.Count) { $sorted[-1] / 1000 })
 }

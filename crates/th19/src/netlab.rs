@@ -19,13 +19,17 @@ pub(crate) enum Script {
     Short,
     Long,
     Duel(usize),
+    Live(usize),
 }
 impl Script {
+    pub fn is_duel(self) -> bool {
+        matches!(self, Self::Duel(_) | Self::Live(_))
+    }
     pub fn ticks(self) -> usize {
         match self {
             Self::Short => 300,
             Self::Long => 1200,
-            Self::Duel(n) => n,
+            Self::Duel(n) | Self::Live(n) => n,
         }
     }
 }
@@ -166,6 +170,7 @@ impl Script {
         if t >= self.ticks() {
             return [0; 2];
         }
+        assert!(!matches!(self, Self::Live(_)), "no live input schedule");
         if matches!(self, Self::Duel(_)) {
             return TAPE.get().expect("validated local recording")[t];
         }
@@ -215,6 +220,9 @@ pub(crate) fn reference_plan(frame: usize, next: [u32; 2]) -> Plan {
 
 impl Match {
     pub fn new(rtt_ms: u64, script: Script) -> Result<Self> {
+        if matches!(script, Script::Live(_)) {
+            return Err("live inputs require separate seats");
+        }
         let delay = recommended_delay(Duration::from_millis(rtt_ms));
         let link = Rc::new(RefCell::new(Link::default()));
         let peer = |id, seat| {

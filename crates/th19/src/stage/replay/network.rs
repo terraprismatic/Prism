@@ -11,6 +11,7 @@ use std::net::{Ipv4Addr, TcpListener};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Settings {
+    pub delay: Option<u8>,
     pub human: bool,
     pub seat: usize,
     pub audit: bool,
@@ -57,6 +58,7 @@ pub(crate) fn listen() -> Result<u16> {
 }
 
 pub(crate) struct Config<'a> {
+    pub delay: Option<u8>,
     pub p1: Option<Vec<u8>>,
     pub human: bool,
     pub tape: Option<Vec<[u32; 2]>>,
@@ -70,6 +72,7 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
     let mut lines = text.lines();
     let mode = lines.next()?;
     let mut config = Config {
+        delay: None,
         mode,
         human: false,
         p1: None,
@@ -89,11 +92,14 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
         ) {
             return None;
         }
-        if line == "human" && mode == "offline-reference-auto" && !config.human {
+        if line == "human" && !config.human {
             config.human = true;
         } else if line == "long" && config.script == Script::Short {
             config.script = Script::Long;
-        } else if let Some(raw) = line.strip_prefix("duel=") {
+        } else if let Some(raw) = line
+            .strip_prefix("duel=")
+            .or_else(|| line.strip_prefix("live="))
+        {
             if config.script != Script::Short {
                 return None;
             }
@@ -101,7 +107,11 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
             if !(300..=18000).contains(&ticks) {
                 return None;
             }
-            config.script = Script::Duel(ticks);
+            config.script = if line.starts_with("live=") {
+                Script::Live(ticks)
+            } else {
+                Script::Duel(ticks)
+            };
         } else if let Some(raw) = line.strip_prefix("p1=") {
             let Script::Duel(ticks) = config.script else {
                 return None;
@@ -118,7 +128,7 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
             let Script::Duel(ticks) = config.script else {
                 return None;
             };
-            if config.tape.is_some() || mode == "offline-reference-auto" || raw.len() > ticks * 12 {
+            if config.tape.is_some() || raw.len() > ticks * 12 {
                 return None;
             }
             let inputs: Vec<[u32; 2]> = serde_json::from_str(raw).ok()?;
@@ -126,6 +136,11 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
                 return None;
             }
             config.tape = Some(inputs);
+        } else if let Some(raw) = line.strip_prefix("delay=") {
+            let delay = raw.parse::<u8>().ok()?;
+            if delay > prism_rollback::MAX_DELAY || config.delay.replace(delay).is_some() {
+                return None;
+            }
         } else if let Some(raw) = line.strip_prefix("seed=") {
             if config.seed.is_some() {
                 return None;
@@ -158,7 +173,21 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
     {
         return None;
     }
-    if config.human && !matches!(config.script, Script::Duel(_)) {
+    let live = matches!(config.script, Script::Live(_));
+    if config.delay.is_some()
+        && !(live || (mode == "offline-reference-auto" && config.tape.is_some()))
+    {
+        return None;
+    }
+    if live && config.pair.is_none() {
+        return None;
+    }
+    if config.human
+        && !(live
+            || (mode == "offline-reference-auto"
+                && matches!(config.script, Script::Duel(_))
+                && config.tape.is_none()))
+    {
         return None;
     }
     Some(config)
@@ -186,7 +215,7 @@ pub(crate) fn prepare(base: usize, settings: Settings) {
         return;
     }
     let memory = &crate::native::LocalMemory;
-    if matches!(settings.script, Script::Duel(_)) {
+    if settings.script.is_duel() {
         let Some(mut rules) = crate::versus::Rules::read(memory, base) else {
             end(Err("missing duel rules"))
         };
@@ -335,14 +364,14 @@ impl Run {
             return Err("unsupported game speed");
         }
         if self.network.is_none() {
-            let delay = usize::from(prism_rollback::recommended_delay(
-                std::time::Duration::from_millis(BASE_RTT_MS),
-            ));
+            let delay = usize::from(settings.delay.unwrap_or_else(|| {
+                prism_rollback::recommended_delay(std::time::Duration::from_millis(BASE_RTT_MS))
+            }));
             if settings.seed.is_some() && START.get().copied() != settings.seed {
                 return Err("missed round seed boundary");
             }
             let rules = crate::versus::Rules::read(memory, base).ok_or("unsupported rules")?;
-            let duel = matches!(script, Script::Duel(_));
+            let duel = script.is_duel();
             if duel && (rules.minutes != 5 || rules.lives != [2; 2] || rules.difficulty != 3) {
                 return Err("wrong duel rules");
             }
@@ -351,7 +380,7 @@ impl Run {
                 json!({"event":"network_start","frame":now.frame,"seat":seat,"base_rtt_ms":BASE_RTT_MS,
                 "seed":START.get(),"seed_override":settings.seed.is_some() || (settings.pair.is_some() && seat==1),
                 "paired":settings.pair.is_some(),"pipeline":if settings.pair.is_some() {PIPELINE} else {0},"reference":reference,
-                "rules":rules,"initial":initial,"duel":duel,"human_p1":settings.human,"recorded_p1_ticks":P1_RECORDING.get().map(Vec::len),"tape":crate::netlab::TAPE.get(),
+                "rules":rules,"initial":initial,"duel":duel,"live_pair":matches!(script,Script::Live(_)),"human_p1":settings.human,"recorded_p1_ticks":P1_RECORDING.get().map(Vec::len),"tape":crate::netlab::TAPE.get(),
                 "delay":delay,"ticks":script.ticks(),"single_pass":!audit}),
             );
             let driver = if settings.pair.is_some() {
@@ -365,12 +394,20 @@ impl Run {
                     seed,
                     rules,
                     script.ticks(),
+                    matches!(script, Script::Live(_)),
+                    settings.human,
                     delay,
                     audit,
                     &initial,
                     crate::netlab::TAPE.get(),
                 ));
-                Driver::Live(Box::new(Pair::start(wire, seat, digest, script)?))
+                Driver::Live(Box::new(Pair::start(
+                    wire,
+                    seat,
+                    digest,
+                    script,
+                    delay as u8,
+                )?))
             } else if reference {
                 Driver::Reference
             } else {
@@ -426,10 +463,18 @@ impl Run {
         let interval_us = capture_start.duration_since(session.last).as_micros() as u64;
         session.last = capture_start;
         if session.ticks >= script.ticks() + TAIL {
+            let mut tail = Vec::new();
             let (stats, final_counts, matched) = match &mut session.driver {
                 Driver::Local(pair) => (pair.stats(), None, 0),
                 Driver::Live(pair) => {
-                    let counts = pair.finish().inspect_err(|_| {
+                    session.worlds.collect(
+                        &self.history,
+                        base,
+                        session.start.frame,
+                        pair.confirmed(),
+                        &mut tail,
+                    )?;
+                    let counts = pair.finish(tail.first().map(checksum)).inspect_err(|_| {
                         report(json!({"event":"paired_mismatch","after":pair.matched,"frame":now.frame}));
                     })?;
                     (pair.stats(), Some(counts), pair.matched)
@@ -437,7 +482,6 @@ impl Run {
                 Driver::Reference => (Stats::default(), None, 0),
             };
             let verified = final_counts.map_or(session.verified, |counts| counts[0].min(counts[1]));
-            let mut tail = Vec::new();
             if recording {
                 session
                     .worlds
@@ -475,10 +519,25 @@ impl Run {
                 end(Ok(()));
             }
         }
+        // Sample exactly once per live dispatch. Rewinds consume GGRS's
+        // corrected history and never poll the device or rerun a bot.
+        let submitted = if let Script::Live(limit) = script {
+            Some(if session.ticks >= limit {
+                0
+            } else if settings.human && seat == 0 {
+                HUMAN_INPUT.get()
+            } else {
+                bots::local_input(present, base, session.ticks, seat)?
+            })
+        } else {
+            None
+        };
         let plan = match &mut session.driver {
             Driver::Local(pair) => pair.advance(seat)?,
-            Driver::Live(pair) => pair.advance()?,
-            Driver::Reference if matches!(script, Script::Duel(_)) => {
+            Driver::Live(pair) => pair.advance(submitted)?,
+            Driver::Reference
+                if matches!(script, Script::Duel(_)) && crate::netlab::TAPE.get().is_none() =>
+            {
                 let next = match session.ticks.checked_sub(session.delay) {
                     Some(t) if t < script.ticks() => {
                         let mut words = bots::input(present, base, t)?;
@@ -612,7 +671,7 @@ impl Run {
         }));
         report(
             json!({"event":"network_tick","frame":frame,"native_frame":now.frame,"index":plan.frame,"confirmed":plan.confirmed,
-            "depths":plan.depths,"next":plan.next,"live":now.inputs,"draws":draws.wrapping_sub(session.draws),
+            "depths":plan.depths,"submitted":submitted,"next":plan.next,"live":now.inputs,"draws":draws.wrapping_sub(session.draws),
             "worlds":worlds,"interval_us":interval_us,"total_us":capture_start.elapsed().as_micros() as u64}),
         );
         Ok(())
@@ -664,10 +723,36 @@ mod tests {
         assert_eq!(parse_marker(&marker).unwrap().tape.unwrap().len(), 300);
         assert!(parse_marker(&marker.replace("255", "256")).is_none());
         assert!(parse_marker(&marker.replace("300", "301")).is_none());
-        assert!(parse_marker(&marker.replace("host", "reference")).is_none());
+        assert!(parse_marker(&marker.replace("host", "reference")).is_some());
         for ticks in [0, 299, 18001] {
             assert!(parse_marker(&reference.replace("300", &ticks.to_string())).is_none());
         }
+    }
+
+    #[test]
+    fn live_seats_require_a_pair_and_no_input_tape() {
+        let host = "offline-host-single-auto\nlive=300\npair=0,12345678123456781234567812345678";
+        let guest = host.replace("host", "guest").replace("pair=0,", "pair=42,");
+        for marker in [host, guest.as_str()] {
+            for delay in 0..=9 {
+                let text = format!("{marker}\nhuman\ndelay={delay}");
+                let config = parse_marker(&text).unwrap();
+                assert!(config.human);
+                assert_eq!(config.delay, Some(delay));
+                assert_eq!(config.script, Script::Live(300));
+            }
+            for suffix in [
+                "delay=10",
+                "delay=0\ndelay=2",
+                "tape=[]",
+                "duel=600",
+                "long",
+                "human\np1=[1]",
+            ] {
+                assert!(parse_marker(&format!("{marker}\n{suffix}")).is_none());
+            }
+        }
+        assert!(parse_marker("offline-host-auto\nlive=300").is_none());
     }
 
     #[test]

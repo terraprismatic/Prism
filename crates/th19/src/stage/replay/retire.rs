@@ -682,6 +682,8 @@ mod tests {
         for (kind, len) in [
             (Kind::Core("world_1"), 0x78),
             (Kind::Core("enemy_mesh"), 0x24),
+            (Kind::Core("reimu_bomb"), 0x12c),
+            (Kind::Core("marisa_bomb"), 0xfc),
             (Kind::Core("mesh_links"), 67),
             (Kind::Core("mesh_vertices"), 8092),
             (Kind::Core("mesh_positions"), 3468),

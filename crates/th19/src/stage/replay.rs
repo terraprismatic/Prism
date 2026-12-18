@@ -18,6 +18,7 @@ pub(crate) mod network;
 pub(super) mod pages;
 pub(crate) mod retire;
 mod sequence;
+pub(crate) mod shake;
 pub(crate) mod spawns;
 mod world;
 
@@ -98,7 +99,11 @@ fn read_schedule(
             .chain(MANAGERS.map(|(_, p, r, l, _)| (p, r, l)))
             .find(|&(p, _, _)| p == priority)
             .ok_or("unknown priority")?;
-        let callback = base + rva;
+        let callback = if priority == 22 && shake::enabled() {
+            shake::background as *const () as usize
+        } else {
+            base + rva
+        };
         let owner = u32_at(&task, 0x24);
         if u32_at(&task, 8) != callback
             || registry.size(owner) != Some(len)
@@ -405,6 +410,30 @@ fn capture_world(
     Ok(())
 }
 
+// Use the locked registry for complete allocations and the embedded
+// update-list nodes at +0x14. Unknown addresses (including image globals)
+// still use the checked process reader. No pointers are cached across ticks.
+struct CaptureReader<'a, M> {
+    memory: &'a M,
+    live: &'a Allocations,
+}
+impl<M: GameMemory> GameMemory for CaptureReader<'_, M> {
+    fn read(&self, address: usize, bytes: &mut [u8]) -> bool {
+        if bytes.len() >= 0x28
+            && let Ok(reader) = self.live.reader(address, bytes.len())
+        {
+            return reader.read(address, bytes);
+        }
+        if bytes.len() == 8
+            && let Some(entry) = address.checked_sub(0x14)
+            && let Ok(reader) = self.live.reader(entry, 0x28)
+        {
+            return reader.read(address, bytes);
+        }
+        self.memory.read(address, bytes)
+    }
+}
+
 fn read_stage(
     memory: &impl GameMemory,
     base: usize,
@@ -415,7 +444,7 @@ fn read_stage(
     scratch: &mut Vec<u8>,
 ) -> Result<Stage> {
     let mut stage = capture_stage(
-        memory,
+        &CaptureReader { memory, live },
         base,
         round,
         prior,
@@ -429,13 +458,14 @@ fn read_stage(
             }
             stage.check_region(addr, len)?;
             let mut region = old.clone();
+            let reader = live.reader(addr, len)?;
             let mut data = [0; PAGE];
             let mut changed = 0;
             let mut compare = |i: usize| -> Result<()> {
                 let page = &mut region.pages[i];
                 if !live.same_bytes(addr, len, i * PAGE, page)? {
                     let bytes = &mut data[..page.len()];
-                    if !memory.read(addr + i * PAGE, bytes) {
+                    if !reader.read(addr + i * PAGE, bytes) {
                         return Err("unreadable changed projectile page");
                     }
                     *page = pages::copy(bytes);
@@ -539,10 +569,18 @@ fn read_stage(
         .find(|t| t.priority == 34)
         .ok_or("no world task")?
         .owner;
-    capture_world(&mut stage, prior, memory, live, root, scratch)?;
+    capture_world(
+        &mut stage,
+        prior,
+        &CaptureReader { memory, live },
+        live,
+        root,
+        scratch,
+    )?;
     if crate::native::network_lab() {
         attacks::capture(&mut stage, prior, base, live)?;
         animations::capture_meshes(&mut stage, prior, base, live, scratch)?;
+        shake::capture(&mut stage, prior, memory)?;
     }
     for (&address, r) in &stage.regions {
         if matches!(
