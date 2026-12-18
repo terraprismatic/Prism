@@ -130,6 +130,8 @@ Run `./scripts/run-lab.ps1 -Loader target/lab-30/d3d9.dll -Mode cpu` with Steam 
 
 One round ended at native frame 12,895 with 13,831 recorded updates, 24 holds and 936 held updates. During holds the gameplay button words stayed constant while device buttons could change. The verifier checks that distinction and consecutive update numbers. Peak combined counts were 1,711 bullets, 146 enemies and 103 lasers at separate points. This observation log includes both input streams, RNG, positions and populations. It does not certify deterministic input playback, rollback support for these characters or performance during resimulation.
 
+To check CPU determinism, pass the archived recording as `-Mode cpu -CpuLog path/to/prism-lab.jsonl -CpuControl`. This restores the seed at selection and lets the native CPUs play up to 1,200 updates. It logs the first mismatch and counts all mismatching updates. Omit `-CpuControl` to play the recorded button pairs through Human vs Human instead. That diagnostic stops at the first difference in the recorded fields. Both modes use the game?s own simulation. Neither mode performs rollback or copies world state from a file.
+
 ### Record and replay an automated duel
 
 On clean Steam v1.10c, close the game and select 640x480 windowed mode before testing. Leave both players idle. The first command records an on-time reference. The second reads the verified button pairs, starts two games and compares their confirmed worlds against each other and the recording.

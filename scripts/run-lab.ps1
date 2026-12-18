@@ -2,6 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$Loader,
     [ValidateSet('cpu','late','stream','host','guest','pair','reference','pressure','waves','loop','sequence','order')][string]$Mode = 'late',
+    [string]$CpuLog,
+    [switch]$CpuControl,
     [string]$RoundSeed,
     [string]$Steam = "${env:ProgramFiles(x86)}\Steam",
     [string]$Game = "$Steam\steamapps\common\th19",
@@ -16,6 +18,12 @@ param(
     [switch]$Fire
 )
 $ErrorActionPreference = 'Stop'
+if ($CpuControl -and !$CpuLog) { throw '-CpuControl requires a CPU recording' }
+if ($CpuLog) {
+    if ($Mode -ne 'cpu') { throw 'Use -CpuLog with -Mode cpu' }
+    $CpuLog = (Get-Item -LiteralPath $CpuLog).FullName
+    $source = & "$PSScriptRoot\verify-cpu.ps1" -Log $CpuLog
+}
 if ($WithReference -and $Mode -ne 'pair') { throw 'Use -WithReference with -Mode pair' }
 if ($Mode -in 'cpu','pair') { $Navigate = $true }
 if ($P1Log) {
@@ -102,6 +110,10 @@ try {
     [IO.File]::Copy($lab, $plugin)
     $auto = $Navigate -and $Mode -in 'cpu','host','guest','pair','reference'
     $marker = if ($Mode -eq 'pair') { 'offline-host' } else { "offline-$Mode" }
+    if ($CpuLog) {
+        $marker = if ($CpuControl) { 'offline-control' } else { 'offline-playback' }
+        [IO.File]::Copy($CpuLog, "$mods\cpu-source.jsonl")
+    }
     if ($SinglePass) { $marker += '-single' }
     if ($auto) { $marker += '-auto' }
     if ($DuelTicks) { $marker += "`nduel=$DuelTicks" }
@@ -160,7 +172,7 @@ try {
         Write-Warning "Game still running. Leaving the lab in $Game until it closes."
     } elseif ((Get-Item -LiteralPath $mods).LinkType -or
         (Get-ChildItem -LiteralPath $mods -Force | Where-Object { $_.LinkType -or $_.PSIsContainer -or
-            $_.Name -notin 'prism-lab.jsonl','prism-guest.jsonl','prism-lab.txt','th19_prism.dll' }) -or
+            $_.Name -notin 'cpu-source.jsonl','prism-lab.jsonl','prism-guest.jsonl','prism-lab.txt','th19_prism.dll' }) -or
         ((Test-Path -LiteralPath $plugin) -and (Get-FileHash -LiteralPath $plugin).Hash -ne $pluginHash) -or
         ((Test-Path -LiteralPath $proxy) -and (Get-FileHash -LiteralPath $proxy).Hash -ne $hash)) {
         throw 'Unexpected files. Lab left in place.'
@@ -174,6 +186,15 @@ $logPath = Join-Path $archive 'modules\prism-lab.jsonl'
 Get-Content -LiteralPath $logPath -Tail 2
 if ($null -ne $process.ExitCode -and $process.ExitCode -ne 0) { throw "Lab failed with exit code $($process.ExitCode)" }
 if ($Mode -eq 'cpu') {
+    if ($CpuLog) {
+        $end = Get-Content -LiteralPath $logPath -Tail 1 | ConvertFrom-Json
+        if ($CpuControl) {
+            if ($end.event -ne 'control_complete' -or $end.different -ne 0 -or $end.updates -ne [math]::Min(1200,[int]$source.Updates)) { throw 'CPU control mismatch or incomplete trace' }
+            return
+        }
+        if ($end.event -ne 'playback_complete' -or $end.matched -ne $source.Updates) { throw 'Incomplete CPU playback' }
+        return
+    }
     & "$PSScriptRoot\verify-cpu.ps1" -Log $logPath
     return
 }

@@ -9,6 +9,7 @@ const STEAM: [u8; 28] = [
     0xbe, 0xa3, 0xb8, 0x3e, 0xbf, 0x35, 0x1f, 0x24, 0xcb, 0x66, 0xaf, 0x64,
 ];
 pub(super) static MODE: OnceLock<crate::stage::replay::Mode> = OnceLock::new();
+mod playback;
 pub(super) static CPU: AtomicBool = AtomicBool::new(false);
 static AUTO_MENU: AtomicBool = AtomicBool::new(false);
 static VERIFIED: AtomicBool = AtomicBool::new(false);
@@ -126,7 +127,15 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         }))
     };
     let selected = match marker {
-        "offline-cpu-auto" => {
+        "offline-cpu-auto" | "offline-playback-auto" | "offline-control-auto" => {
+            if marker != "offline-cpu-auto"
+                && !playback::load(
+                    &folder.join("modules/cpu-source.jsonl"),
+                    marker == "offline-control-auto",
+                )
+            {
+                return false;
+            }
             CPU.store(true, Ordering::Relaxed);
             None
         }
@@ -411,6 +420,7 @@ unsafe extern "C" fn poll_devices() -> i32 {
             menu_input(base);
         }
     }
+    playback::poll(base);
     if MODE
         .get()
         .and_then(|m| m.network())
@@ -462,10 +472,12 @@ fn menu_input(base: usize) {
     };
     let action = if CPU.load(Ordering::Relaxed) {
         report(json!({"event":"cpu_menu","state":[screen,cursor,count,mode,matchup,p1,p2]}));
+        let replay = playback::active();
         let button = match (screen, cursor) {
+            (9, 0) if replay => 1,
             (1, 0) | (9, 0..=1) | (8, 0..=2) => 32,
             (1, 1) | (9, 2) | (8, 3) => 1,
-            (11, _) if mode == 2 && matchup == 2 && count == 19 => {
+            (11, _) if mode == 2 && matchup == playback::matchup() && count == 19 => {
                 let read = |a| crate::observe::word(&LocalMemory, a);
                 let Some(app) = read(base + layout::APP_ROOT) else {
                     return;
@@ -495,13 +507,18 @@ fn menu_input(base: usize) {
                         // SAFETY: Verified Steam character selection, active session words only.
                         unsafe { ((base + offset) as *mut u32).write_volatile(value) };
                     }
+                    playback::seed(base);
                     report(json!({"event":"cpu_seed","rng":Round::rng(&LocalMemory,base)}));
                 }
                 button
             }
             _ => return,
         };
-        [button, 0, button]
+        if replay && screen == 11 && p1 == 1 && p2 == 0 {
+            [0, button, 0]
+        } else {
+            [button, 0, button]
+        }
     } else {
         match (screen, cursor, count, mode, matchup, p1, p2) {
             (1, 0, 8, ..) | (8, 0..=2, 4, 2, 0, ..) => [0x20, 0, 0x20],
@@ -622,14 +639,14 @@ fn cpu_side(base: usize, side: usize) -> Option<serde_json::Value> {
 // dedicated projectile pools or speculative replay in CPU mode.
 pub(super) fn cpu_update(base: usize) {
     static POLLS: AtomicU32 = AtomicU32::new(0);
-    static ACTIVE: AtomicU32 = AtomicU32::new(0);
+
     let read = |a| crate::observe::word(&LocalMemory, a);
     let n = POLLS.fetch_add(1, Ordering::Relaxed);
     let fail = |why: &str| -> ! {
         report(json!({"event":"cpu_error","reason":why}));
         std::process::exit(2)
     };
-    if n > 25000 || (n > 2000 && ACTIVE.load(Ordering::Relaxed) == 0) {
+    if n > 25000 || (n > 2000 && playback::UPDATES.load(Ordering::Relaxed) == 0) {
         fail("CPU timeout");
     }
     let Some(round) = read(base + layout::ROUND_ROOT).filter(|p| *p != 0) else {
@@ -638,14 +655,15 @@ pub(super) fn cpu_update(base: usize) {
     let Some(frame) = read(round as usize + layout::ROUND_FRAME).filter(|x| *x > 0) else {
         return;
     };
-    let t = ACTIVE.fetch_add(1, Ordering::Relaxed);
+    let t = playback::UPDATES.fetch_add(1, Ordering::Relaxed);
     let s = base + layout::VERSUS_GLOBALS;
     if t == 0 {
         let rules = Rules::read(&LocalMemory, base);
         let chars = [read(s + 12), read(s + 212)];
         let matchup = read(base + layout::MATCHUP);
+        playback::check_rules(rules);
         report(json!({"event":"cpu_start","rules":rules,"matchup":matchup,"chars":chars}));
-        if matchup != Some(2)
+        if matchup != Some(playback::matchup())
             || read(base + layout::MODE) != Some(2)
             || chars != [Some(6), Some(2)]
             || !rules.is_some_and(|r| r.minutes == 5 && r.difficulty == 3 && r.lives == [2, 2])
@@ -658,9 +676,9 @@ pub(super) fn cpu_update(base: usize) {
     if sides.iter().any(Option::is_none) {
         fail("unreadable CPU side");
     }
-    report(
-        json!({"event":"cpu_tick","index":t,"frame":frame,"rng":Round::rng(&LocalMemory,base),"lives":lives,"sides":sides}),
-    );
+    let row = json!({"event":"cpu_tick","index":t,"frame":frame,"rng":Round::rng(&LocalMemory,base),"lives":lives,"sides":sides});
+    report(row.clone());
+    playback::compare(t as usize, &row);
     if (frame > 420 && lives.contains(&Some(0))) || frame >= 18000 {
         report(json!({"event":"cpu_end","updates":t+1,"frame":frame,"lives":lives}));
         std::process::exit(0);
