@@ -2,7 +2,7 @@
 
 Prism is a Windows development preview. It connects two players, negotiates Versus rules and runs an input and movement test over WebRTC. **Online TH19 matches are still in development.** The launcher does not drive the game or restore live rounds.
 
-A [separate offline development module](docs/rollback.md#native-offline-replay-lab) can undo a wrong prediction and run TH19's own simulation again in a local Steam v1.10c match. Its [simulated network tests](docs/rollback.md#network-simulation-in-a-local-round) exercise both seats in separate runs with jitter, packet loss and overlapping corrections. The default test repeats each correction to check determinism. Use `-SinglePass` to measure frame pacing. The module closes the game after the test and is excluded from the preview.
+The [offline development module](docs/rollback.md#two-independent-games) can run two Steam v1.10c games side by side, synchronize their round seed, simulate delayed inputs and compare confirmed gameplay after native rollback. A third, independent game can replay the same inputs on time to check the result. The tests use scripted controls, close the games afterward and stay out of the preview package.
 
 ## Try a room
 

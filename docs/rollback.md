@@ -124,6 +124,46 @@ For these modes, `-Navigate` selects the `-auto` marker and pulses the game's ow
 
 The selected seat supplies both players' predicted inputs to the live device poll. An arriving correction rewinds to the first wrong prediction and reruns the native tasks with the updated input pair for each tick. The lab replaces every checkpoint in that interval, including any still-unconfirmed frames. A subsequent correction can rewind into that replacement history. The second pass checks each corrected stage against the first, including input clocks, enemy and effect lifetimes, combat state and RNG. The next live dispatch must advance from the adopted input state. A gap, failed capture or lost round ends the test. The verifier reconstructs the edited timeline, checks that confirmed inputs never change and independently validates the button sequence.
 
+### Two independent games
+
+Use a clean Steam v1.10c installation set to 640x480 windowed mode. Close the game first. Use the verified loader described above. Leave both windows idle during the test.
+
+```powershell
+./scripts/run-lab.ps1 -Loader C:\path\to\d3d9.dll -Mode pair -WithReference
+./scripts/run-lab.ps1 -Loader C:\path\to\d3d9.dll -Mode pair -SinglePass -Long -WithReference -RoundSeed '1912017045,1912017045,2065653140,2065653140'
+```
+
+Each game runs a separate GGRS seat with its own native checkpoints. The launcher starts the host through Steam. In pair mode only, the verified host releases its own startup mutex after confirming its identity and ownership. The guest then starts with the normal game mutex. The test changes no executable on disk. The launcher archives the temporary module, loader and logs under `target/lab-pair-*/` after both games exit.
+
+* The host chooses all four RNG words at the final P2 confirmation before stage construction. Omit `-RoundSeed` for a new seed. The guest applies the host's words locally and checks the result. At frame 420 both processes compare the seed, rules, test settings and initial world before any prediction.
+* Each seat only submits its own scripted input. A session-specific loopback connection carries serialized packets. The virtual link introduces five to eight ticks of one-way travel, reordering and packet loss at 166 ms base RTT and one tick of automatic delay. The receiver can wait four ticks to read a batch without changing delivery time. This lets the windows pace their draws independently. The verifier cross-checks each delayed counter against the sender's log and checks the final drain.
+* Each peer fingerprints only states reached after confirmed input pairs. Corrections can replace an overlapping suffix. The lab checks its confirmed prefix before dropping any checkpoint, reads the corrected suffix after adoption and compares hashes in order as both sides confirm. An unequal initial state, missing frame or different hash stops the test. Checkpoints and native addresses stay inside the process that captured them.
+* The comparison covers input words, RNG, character and card IDs, movement, lives and player states, the shared enemy order, both wave cursors, ordered enemy and projectile fields, attack timers and lists, and supported laser segments. Each side can advance its own wave cursor at a different time. The same side must agree across the games. These fields cover selected gameplay state. Renderer data, sound and unobserved game state are outside this check.
+* The default test repeats every correction and audits each checkpoint. `-SinglePass` measures pacing with one simulation pass. `-Long` extends the 300 scripted updates to 1,200. Both lengths finish with 18 neutral updates to confirm the last scripted inputs. `-WithReference` launches a third game after the pair exits. It applies the same seed and delayed controls without prediction or resimulation, then compares every finalized state from each peer.
+
+To rerun the verifier, pass the archived paths. Omit `-SinglePass` for an audit and omit `-ReferenceLog` for a pair alone.
+
+```powershell
+./scripts/verify-sync.ps1 -HostLog path/to/prism-lab.jsonl -GuestLog path/to/prism-guest.jsonl -ReferenceLog path/to/reference/prism-lab.jsonl -RequirePair -SinglePass
+```
+
+To test the verifier itself, run `./scripts/test-sync.ps1 -HostLog path/to/prism-lab.jsonl -GuestLog path/to/prism-guest.jsonl -SinglePass`. This checks a clean pair and changes one field at a time in a temporary copy of the guest log. Omit `-SinglePass` for audit logs.
+
+#### Paired results on Steam v1.10c
+
+The longer example above ran on Lunatic with Reimu and Marisa. The host and guest each drew 1,218 frames in 20.30 seconds. Their initial state at round frame 420 and all 1,212 mutually confirmed updates through frame 1632 matched each other and the on-time game. The reference also matched the guest's extra finalized state. Both seats confirmed all scripted input before the neutral tail ended.
+
+| Single-pass seat | Corrections at depths 4 / 5 / 6 / 7 | Updates replayed | Draws/s | Frame p95 | Longest frame | Frames over 20 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Host | 60 / 91 / 30 / 60 | 1,295 | 60.00 | 17.06 ms | 25.47 ms | 9 |
+| Guest | 27 / 22 / 24 / 14 | 460 | 60.00 | 16.68 ms | 23.23 ms | 3 |
+
+P2 advanced at frames 701, 1022 and 1543. P1 advanced at 711, 1052 and 1563. Both games reproduced the same 60 frames of unequal wave cursors. The shared history included 1,045 frames with bullets, 258 with active attacks and 71 with lasers. P1 took a hit at 1610 and lost a life at 1619. The host rewound across those transitions at 1611 and 1620.
+
+A separate two-pass audit of the same seed repeated all 328 corrections. The additional simulation and byte comparisons reduced throughput to 48.46 and 48.56 draws/s. The single-pass run still checked the confirmed world on both peers and against the on-time control.
+
+The attack controllers update in reverse seat order. Prism follows each side's root to priority 29 and checks the controller type and owner. It saves each child in list order. Priority 36 owns separate laser objects and mutable segments. The lab checks both allocations and their intrusive links before saving them. These tests cover the scripted matchup and supported object classes. Unknown classes, same-tick creation and destruction, and round changes can still stop the lab. Full matches, other characters, balance patches and real internet latency need separate tests.
+
 ### Frame pacing and verification
 
 The host and guest labs reserve another 1,024 free sprite slots when the session starts. They allocate the four fixed projectile managers on dedicated Windows write-watch mappings. Both the usual release and the two sized delete paths recognize these mappings. Each watch belongs to a specific checkpoint, since two branches can have different states for the same frame number. After a verified restore Prism resets the watches against the restored checkpoint. It checks every written 4 KiB page against the previous image and copies changed bytes, including partial final pages. Sprite blocks use a separate comparison against the locked animation allocation. Expired checkpoints contribute up to 16 MiB of private pages for reuse. A page still shared with a retained checkpoint cannot be overwritten.
@@ -141,7 +181,7 @@ Correction time covers the live checkpoint, packet processing, rewind, resimulat
 
 Both full audits matched every replayed update. With the additional work they averaged 51.85 and 56.62 draws/s for host and guest. Median time from capture through the first simulation pass fell from 30.28 and 30.41 ms in the earlier tests to 8.71 and 9.27 ms in these audits. The first-pass measurement excludes the second pass and adoption. Game seeds and object populations vary between launches.
 
-The other peer simulates input history only. Separate launches do not share a round seed or compare native world states. The timing trials lasted about 5.3 seconds each. Sustained play through full rounds, independent game synchronization, audio, modded builds and recovery across menus or round changes remain unverified.
+The timing table above uses one native game per run. For these single-game tests the other peer simulates input history only. To repeat a run independently, supply its reported `RoundSeed` to `-Mode guest -Navigate` or `-Mode reference -Navigate` using `-RoundSeed`. Only pair mode checks both games during play.
 
 ### Committing late inputs to a live match
 
@@ -238,7 +278,7 @@ In a Steam Lunatic stream run with P1 firing, all 36 corrections completed witho
 
 The read-only observer can sample in the middle of an update. Its captures contain process-local pointers and cannot be used as portable saves. The standalone thcrap probe measures changes around the native update call. Its allocation counters cover only the instrumented call sites on the update thread.
 
-The next steps are to reclaim discarded storage during longer sessions, handle other sprite effects and isolate audio and presentation effects. The host and guest tests retain corrected history across overlapping windows. The older pulse tests clear history after a whole window is confirmed. The network lab still needs faster checkpoint capture during catch-up. Compare independent forward and resimulated runs through hits, respawns and round changes. Verify the initial state and checksums on two separate game processes before enabling online play. Balance profiles need separate in-game tests.
+The network lab can rewind a detached constructor slot in a later correction only after excluding the entire retained history and pending releases. It requires the original pre-constructor bytes, unchanged serial, size and allocator family. It assigns the new construction a fresh serial. The same storage limit still applies. Other sprite effects, audio and presentation need further work. The host and guest tests retain corrected history across overlapping windows. The older pulse tests clear history after a whole window is confirmed. The network lab still needs faster checkpoint capture during catch-up. Compare independent forward and resimulated runs through hits, respawns and round changes. Test two separate computers and sustained rounds before enabling online play. Balance profiles need separate in-game tests.
 
 ## Rules and roster
 
