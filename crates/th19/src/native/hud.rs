@@ -40,13 +40,15 @@ const _: () = assert!(size_of::<Line>() == 0x13c);
 struct Status {
     player: usize,
     delay: u8,
+    inputs: [u32; 2],
     ticks: usize,
     peak: usize,
     previous: usize,
 }
 
 impl Status {
-    fn advance(&mut self, depth: usize) {
+    fn advance(&mut self, depth: usize, inputs: [u32; 2]) {
+        self.inputs = inputs;
         self.ticks += 1;
         self.peak = self.peak.max(depth);
         if self.ticks.is_multiple_of(60) {
@@ -78,12 +80,27 @@ impl Status {
         } else {
             self.previous
         };
+        let mut text = &mut line.message[..255];
         let _ = write!(
-            &mut line.message[..255],
+            text,
             "{cue}P{}   DELAY {}   ROLLBACK {rollback}",
-            self.player,
-            self.delay
+            self.player, self.delay
         );
+        if self.ticks > 0 {
+            // These are the masks adopted for gameplay (including prediction).
+            // Show both even when the local seat is P2 or the round is frozen.
+            for (side, input) in self.inputs.into_iter().enumerate() {
+                let _ = write!(text, "   {}:", side + 1);
+                if input == 0 {
+                    let _ = text.write_all(b"-");
+                }
+                for (bit, name) in b"SCBFUDLR".iter().enumerate() {
+                    if input & (1 << bit) != 0 {
+                        let _ = text.write_all(&[*name]);
+                    }
+                }
+            }
+        }
         line
     }
 }
@@ -100,9 +117,9 @@ pub(crate) fn start(seat: usize, delay: u8) {
     }));
 }
 
-pub(crate) fn advance(depth: usize) {
+pub(crate) fn advance(depth: usize, inputs: [u32; 2]) {
     if let Some(mut status) = STATUS.get() {
-        status.advance(depth);
+        status.advance(depth, inputs);
         STATUS.set(Some(status));
     }
 }
@@ -154,15 +171,15 @@ mod tests {
         };
         let line = |s: Status| s.line(640, 480).message;
         assert!(line(status).starts_with(b"WAIT   P2"));
-        status.advance(7);
-        assert!(line(status).starts_with(b"GO!   P2   DELAY 3   ROLLBACK 7\0"));
+        status.advance(7, [144, 9]);
+        assert!(line(status).starts_with(b"GO!   P2   DELAY 3   ROLLBACK 7   1:UR   2:SF\0"));
         for _ in 1..91 {
-            status.advance(0);
+            status.advance(0, [0; 2]);
         }
-        assert!(line(status).starts_with(b"P2   DELAY 3   ROLLBACK 7\0"));
+        assert!(line(status).starts_with(b"P2   DELAY 3   ROLLBACK 7   1:-   2:-\0"));
         for _ in 91..120 {
-            status.advance(0);
+            status.advance(0, [0; 2]);
         }
-        assert!(line(status).starts_with(b"P2   DELAY 3   ROLLBACK 0\0"));
+        assert!(line(status).starts_with(b"P2   DELAY 3   ROLLBACK 0   1:-   2:-\0"));
     }
 }

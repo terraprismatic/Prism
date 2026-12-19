@@ -93,6 +93,8 @@ The trial exchanges encrypted WebRTC descriptions through a [Magic Wormhole mail
 
 With Steam selected as the default and the game closed in windowed mode, run `prism-versus.exe --room-test "PATH_TO_STANDALONE_FOLDER"` to test stock cross-play. It pairs through the live service, launches both installations and simulates 75 ms of additional input latency each way for a short bot round. A successful result checks local gameplay and real room setup. It cannot establish connectivity across two home routers.
 
+Use `--controls-test` with the same path to exercise the two human seats. Hold a direction through GO, then focus the other game to test its P1 bindings. The verifier reports the first movement on each side. The private trial now starts at round frame 90. Offline lab recordings still start at 420. Check the exported `frame` before replaying inputs.
+
 ## Host a signaling endpoint
 
 Run `prism-room-server` behind a TLS reverse proxy and give both players the `wss://YOUR_HOST/v1/signal` URL. The server binds to `127.0.0.1:7341` by default. Set `PRISM_BIND` to select a different address.

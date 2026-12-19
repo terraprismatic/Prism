@@ -264,7 +264,8 @@ pub(crate) fn observe(
             }
             return;
         }
-        let round = round.filter(|r| r.frame >= 420);
+        let first = mode.network().map_or(420, network::Settings::first_frame);
+        let round = round.filter(|r| r.frame >= first);
         if run.network.is_some() && round.is_none() {
             end(Err("network lab left active round"));
         }

@@ -30,8 +30,12 @@ def load(path, seat):
             worlds.extend(row.get("worlds", []))
     if start is None:
         raise ValueError(f"No playable round in {path}")
+    initial = start["initial"]["players"][seat][2:4]
+    moved = next((i for i, w in enumerate(worlds, 1)
+                  if w["players"][seat][2:4] != initial), None)
     print(f"P{seat+1}   {len(inputs)} polls   {sum(d > 0 for d in depth)} corrections"
-          f"   peak rewind {max(depth, default=0)}   {len(worlds)} finalized states")
+          f"   peak rewind {max(depth, default=0)}   {len(worlds)} finalized states"
+          f"   first movement {moved or 'none'}")
     if last.get("event") != "replay_end" or last.get("result") != {"Ok": None}:
         finish = None
     return start, worlds, inputs, finish
@@ -43,6 +47,8 @@ def verify(host, guest, export):
     for field in ("rules", "delay", "ticks", "frame", "seed", "initial", "human_p1"):
         if a[field] != b[field]:
             raise ValueError(f"Different {field} at setup")
+    if a.get("equipped_cards") != b.get("equipped_cards"):
+        raise ValueError("Different equipped ability cards at setup")
     matched = min(len(left), len(right))
     complete = one and two and one["event"] == two["event"]
     if complete:
@@ -52,9 +58,12 @@ def verify(host, guest, export):
         if one["event"] == "network_complete" and matched < a["ticks"] + a["delay"]:
             raise ValueError("Incomplete input drain")
     for i in range(matched):
-        for key in left[i].keys() | right[i].keys():
-            if left[i].get(key) != right[i].get(key):
-                raise ValueError(f"Different {key} at update {i+1}")
+        if left[i] != right[i]:
+            fields = sorted(left[i].keys() | right[i].keys())
+            diff = [f"{key}   host {left[i].get(key)}   guest {right[i].get(key)}"
+                    for key in fields if left[i].get(key) != right[i].get(key)]
+            raise ValueError(f"Desync at update {i+1} (frame {left[i]['frame']})\n"
+                             + "\n".join(diff))
         if left[i]["frame"] != a["frame"] + i + 1:
             raise ValueError(f"Missing world at update {i+1}")
         j = i - a["delay"]
@@ -67,7 +76,7 @@ def verify(host, guest, export):
     if export:
         count = min(a["ticks"], max(0, matched - a["delay"]))
         with export.open("x", encoding="utf8") as file:
-            json.dump(dict(seed=a["seed"], rules=a["rules"], delay=a["delay"],
+            json.dump(dict(frame=a["frame"], seed=a["seed"], rules=a["rules"], delay=a["delay"],
                            inputs=list(zip(p1[:count], p2[:count]))), file)
     if not complete:
         raise ValueError("Only a partial trace. At least one game did not finish successfully.")

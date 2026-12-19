@@ -25,6 +25,12 @@ pub(crate) struct Settings {
 
 pub(crate) static P1_RECORDING: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 impl Settings {
+    // The stage has populated its wave table by frame 90. Waiting until
+    // the legacy lab boundary leaves both players stuck through the opening.
+    // Keep existing offline tapes aligned with their original start.
+    pub(crate) fn first_frame(self) -> u32 {
+        if self.bridge.is_some() { 90 } else { 420 }
+    }
     pub(crate) fn records_duel(self) -> bool {
         self.reference && matches!(self.script, Script::Duel(_))
     }
@@ -245,6 +251,33 @@ fn join(settings: Settings, before: [u32; 4]) -> Result<[u32; 4]> {
     Ok(seed)
 }
 
+fn write_rules(base: usize, rules: crate::versus::Rules) {
+    let words = rules.encode().expect("validated rules");
+    for (offset, value) in crate::versus::RULE_WORDS.into_iter().zip(words).skip(1) {
+        // SAFETY: Only the active v1.10c Versus block. Persisted menu
+        // settings are a separate allocation. TH19 sets the difficulty.
+        unsafe { ((base + offset) as *mut u32).write_volatile(value) };
+    }
+}
+
+pub(crate) fn trial_rules(base: usize) {
+    write_rules(base, crate::versus::Rules::default());
+}
+
+pub(crate) fn trial_cards(base: usize) {
+    if crate::versus::Rules::read(&crate::native::LocalMemory, base)
+        != Some(crate::versus::Rules::default())
+    {
+        end(Err("trial rules changed entering character selection"));
+    }
+    for side in 0..2 {
+        // SAFETY: The same active card indices read in World::read. Do
+        // not edit the saved VS profile or its card selection history.
+        let addr = base + layout::VERSUS_GLOBALS + side * 0xc8 + 0x94;
+        unsafe { (addr as *mut u32).write_volatile(0) };
+    }
+}
+
 // Called on the final scripted Human vs Human selection poll, before
 // TH19 constructs either player's stage or shuffles the wave choices.
 pub(crate) fn prepare(base: usize, settings: Settings) {
@@ -252,21 +285,13 @@ pub(crate) fn prepare(base: usize, settings: Settings) {
         return;
     }
     let memory = &crate::native::LocalMemory;
-    if settings.script.is_duel() {
+    if settings.script.is_duel() && settings.bridge.is_none() {
         let Some(mut rules) = crate::versus::Rules::read(memory, base) else {
             end(Err("missing duel rules"))
         };
-        if settings.bridge.is_some() {
-            rules = crate::versus::Rules::default();
-        }
         rules.minutes = 5;
         rules.lives = [2; 2];
-        let words = rules.encode().expect("validated rules");
-        for (offset, value) in crate::versus::RULE_WORDS.into_iter().zip(words).skip(1) {
-            // SAFETY: Only the active v1.10c Versus block at final character
-            // selection. Persisted menu settings are a separate allocation.
-            unsafe { ((base + offset) as *mut u32).write_volatile(value) };
-        }
+        write_rules(base, rules);
     }
     let Some(before) = Round::rng(memory, base) else {
         end(Err("missing initial RNG"))
@@ -307,6 +332,15 @@ thread_local! {
     static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
 }
 
+// Keep the last physical sample available for GO while the device blocks
+// themselves stay neutral until the initial state has been compared.
+pub(crate) fn sample_p1(base: usize) {
+    let Some(buttons) = word(&crate::native::LocalMemory, base + layout::P1_INPUT) else {
+        end(Err("missing P1 poll"))
+    };
+    HUMAN_INPUT.set(buttons & 255);
+}
+
 pub(crate) fn after_poll(base: usize) {
     let Some(pending) = PENDING.take() else {
         return;
@@ -322,10 +356,7 @@ pub(crate) fn after_poll(base: usize) {
         let mut bytes = [0; layout::INPUT_BLOCK_LEN];
         let memory = &crate::native::LocalMemory;
         if pending.human && id == 0 {
-            let Some(buttons) = word(memory, base + input) else {
-                end(Err("missing P1 poll"))
-            };
-            HUMAN_INPUT.set(buttons & 255);
+            sample_p1(base);
         }
         if !prior.enabled()
             || !memory.read(base + previous, &mut bytes)
@@ -352,7 +383,7 @@ pub(crate) fn after_poll(base: usize) {
 struct Connected {
     wire: Wire,
     submitted: Vec<u32>,
-    hashes: Vec<[u8; 32]>,
+    hashes: Vec<crate::bridge::WorldCheck>,
     confirmed: usize,
     matched: usize,
     wait_us: u64,
@@ -417,7 +448,7 @@ enum Driver {
     Reference,
 }
 
-fn checksum(value: &impl serde::Serialize) -> [u8; 32] {
+pub(super) fn checksum(value: &impl serde::Serialize) -> [u8; 32] {
     Sha256::digest(bincode::serialize(value).expect("fixed world fields")).into()
 }
 
@@ -485,16 +516,21 @@ impl Run {
                 return Err("wrong duel rules");
             }
             if settings.bridge.is_some()
-                && (rules != crate::versus::Rules::default() || now.frame != 420)
+                && (rules != crate::versus::Rules::default() || now.frame != settings.first_frame())
             {
                 return Err("unexpected trial settings or late start");
             }
             let initial = world::World::read(present, base)?;
+            let cards = if settings.bridge.is_some() {
+                Some(initial.starting_cards(memory, base)?)
+            } else {
+                None
+            };
             report(
                 json!({"event":"network_start","frame":now.frame,"seat":seat,"bridge":settings.bridge.is_some(),"base_rtt_ms":settings.bridge.is_none().then_some(BASE_RTT_MS),
                 "seed":START.get(),"seed_override":settings.seed.is_some() || ((settings.pair.is_some() || settings.bridge.is_some()) && seat==1),
                 "paired":settings.pair.is_some(),"pipeline":if settings.pair.is_some() {PIPELINE} else {0},"reference":reference,
-                "rules":rules,"initial":initial,"duel":duel,"live_pair":matches!(script,Script::Live(_)),"human_p1":settings.human,"recorded_p1_ticks":P1_RECORDING.get().map(Vec::len),"tape":crate::netlab::TAPE.get(),
+                "rules":rules,"equipped_cards":cards,"initial":initial,"duel":duel,"live_pair":matches!(script,Script::Live(_)),"human_p1":settings.human,"recorded_p1_ticks":P1_RECORDING.get().map(Vec::len),"tape":crate::netlab::TAPE.get(),
                 "delay":delay,"ticks":script.ticks(),"single_pass":!audit}),
             );
             let driver = if settings.pair.is_some() || settings.bridge.is_some() {
@@ -516,7 +552,7 @@ impl Run {
                     crate::netlab::TAPE.get(),
                 ));
                 if settings.bridge.is_some() {
-                    Driver::Connected(Connected::start(wire, digest)?)
+                    Driver::Connected(Connected::start(wire, checksum(&(digest, cards)))?)
                 } else {
                     Driver::Live(Box::new(Pair::start(
                         wire,
@@ -605,7 +641,7 @@ impl Run {
                         link.confirmed.min(session.ticks),
                         &mut tail,
                     )?;
-                    link.hashes.extend(tail.iter().map(checksum));
+                    link.hashes.extend(tail.iter().map(world::World::check));
                     let n = link.end(false)?;
                     if n < script.ticks() + session.delay || n > session.worlds.through {
                         return Err("incomplete trial");
@@ -798,9 +834,9 @@ impl Run {
             return Err(reason);
         }
         if let Driver::Connected(link) = &mut session.driver {
-            crate::native::hud::advance(depth);
+            crate::native::hud::advance(depth, plan.next);
             for w in &worlds {
-                link.hashes.push(checksum(w));
+                link.hashes.push(w.check());
                 if w.knockout() {
                     let matched = link.end(true)?;
                     if matched != w.index_from(session.start.frame) {

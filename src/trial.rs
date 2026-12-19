@@ -5,7 +5,7 @@ use crate::rooms::{ConnectedRoom, Role};
 use bincode::Options;
 use prism_rollback::{Rollback, Seat, Tick, recommended_delay};
 use prism_th19::{
-    bridge::{Digest, LIMIT, Request, VERSION},
+    bridge::{Digest, LIMIT, Request, VERSION, WorldCheck},
     simulation::{Timeline, from_native},
     versus::Rules,
 };
@@ -38,7 +38,7 @@ enum Note {
     Ready(Digest),
     Hashes {
         first: usize,
-        values: Vec<Digest>,
+        values: Vec<WorldCheck>,
     },
     End {
         count: usize,
@@ -166,7 +166,7 @@ impl Trial {
             return Err("Invalid round seed".into());
         }
         send(&mut stream, &seed).await?;
-        status("Seed agreed. Keep the game focused and leave controls neutral until GO.".into());
+        status("Seed agreed. Focus TH19. Held controls start on GO.".into());
         let socket = room
             .take_game_socket()
             .ok_or("Missing WebRTC input channel")?;
@@ -178,7 +178,7 @@ impl Trial {
             self.delay,
             InputSocket {
                 socket,
-                simulate: !self.human,
+                simulate: self.ticks == 300,
                 pending: VecDeque::new(),
             },
         )?;
@@ -190,7 +190,7 @@ impl Trial {
             };
             if !matches!(exchange(room, Note::Ready(digest)).await?, Note::Ready(peer) if peer==digest)
             {
-                return Err("Initial worlds, characters or settings differ".into());
+                return Err("Initial worlds, characters, equipped cards or settings differ".into());
             }
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(digest)
         };
@@ -240,7 +240,8 @@ impl Trial {
             };
             if !hashes.is_empty() {
                 let first = ledger.count[0];
-                ledger.append(0, first, &hashes, self.ticks + 18)?;
+                // Send our side even when the peer's matching batch arrived first.
+                let comparison = ledger.append(0, first, &hashes, self.ticks + 18);
                 timeout(
                     Duration::from_secs(3),
                     room.send_trial(&Note::Hashes {
@@ -249,6 +250,7 @@ impl Trial {
                     }),
                 )
                 .await??;
+                comparison?;
             }
             while let Ok(bytes) = room.trial_messages().try_recv() {
                 ledger.receive(&bytes, self.ticks + 18)?;
@@ -363,13 +365,19 @@ impl ggrs::NonBlockingSocket<usize> for InputSocket {
 
 #[derive(Default)]
 struct Ledger {
-    pending: [VecDeque<Digest>; 2],
+    pending: [VecDeque<WorldCheck>; 2],
     count: [usize; 2],
     matched: usize,
     end: Option<bool>,
 }
 impl Ledger {
-    fn append(&mut self, side: usize, first: usize, values: &[Digest], limit: usize) -> Result<()> {
+    fn append(
+        &mut self,
+        side: usize,
+        first: usize,
+        values: &[WorldCheck],
+        limit: usize,
+    ) -> Result<()> {
         if first != self.count[side]
             || values.is_empty()
             || values.len() > 10
@@ -381,8 +389,15 @@ impl Ledger {
         self.count[side] += values.len();
         self.pending[side].extend(values);
         while !self.pending[0].is_empty() && !self.pending[1].is_empty() {
-            if self.pending[0].pop_front() != self.pending[1].pop_front() {
-                return Err(format!("Native desync at update {}", self.matched + 1).into());
+            let local = self.pending[0].pop_front().unwrap();
+            let peer = self.pending[1].pop_front().unwrap();
+            if local != peer {
+                return Err(format!(
+                    "Native desync at update {} ({})",
+                    self.matched + 1,
+                    local.differences(&peer)
+                )
+                .into());
             }
             self.matched += 1;
         }
@@ -457,17 +472,45 @@ async fn send(stream: &mut TcpStream, value: &impl Serialize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample(n: u8) -> WorldCheck {
+        WorldCheck {
+            digest: [n; 32],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn mismatch_reports_local_and_remote_controls_rng_and_changed_groups() {
+        let mut ledger = Ledger::default();
+        let mut guest = sample(2);
+        guest.inputs = [0, 9];
+        guest.rng = [1, 1, 2, 2];
+        guest.tags[2] = 1;
+        ledger.append(1, 0, &[sample(0), guest], 10).unwrap();
+        let err = ledger
+            .append(0, 0, &[sample(0), sample(1)], 10)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(ledger.matched, 1);
+        assert!(
+            err.contains(
+                "update 2 (inputs [0, 0] vs [0, 9], RNG [0, 0, 0, 0] vs [1, 1, 2, 2], P2)"
+            )
+        );
+    }
+
     #[test]
     fn hashes_may_arrive_in_different_batches_but_must_cover_the_same_prefix() {
         let mut check = Ledger::default();
-        check.append(1, 0, &[[1; 32], [2; 32]], 10).unwrap();
-        assert!(check.append(1, 1, &[[2; 32]], 10).is_err());
-        check.append(0, 0, &[[1; 32]], 10).unwrap();
+        check.append(1, 0, &[sample(1), sample(2)], 10).unwrap();
+        assert!(check.append(1, 1, &[sample(2)], 10).is_err());
+        check.append(0, 0, &[sample(1)], 10).unwrap();
         assert_eq!(check.matched, 1);
         assert!(check.finish(true, 1).is_err());
         assert!(
             check
-                .append(0, 1, &[[3; 32]], 10)
+                .append(0, 1, &[sample(3)], 10)
                 .unwrap_err()
                 .to_string()
                 .contains("update 2")
@@ -476,11 +519,11 @@ mod tests {
     #[test]
     fn cannot_finish_early_or_skip_hashes_at_knockout() {
         let mut check = Ledger::default();
-        check.append(1, 0, &[[1; 32], [2; 32]], 10).unwrap();
-        check.append(0, 0, &[[1; 32]], 10).unwrap();
+        check.append(1, 0, &[sample(1), sample(2)], 10).unwrap();
+        check.append(0, 0, &[sample(1)], 10).unwrap();
         check.end = Some(true);
         assert!(check.finish(true, 1).is_err());
-        check.append(0, 1, &[[2; 32]], 10).unwrap();
+        check.append(0, 1, &[sample(2)], 10).unwrap();
         assert_eq!(check.finish(true, 100).unwrap(), 2);
         check.end = Some(false);
         assert!(check.finish(false, 3).is_err());
@@ -577,7 +620,11 @@ mod integration {
                     [input(checked - 1, 0), input(checked - 1, 1)]
                 };
                 assert_eq!(history[checked], want);
-                hashes.push([checked as u8; 32]);
+                hashes.push(WorldCheck {
+                    digest: [checked as u8; 32],
+                    inputs: want,
+                    ..Default::default()
+                });
                 checked += 1;
             }
             sleep(Duration::from_millis(13)).await;

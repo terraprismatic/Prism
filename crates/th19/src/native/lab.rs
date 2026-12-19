@@ -18,6 +18,49 @@ pub(super) static CPU: AtomicBool = AtomicBool::new(false);
 static AUTO_MENU: AtomicBool = AtomicBool::new(false);
 static VERIFIED: AtomicBool = AtomicBool::new(false);
 
+// 0x1567f8 copies the player's saved versus settings over the active
+// block. The first character cursor is initialized immediately afterwards,
+// before 0x156f32 builds the selectors from the active card rule.
+const TRIAL_CHARACTER: layout::CallSite = layout::CallSite {
+    name: "trial_character_cursor",
+    rva: 0x1568ae,
+    instruction: [0xe8, 0xbd, 0x3d, 0xeb, 0xff],
+    target: 0xa670,
+    target_prefix: &[0x55, 0x8b, 0xec, 0x53, 0x57],
+};
+const TRIAL_CARD: layout::CallSite = layout::CallSite {
+    name: "trial_card_cursor",
+    rva: 0xe3c68,
+    instruction: [0xe8, 0x03, 0x6a, 0xf2, 0xff],
+    ..TRIAL_CHARACTER
+};
+type SelectCursor = unsafe extern "thiscall" fn(usize, u32) -> u32;
+
+fn trial_selection(base: usize) -> bool {
+    AUTO_MENU.load(Ordering::Relaxed)
+        && crate::observe::word(&LocalMemory, base + layout::MODE) == Some(2)
+        && crate::observe::word(&LocalMemory, base + layout::MATCHUP) == Some(0)
+}
+
+unsafe extern "thiscall" fn trial_character(cursor: usize, index: u32) -> u32 {
+    let base = lab_base();
+    if trial_selection(base) {
+        crate::stage::replay::network::trial_rules(base);
+    }
+    // SAFETY: Forward the original cursor and index to the checked thiscall.
+    unsafe {
+        std::mem::transmute::<usize, SelectCursor>(base + TRIAL_CHARACTER.target)(cursor, index)
+    }
+}
+
+unsafe extern "thiscall" fn trial_card(cursor: usize, saved: u32) -> u32 {
+    let base = lab_base();
+    // TH19 retains a cursor independently of the active card word.
+    let index = if trial_selection(base) { 0 } else { saved };
+    // SAFETY: Same verified cursor routine at the card initialization call.
+    unsafe { std::mem::transmute::<usize, SelectCursor>(base + TRIAL_CARD.target)(cursor, index) }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn CheckVersion(hash: *const u8, len: usize) -> bool {
     let ok = len == STEAM.len() && !hash.is_null() && {
@@ -212,6 +255,8 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
     ];
     if config.bridge.is_some() {
         sites.push((hud::TEXT_PASS, hud::draw as *const ()));
+        sites.push((TRIAL_CHARACTER, trial_character as *const ()));
+        sites.push((TRIAL_CARD, trial_card as *const ()));
     }
     if selected.is_some_and(|m| m.network().is_some()) {
         use crate::stage::replay::shake;
@@ -408,10 +453,10 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
             }
         }
     }
-    // The two-window WebRTC smoke test is the only bridge mode using
-    // local bots. Human peers always keep the normal Steam mutex.
+    // Only the short two-window tests (including the device poll test)
+    // need the second game on this PC. Keep the mutex for private rooms.
     if config.bridge.is_some()
-        && !config.human
+        && matches!(config.script, crate::netlab::Script::Live(300))
         && marker.starts_with("offline-host")
         && !allow_second_window(native.base)
     {
@@ -493,12 +538,12 @@ unsafe extern "C" fn poll_devices() -> i32 {
         }
     }
     playback::poll(base);
-    if MODE
-        .get()
-        .and_then(|m| m.network())
-        .is_some_and(|s| s.human)
-        && Round::human_versus(&LocalMemory, base).is_some_and(|r| r.frame < 420)
+    if let Some(settings) = MODE.get().and_then(|m| m.network()).filter(|s| s.human)
+        && Round::human_versus(&LocalMemory, base).is_some_and(|r| r.frame < settings.first_frame())
     {
+        if settings.bridge.is_some() {
+            crate::stage::replay::network::sample_p1(base);
+        }
         // Match the neutral preroll of the two replay processes even
         // when P1 starts firing as soon as the stage appears.
         for (input, previous) in [
@@ -601,10 +646,13 @@ fn menu_input(base: usize) {
             _ => return,
         }
     };
-    if action == [0, 1, 0]
-        && let Some(settings) = MODE.get().and_then(|m| m.network())
-    {
-        crate::stage::replay::network::prepare(base, settings);
+    if let Some(settings) = MODE.get().and_then(|m| m.network()) {
+        if settings.bridge.is_some() && screen == 11 {
+            crate::stage::replay::network::trial_cards(base);
+        }
+        if action == [0, 1, 0] {
+            crate::stage::replay::network::prepare(base, settings);
+        }
     }
     for (side, mask) in action.into_iter().enumerate() {
         if mask == 0 {

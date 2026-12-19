@@ -263,7 +263,7 @@ enum Mode {
     Host(Option<u8>),
     Join(String),
     Local,
-    RoomTest(PathBuf),
+    RoomTest { path: PathBuf, controls: bool },
 }
 
 enum Event {
@@ -333,7 +333,8 @@ impl Session {
         mode: Mode,
         mut cancel: oneshot::Receiver<()>,
     ) -> Result<usize> {
-        let test = matches!(mode, Mode::Local | Mode::RoomTest(_));
+        let test = matches!(mode, Mode::Local | Mode::RoomTest { .. });
+        let controls = matches!(mode, Mode::RoomTest { controls: true, .. });
         let setup = Setup::read(&game, test)?;
         self.status(format!(
             "{}   {}",
@@ -358,14 +359,17 @@ impl Session {
                 let (a, b) = local_rooms(&setup.manifest).await?;
                 (a, Some(b))
             }
-            Mode::RoomTest(path) => {
+            Mode::RoomTest { path, .. } => {
                 // Exercise the actual internet service and independent installs.
                 // Only pass the code across. The rest goes over the real link.
                 let guest = Setup::read(&path, true)?;
                 if guest.game == setup.game {
                     return Err("Choose two different installations".into());
                 }
-                self.status(format!("Testing against {}", guest.manifest.build_label()));
+                self.status(format!(
+                    "Testing against {} with 75 ms extra delay each way",
+                    guest.manifest.build_label()
+                ));
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                 let host = pairing::connect(
                     &setup.manifest,
@@ -415,8 +419,8 @@ impl Session {
         let result: Result<usize> = async {
             let (trial, guest) = if let Some(b) = &mut second {
                 let (host, guest) = tokio::try_join!(
-                    Trial::prepare(&mut room, Role::Host, setup.digest(), delay, 300, false),
-                    Trial::prepare(b, Role::Guest, other.as_ref().unwrap_or(&setup).digest(), None, 300, false)
+                    Trial::prepare(&mut room, Role::Host, setup.digest(), delay, 300, controls),
+                    Trial::prepare(b, Role::Guest, other.as_ref().unwrap_or(&setup).digest(), None, 300, controls)
                 )?;
                 (host, Some(guest))
             } else {
@@ -488,8 +492,11 @@ pub async fn run() -> Result<()> {
     };
     let mode = if arg == "--local-test" {
         Mode::Local
-    } else if arg == "--room-test" {
-        Mode::RoomTest(args.next().ok_or("Provide the guest game folder")?.into())
+    } else if arg == "--room-test" || arg == "--controls-test" {
+        Mode::RoomTest {
+            path: args.next().ok_or("Provide the guest game folder")?.into(),
+            controls: arg == "--controls-test",
+        }
     } else {
         return Err("Unknown trial option".into());
     };

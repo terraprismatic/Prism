@@ -4,9 +4,45 @@ use crate::simulation::Timeline;
 use prism_rollback::MAX_PREDICTION;
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const LIMIT: usize = 16 * 1024;
 pub type Digest = [u8; 32];
+
+/// The full digest remains authoritative. Short tags only help identify
+/// the first differing component when we have just one player's logs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WorldCheck {
+    pub digest: Digest,
+    pub inputs: [u32; 2],
+    pub rng: [u32; 4],
+    pub tags: [u32; 9],
+}
+
+impl WorldCheck {
+    pub fn differences(&self, peer: &Self) -> String {
+        let mut fields = Vec::new();
+        if self.inputs != peer.inputs {
+            fields.push(format!("inputs {:?} vs {:?}", self.inputs, peer.inputs));
+        }
+        if self.rng != peer.rng {
+            fields.push(format!("RNG {:?} vs {:?}", self.rng, peer.rng));
+        }
+        for (i, label) in [
+            "clock", "P1", "P2", "combat", "waves", "enemies", "bullets", "attacks", "lasers",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if self.tags[i] != peer.tags[i] {
+                fields.push(label.into());
+            }
+        }
+        if fields.is_empty() {
+            return "world digest".into();
+        }
+        fields.join(", ")
+    }
+}
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Request {
@@ -15,11 +51,11 @@ pub enum Request {
     Frame {
         frame: usize,
         input: u8,
-        hashes: Vec<Digest>,
+        hashes: Vec<WorldCheck>,
     },
     End {
         knockout: bool,
-        hashes: Vec<Digest>,
+        hashes: Vec<WorldCheck>,
     },
 }
 

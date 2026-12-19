@@ -5,17 +5,25 @@
    If needed, choose Game folder once.
 2. Host clicks Host room, then Copy code. Send the code privately.
 3. Guest pastes it and clicks Join room. Both games start automatically.
-   Wait for GO! in the bottom left. Both players use their P1 controls.
+   Focus TH19. Both players use their P1 controls. You can hold a
+   direction during WAIT. Prism starts applying inputs at GO!
 
 Host plays Reimu. Guest plays Marisa. One Lunatic round, 300 seconds,
-two lives. TH19 closes after the test. For a rematch, make a new room.
+two lives. Both sides use the All card rule with the first card selected.
+Your saved rules stay unchanged. TH19 closes after the test. For a rematch, make a new room.
 
-If it fails, click Open logs. Keep that folder from both PCs.
+If it stops early, click Open logs. Keep that folder from both PCs.
+The host log is prism-lab.jsonl and the guest log is prism-guest.jsonl.
+On a desync, Prism closes TH19 and lists the first mismatched update
+and affected parts of the game in session.txt.
 
 ## More details
 
 - Keep TH19 focused and let Prism navigate. The in-game display shows
   your side, input delay and peak rollback depth over 60 updates.
+  The 1 and 2 indicators show the inputs used by the simulation,
+  including predictions. U/D/L/R mean direction, S shot, C charge,
+  B bomb and F focus. A dash means neutral.
   Auto delay is the default. The host can pick 0 to 9 frames.
 - Display opens the game's settings. Turn off "Ask each startup time"
   and use frame skip 0. Both players can choose different display modes.
@@ -44,6 +52,11 @@ If it fails, click Open logs. Keep that folder from both PCs.
   Use windowed or borderless mode so both games can render on one PC.
   Set PRISM_TH19 to your standalone folder if Steam is also installed.
   This uses automated inputs and 75 ms extra one-way input latency.
+- With two separate installs, use
+  prism-versus.exe --controls-test "path to second game folder"
+  to test real P1 controls with the same simulated latency. Both windows
+  launch on this PC. Focus the game you want to control and move at GO!
+  This test runs for five seconds of input and uses the room service.
 
 ## Included loader
 

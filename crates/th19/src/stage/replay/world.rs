@@ -209,6 +209,65 @@ fn laser_hash(stage: &Stage, base: usize, root: usize) -> Result<(usize, String)
 }
 
 impl World {
+    // On v1.10c the firing loop at 0x14e808 walks a separate list, even
+    // when both player selection words at +0x94 are zero. Compare the
+    // equipped classes, independent of process addresses, before GO.
+    pub(super) fn starting_cards(&self, memory: &impl GameMemory, base: usize) -> Result<[u32; 2]> {
+        if self.players.iter().any(|player| player[1] != 0) {
+            return Err("unexpected starting card index");
+        }
+        Self::equipped_cards(memory, base)
+    }
+
+    fn equipped_cards(memory: &impl GameMemory, base: usize) -> Result<[u32; 2]> {
+        let mut cards = [0; 2];
+        let read = |ptr: usize, offset: usize| {
+            ptr.checked_add(offset)
+                .and_then(|a| word(memory, a))
+                .map(|w| w as usize)
+                .ok_or("missing ability card data")
+        };
+        for (side, class) in cards.iter_mut().enumerate() {
+            let root = base + ROOT + side * STRIDE;
+            let manager = read(root, 0x20)?;
+            let node = read(manager, 0x20)?;
+            if node == 0 || read(node, 4)? != 0 {
+                return Err("unexpected starting ability cards");
+            }
+            let card = read(node, 0)?;
+            if read(card, 0x5c)? != root {
+                return Err("incorrect ability card owner");
+            }
+            *class = read(card, 0)?
+                .checked_sub(base)
+                .filter(|rva| *rva < 0x1c0000)
+                .ok_or("unsupported ability card type")? as u32;
+        }
+        Ok(cards)
+    }
+
+    pub(super) fn check(&self) -> crate::bridge::WorldCheck {
+        fn tag(value: &impl serde::Serialize) -> u32 {
+            u32::from_le_bytes(network::checksum(value)[..4].try_into().unwrap())
+        }
+        crate::bridge::WorldCheck {
+            digest: network::checksum(self),
+            inputs: self.inputs,
+            rng: self.rng,
+            tags: [
+                tag(&(self.frame, self.native_frame)),
+                tag(&self.players[0]),
+                tag(&self.players[1]),
+                tag(&self.combat),
+                tag(&(&self.wave, &self.table)),
+                tag(&(self.enemies, &self.actors)),
+                tag(&(self.bullets, &self.shots)),
+                tag(&(self.attacks, &self.attack_state)),
+                tag(&(self.lasers, &self.laser_state)),
+            ],
+        }
+    }
+
     pub(super) fn knockout(&self) -> bool {
         (0..2).any(|s| self.combat.lives[s] == 0 && self.combat.state[s] == 2)
     }
@@ -335,6 +394,46 @@ mod tests {
 
     fn put(bytes: &mut [u8], offset: usize, value: usize) {
         bytes[offset..offset + 4].copy_from_slice(&(value as u32).to_le_bytes());
+    }
+
+    #[test]
+    fn same_card_index_can_equip_different_firing_classes() {
+        let observe = |base: usize, second: usize, next: usize, wrong_owner: bool| {
+            let mut stage = empty();
+            for side in 0..2 {
+                let root = base + ROOT + side * STRIDE;
+                let manager = base + 0x300000 + side * 0x1000;
+                let node = manager + 0x200;
+                let card = manager + 0x400;
+                let mut image = [0; 0x460];
+                put(&mut image, 0x20, node);
+                put(&mut image, 0x200, card);
+                put(&mut image, 0x204, next);
+                put(
+                    &mut image,
+                    0x400,
+                    base + if side == 0 { 0x1a823c } else { second },
+                );
+                put(&mut image, 0x45c, root + usize::from(wrong_owner));
+                stage
+                    .insert(
+                        None,
+                        root + 0x20,
+                        Kind::Core("root"),
+                        &(manager as u32).to_le_bytes(),
+                    )
+                    .unwrap();
+                stage
+                    .insert(None, manager, Kind::Manager(side, 26), &image)
+                    .unwrap();
+            }
+            World::equipped_cards(&stage, base)
+        };
+        let left = observe(0x400000, 0x1a823c, 0, false).unwrap();
+        assert_eq!(left, observe(0x600000, 0x1a823c, 0, false).unwrap());
+        assert_ne!(left, observe(0x400000, 0x1a811c, 0, false).unwrap());
+        assert!(observe(0x400000, 0x1a823c, 1, false).is_err());
+        assert!(observe(0x400000, 0x1a823c, 0, true).is_err());
     }
 
     #[test]
