@@ -87,6 +87,11 @@ pub(crate) fn draw_count() -> u32 {
 // to its image. No stack data or process-specific addresses enter the log.
 #[cfg(feature = "offline-lab")]
 pub(crate) fn spawn_trace() -> Vec<String> {
+    game_callers().map(|rva| format!("{rva:x}")).collect()
+}
+
+#[cfg(feature = "offline-lab")]
+fn game_callers() -> impl Iterator<Item = usize> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn RtlCaptureStackBackTrace(
@@ -96,9 +101,7 @@ pub(crate) fn spawn_trace() -> Vec<String> {
             hash: *mut u32,
         ) -> u16;
     }
-    let Some(native) = CALLS.get() else {
-        return Vec::new();
-    };
+    let native = CALLS.get();
     let mut frames = [0; 24];
     // SAFETY: The buffer holds exactly the requested number of pointers.
     let count = unsafe {
@@ -110,12 +113,10 @@ pub(crate) fn spawn_trace() -> Vec<String> {
         )
     };
     frames
-        .iter()
+        .into_iter()
         .take(count as usize)
-        .filter_map(|address| address.checked_sub(native.base))
+        .filter_map(move |address| address.checked_sub(native?.base))
         .filter(|rva| (0x1000..0x180000).contains(rva))
-        .map(|rva| format!("{rva:x}"))
-        .collect()
 }
 static SAMPLES: AtomicU32 = AtomicU32::new(0);
 static TRACKED: OnceLock<Mutex<Allocations>> = OnceLock::new();

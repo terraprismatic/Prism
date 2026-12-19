@@ -1,49 +1,68 @@
 """Compare archived private WebRTC trial logs, including interrupted rounds."""
 import argparse
 import json
+from itertools import zip_longest
 from pathlib import Path
 
 
-def load(path, seat):
-    worlds, inputs = [], []
-    start = finish = last = None
-    depth = []
+def rounds(path, seat):
+    start = reset = last = None
     with path.open(encoding="utf8") as handle:
         for line in handle:
             if not line.endswith("\n"):
-                break  # allow a torn final write after a crash
+                break
             row = json.loads(line)
             last = row
             event = row["event"]
-            if event == "network_start":
+            if event == "round_reset":
+                if start or reset or row["frame"] != 1:
+                    raise ValueError(f"Invalid transition in {path}")
+                reset = row
+            elif event == "network_start":
                 if start or row["seat"] != seat or row.get("bridge") is not True:
                     raise ValueError(f"Wrong trial or side in {path}")
+                if row.get("round", 1) > 1 and not reset:
+                    raise ValueError(f"Missing reset in {path}")
+                if reset and any(reset[k] != row[k] for k in ("round", "score", "seed")):
+                    raise ValueError(f"Round setup changed after reset in {path}")
+                reset = None
                 start = row
-            elif event == "network_tick":
+                worlds, inputs, depth = [], [], []
+            elif event in ("network_tick", "network_complete", "confirmed_knockout"):
+                if not start:
+                    raise ValueError(f"Missing round start in {path}")
+                worlds.extend(row["worlds"])
+                if event != "network_tick":
+                    yield summary(seat, start, worlds, inputs, depth, row)
+                    start = None
+                    continue
                 word = row["submitted"]
                 if row["index"] != len(inputs) or type(word) is not int or not 0 <= word <= 255:
                     raise ValueError(f"Bad local input at update {len(inputs)}")
                 inputs.append(word)
                 depth.append(row["depths"][seat])
-            elif event in ("network_complete", "confirmed_knockout"):
-                finish = row
-            worlds.extend(row.get("worlds", []))
-    if start is None:
-        raise ValueError(f"No playable round in {path}")
+    if start:
+        yield summary(seat, start, worlds, inputs, depth, None)
+    if reset or not last or last["event"] != "replay_end" or last["result"] != {"Ok": None}:
+        raise ValueError(f"Game did not finish successfully in {path}")
+
+
+def summary(seat, start, worlds, inputs, depth, finish):
     initial = start["initial"]["players"][seat][2:4]
     moved = next((i for i, w in enumerate(worlds, 1)
                   if w["players"][seat][2:4] != initial), None)
     print(f"P{seat+1}   {len(inputs)} polls   {sum(d > 0 for d in depth)} corrections"
           f"   peak rewind {max(depth, default=0)}   {len(worlds)} finalized states"
           f"   first movement {moved or 'none'}")
-    if last.get("event") != "replay_end" or last.get("result") != {"Ok": None}:
-        finish = None
     return start, worlds, inputs, finish
 
 
-def verify(host, guest, export):
-    a, left, p1, one = load(host, 0)
-    b, right, p2, two = load(guest, 1)
+def verify_round(host, guest, score):
+    a, left, p1, one = host
+    b, right, p2, two = guest
+    for start in (a, b):
+        if start.get("round", 1) != sum(score) + 1 or start.get("score", [0, 0]) != score:
+            raise ValueError("Round number or score mismatch")
     for field in ("rules", "delay", "ticks", "frame", "seed", "initial", "human_p1"):
         if a[field] != b[field]:
             raise ValueError(f"Different {field} at setup")
@@ -73,13 +92,42 @@ def verify(host, guest, export):
         if left[i]["inputs"] != expected:
             raise ValueError(f"Incorrect confirmed controls at update {i+1}")
     print(f"{matched} shared states and delayed input pairs agree")
+    count = min(a["ticks"], max(0, matched - a["delay"]))
+    trace = dict(frame=a["frame"], seed=a["seed"], rules=a["rules"], delay=a["delay"],
+                 inputs=list(zip(p1[:count], p2[:count])))
+    if complete and one["event"] == "confirmed_knockout" and "round" in a:
+        combat = left[matched - 1]["combat"]
+        losers = [i for i in range(2) if combat["lives"][i] == 0 and combat["state"][i] == 2]
+        if len(losers) != 1 or combat["lives"][1-losers[0]] <= 0:
+            raise ValueError("Missing decisive knockout")
+        winner = 1 - losers[0]
+        score[winner] += 1
+        for result in (one, two):
+            if result["winner"] != winner or result["score"] != score or result["round"] != sum(score):
+                raise ValueError("Incorrect result at knockout")
+        print(f"Round {sum(score)}   P{winner+1} wins   {score[0]}-{score[1]}")
+        trace.update(winner=winner, score=score.copy())
+    return trace, complete
+
+
+def verify(host, guest, export):
+    score, traces = [0, 0], []
+    finished = False
+    for a, b in zip_longest(rounds(host, 0), rounds(guest, 1)):
+        if not a or not b or finished:
+            raise ValueError("Unexpected or missing round")
+        trace, complete = verify_round(a, b, score)
+        traces.append(trace)
+        if not complete:
+            break
+        finished = "winner" not in trace or max(score) == trace["rules"]["wins"]
+    if not traces:
+        raise ValueError("No playable round")
     if export:
-        count = min(a["ticks"], max(0, matched - a["delay"]))
         with export.open("x", encoding="utf8") as file:
-            json.dump(dict(frame=a["frame"], seed=a["seed"], rules=a["rules"], delay=a["delay"],
-                           inputs=list(zip(p1[:count], p2[:count]))), file)
-    if not complete:
-        raise ValueError("Only a partial trace. At least one game did not finish successfully.")
+            json.dump(traces[0] if len(traces) == 1 else dict(rounds=traces), file)
+    if not finished:
+        raise ValueError("Only a partial match. At least one game did not finish successfully.")
 
 
 if __name__ == "__main__":

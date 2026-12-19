@@ -8,8 +8,9 @@
    Focus TH19. Both players use their P1 controls. You can hold a
    direction during WAIT. Prism starts applying inputs at GO!
 
-Host plays Reimu. Guest plays Marisa. One Lunatic round, 300 seconds,
-two lives. Both sides use the All card rule with the first card selected.
+Host plays Reimu. Guest plays Marisa. First to win two rounds on Lunatic,
+with 300 seconds and two lives per round. Both sides use the All card
+rule with the first card selected.
 Your saved rules stay unchanged. TH19 closes after the test. For a rematch, make a new room.
 
 If it stops early, click Open logs. Keep that folder from both PCs.
@@ -31,9 +32,12 @@ and affected parts of the game in session.txt.
   Use a clean game without Junowen, thcrap or the balance patch.
   Prism temporarily installs the loader and adapter and removes them
   after TH19 closes. Leave Prism running through cleanup.
-- This trial stops at a confirmed knockout or after 18,000 input updates
-  plus a confirmation period. Cut-ins count. A crash, disconnect or
-  desync can also end play early. Look for a verified count in Prism.
+- After a knockout, both games verify the score and start the next round
+  in the same room. Leave TH19 focused through the transition. The trial
+  supports knockout wins. A simultaneous knockout, timeout, disconnect
+  or unverified game state may stop the match early. Look for a verified
+  count in Prism. A watchdog limits each round to 36,000 updates,
+  including cut-ins.
 - The code expires in 15 minutes. Share it only with your opponent.
   Prism uses the public Magic Wormhole mailbox service for encrypted
   connection setup, Google STUN for address discovery and direct WebRTC
@@ -52,6 +56,8 @@ and affected parts of the game in session.txt.
   Use windowed or borderless mode so both games can render on one PC.
   Set PRISM_TH19 to your standalone folder if Steam is also installed.
   This uses automated inputs and 75 ms extra one-way input latency.
+  For a longer test, use prism-versus.exe --match-test. The automated
+  players take turns leaving one side idle to exercise round changes.
 - With two separate installs, use
   prism-versus.exe --controls-test "path to second game folder"
   to test real P1 controls with the same simulated latency. Both windows

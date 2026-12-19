@@ -4,7 +4,31 @@ use crate::simulation::Timeline;
 use prism_rollback::MAX_PREDICTION;
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
+pub const TEST_TICKS: usize = 300;
+// TH19's countdown stops for cut-ins. This is a watchdog, not the timer.
+pub const ROUND_LIMIT: usize = 36_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Score(pub [u8; 2]);
+
+impl Score {
+    pub fn round(self) -> u8 {
+        1 + self.0[0] + self.0[1]
+    }
+
+    pub fn complete(self) -> bool {
+        self.0.contains(&crate::versus::Rules::default().wins)
+    }
+
+    pub fn award(&mut self, winner: u8) -> Result<(), &'static str> {
+        if winner > 1 || self.complete() {
+            return Err("invalid match result");
+        }
+        self.0[winner as usize] += 1;
+        Ok(())
+    }
+}
 pub const LIMIT: usize = 16 * 1024;
 pub type Digest = [u8; 32];
 
@@ -54,7 +78,7 @@ pub enum Request {
         hashes: Vec<WorldCheck>,
     },
     End {
-        knockout: bool,
+        winner: Option<u8>,
         hashes: Vec<WorldCheck>,
     },
 }
@@ -133,6 +157,23 @@ impl Decision {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_decisive_results_advance_the_match() {
+        for winners in [&[0, 0][..], &[1, 1], &[0, 1, 0], &[1, 0, 1]] {
+            let mut score = Score::default();
+            assert!(score.award(2).is_err());
+            for (round, &side) in winners.iter().enumerate() {
+                assert_eq!(usize::from(score.round()), round + 1);
+                assert!(!score.complete());
+                score.award(side).unwrap();
+            }
+            assert!(score.complete());
+            let result = score;
+            assert!(score.award(0).is_err());
+            assert_eq!(score, result);
+        }
+    }
+
     #[test]
     fn launcher_cannot_revise_confirmed_or_local_commands() {
         let mut d = Decision {

@@ -9,7 +9,7 @@ use prism_netplay::{
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
@@ -216,12 +216,6 @@ impl Setup {
                 let out = logs.join(source.file_name().unwrap());
                 fs::copy(&source, &out)?;
                 fs::remove_file(source)?;
-                if let Ok(text) = fs::read_to_string(out)
-                    && let Some(line) = text.lines().last()
-                    && let Ok(row) = serde_json::from_str::<serde_json::Value>(line)
-                {
-                    println!("Game log ends with {} {}", row["event"], row["result"]);
-                }
             }
         }
         for name in [PROXY, MODULE, MARKER] {
@@ -230,6 +224,34 @@ impl Setup {
         fs::remove_dir(self.game.join("modules"))?;
         Ok(())
     }
+}
+
+// The adapter logs the reason just before closing its loopback stream.
+// Read only the tail, even for a full three-round recording.
+fn game_failure(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let offset = file.metadata().ok()?.len().saturating_sub(8192);
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).ok()?;
+    let mut lines = tail
+        .rsplit(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok());
+    let last = lines.next()?;
+    if last["event"] != "replay_end" {
+        return None;
+    }
+    let reason = last["result"]["Err"].as_str()?;
+    if reason == "local peer stopped" {
+        return None;
+    }
+    if let Some(row) = lines.next()
+        && row["event"] == "network_error"
+        && let Some(frame) = row["frame"].as_u64()
+    {
+        return Some(format!("TH19 stopped at frame {frame}. {reason}"));
+    }
+    Some(format!("TH19 stopped. {reason}"))
 }
 
 // Before launch a failed staging attempt removes only files this attempt
@@ -262,7 +284,7 @@ impl Drop for Staging<'_> {
 enum Mode {
     Host(Option<u8>),
     Join(String),
-    Local,
+    Local { full: bool },
     RoomTest { path: PathBuf, controls: bool },
 }
 
@@ -333,7 +355,13 @@ impl Session {
         mode: Mode,
         mut cancel: oneshot::Receiver<()>,
     ) -> Result<usize> {
-        let test = matches!(mode, Mode::Local | Mode::RoomTest { .. });
+        let test = matches!(mode, Mode::Local { .. } | Mode::RoomTest { .. });
+        use prism_th19::bridge::{ROUND_LIMIT, TEST_TICKS};
+        let limit = if matches!(mode, Mode::Local { full: true }) {
+            ROUND_LIMIT
+        } else {
+            TEST_TICKS
+        };
         let controls = matches!(mode, Mode::RoomTest { controls: true, .. });
         let setup = Setup::read(&game, test)?;
         self.status(format!(
@@ -350,11 +378,11 @@ impl Session {
         };
         let delay = match &mode {
             Mode::Host(d) => *d,
-            Mode::Local => Some(1),
+            Mode::Local { full } => Some(u8::from(!full)),
             _ => None,
         };
         let (mut room, mut second) = match mode {
-            Mode::Local => {
+            Mode::Local { .. } => {
                 self.status("Local WebRTC test with 75 ms extra delay each way");
                 let (a, b) = local_rooms(&setup.manifest).await?;
                 (a, Some(b))
@@ -419,14 +447,14 @@ impl Session {
         let result: Result<usize> = async {
             let (trial, guest) = if let Some(b) = &mut second {
                 let (host, guest) = tokio::try_join!(
-                    Trial::prepare(&mut room, Role::Host, setup.digest(), delay, 300, controls),
-                    Trial::prepare(b, Role::Guest, other.as_ref().unwrap_or(&setup).digest(), None, 300, controls)
+                    Trial::prepare(&mut room, Role::Host, setup.digest(), delay, limit, controls),
+                    Trial::prepare(b, Role::Guest, other.as_ref().unwrap_or(&setup).digest(), None, limit, controls)
                 )?;
                 (host, Some(guest))
             } else {
                 let trial = tokio::select! {
                     _ = &mut cancel => return Err("Room cancelled".into()),
-                    trial = Trial::prepare(&mut room, role, setup.digest(), delay, 18000, true) => trial?,
+                    trial = Trial::prepare(&mut room, role, setup.digest(), delay, ROUND_LIMIT, true) => trial?,
                 };
                 (trial, None)
             };
@@ -465,6 +493,13 @@ impl Session {
                 guest.archive(&self.folder).await?;
             }
             first?;
+            if result.is_err()
+                && let Some(reason) = [HOST, GUEST]
+                    .iter()
+                    .find_map(|name| game_failure(&self.folder.join(Path::new(name).file_name()?)))
+            {
+                return Err(reason.into());
+            }
         }
         result
     }
@@ -490,8 +525,10 @@ pub async fn run() -> Result<()> {
     let Some(arg) = args.next() else {
         return ui::run().map_err(|e| e.to_string().into());
     };
-    let mode = if arg == "--local-test" {
-        Mode::Local
+    let mode = if arg == "--local-test" || arg == "--match-test" {
+        Mode::Local {
+            full: arg == "--match-test",
+        }
     } else if arg == "--room-test" || arg == "--controls-test" {
         Mode::RoomTest {
             path: args.next().ok_or("Provide the guest game folder")?.into(),

@@ -133,6 +133,8 @@ fn read_schedule(
 struct Run {
     late: late::Delivery,
     network: Option<network::Session>,
+    score: crate::bridge::Score,
+    next_seed: Option<[u32; 4]>,
     order: sequence::Observer,
     progress: loop_test::Progress,
     history: History,
@@ -260,6 +262,13 @@ pub(crate) fn observe(
             if let Some(round) = round.filter(|r| r.frame >= 60)
                 && let Err(reason) = run.order.sample(memory, base, round)
             {
+                end(Err(reason));
+            }
+            return;
+        }
+        if network::between_rounds() {
+            crate::native::discard_retired(registry);
+            if let Err(reason) = run.resume_round(memory, base) {
                 end(Err(reason));
             }
             return;
@@ -642,9 +651,6 @@ impl Run {
             &mut self.history.scratch,
         )?;
         if prior.is_none() && mode.network().is_some() {
-            if rebase_pools(&stage, &live, self.tasks[0].owner)? != 4 {
-                return Err("expected four dedicated projectile pools");
-            }
             if !recording {
                 animations::reserve_session(
                     &mut stage,
@@ -652,6 +658,9 @@ impl Run {
                     self.tasks[0].owner,
                     &mut self.history.scratch,
                 )?;
+            }
+            if rebase_pools(&stage, &live, self.tasks[0].owner)? != 4 {
+                return Err("expected four dedicated projectile pools");
             }
         }
         if recording {

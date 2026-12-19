@@ -13,6 +13,9 @@ const MAX_BLOCKS: usize = 32;
 // full 128-node validation horizon at the end of the branch.
 const VALIDATE_FREE: usize = 128;
 const RESERVE: usize = VALIDATE_FREE + 96;
+// Thousands of slots can be live at once, including attack effects that
+// aren't counted as projectiles. Reserve before any predicted allocation.
+const SESSION_FREE: usize = RESERVE + 24 * BLOCK;
 const ACTIVE: [usize; 4] = [0x714, 0x71c, 0x734, 0x73c];
 
 fn block_address(manager: usize, index: usize) -> usize {
@@ -178,7 +181,7 @@ pub(super) fn reserve_session(
     let data = buffer
         .get_mut(..BLOCK * STRIDE)
         .ok_or("short sprite reserve scratch")?;
-    walk(stage, manager, RESERVE + 8 * BLOCK, |s, addr| {
+    walk(stage, manager, SESSION_FREE, |s, addr| {
         if s.regions
             .get(&addr)
             .is_some_and(|r| r.kind == Kind::Core("sprites"))
@@ -951,6 +954,63 @@ mod tests {
             }
             true
         }
+    }
+    #[test]
+    fn session_survives_respawn_beyond_eight_spare_groups() {
+        // Model the free list moving beyond the old session reserve.
+        struct Contiguous(usize);
+        const MANAGER: usize = 0x10000;
+        impl GameMemory for Contiguous {
+            fn read(&self, address: usize, data: &mut [u8]) -> bool {
+                data.fill(0);
+                let mut put = |at: usize, value: usize| {
+                    data[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes())
+                };
+                let pool = MANAGER + POOL;
+                if address == MANAGER + FREE {
+                    put(4, pool + self.0 * STRIDE + 0x634);
+                } else if (pool..pool + COUNT * STRIDE).contains(&address) {
+                    for i in 0..BLOCK {
+                        let offset = i * STRIDE;
+                        put(offset + 0x634, address + offset);
+                        put(offset + 0x638, address + offset + STRIDE + 0x634);
+                    }
+                }
+                true
+            }
+        }
+        let round = Round {
+            frame: 90,
+            address: 1,
+            inputs: [0; 2],
+            flags: layout::ROUND_ACTIVE,
+        };
+        let mut scratch = vec![0; BLOCK * STRIDE];
+        let live = Allocations::default();
+        let mut first = Stage::empty(round);
+        capture(
+            &mut first,
+            None,
+            &Contiguous(0),
+            MANAGER,
+            &live,
+            &mut scratch,
+        )
+        .unwrap();
+        reserve_session(&mut first, &Contiguous(0), MANAGER, &mut scratch).unwrap();
+        let mut next = Stage::empty(round);
+        next.update += 1;
+        capture(
+            &mut next,
+            Some(&first),
+            &Contiguous(9 * BLOCK),
+            MANAGER,
+            &live,
+            &mut scratch,
+        )
+        .unwrap();
+        assert!(first.same_roots(&next));
+        assert_eq!(next.fresh_bytes, 0x14);
     }
     #[test]
     fn reject_links_that_leave_the_captured_slots() {

@@ -319,16 +319,20 @@ pub(super) fn transition(
     let allowed = |kind: Kind| {
         matches!(kind, Kind::Enemy(..)) || mode.is_late() && kind.retained_len().is_some()
     };
-    if !before.same_roots(after)
-        || before.regions.iter().any(|(addr, r)| {
-            after
-                .regions
-                .get(addr)
-                .map_or(!mode.holds_enemies() || !allowed(r.kind), |now| {
-                    r.kind != now.kind || r.len != now.len
-                })
-        })
-    {
+    if !before.same_roots(after) {
+        if animations::block_count(after) > animations::block_count(before) {
+            return Err("animation pool grew beyond the rollback reserve");
+        }
+        return Err("removed or replaced stage object");
+    }
+    if before.regions.iter().any(|(addr, r)| {
+        after
+            .regions
+            .get(addr)
+            .map_or(!mode.holds_enemies() || !allowed(r.kind), |now| {
+                r.kind != now.kind || r.len != now.len
+            })
+    }) {
         return Err("removed or replaced stage object");
     }
     let mut serials = Vec::new();

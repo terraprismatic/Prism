@@ -462,7 +462,7 @@ async fn connect_peer(
         let queue = game_incoming.clone();
         let accept_input = input_active.load(Ordering::Acquire);
         Box::pin(async move {
-            if accept_input && message.data.len() <= MAX_INPUT_PACKET {
+            if accept_input && message.data.len() <= MAX_INPUT_PACKET + 1 {
                 let _ = queue.try_send(message.data.to_vec());
             }
         })
@@ -752,23 +752,44 @@ impl Drop for RoomSocket {
     }
 }
 
-impl NonBlockingSocket<usize> for RoomSocket {
-    fn send_to(&mut self, message: &Message, address: &usize) {
+impl RoomSocket {
+    // The gameplay channel is unordered. A delayed datagram from the
+    // previous round must never reach the next GGRS synchronization.
+    pub(crate) fn send_tagged(&mut self, message: &Message, address: &usize, round: Option<u8>) {
         if *address == self.remote
-            && let Ok(packet) = packet_codec().serialize(message)
+            && let Ok(mut packet) = packet_codec().serialize(message)
         {
+            if let Some(id) = round {
+                packet.insert(0, id);
+            }
             let _ = self.send.try_send(packet);
         }
     }
 
-    fn receive_all_messages(&mut self) -> Vec<(usize, Message)> {
+    pub(crate) fn receive_tagged(&mut self, round: Option<u8>) -> Vec<(usize, Message)> {
         let mut messages = Vec::new();
         while let Ok(packet) = self.receive.try_recv() {
-            if let Ok(message) = packet_codec().deserialize(&packet) {
+            let data = match round {
+                Some(id) if packet.first() == Some(&id) => &packet[1..],
+                Some(_) => continue,
+                None => &packet[..],
+            };
+            if data.len() <= MAX_INPUT_PACKET
+                && let Ok(message) = packet_codec().deserialize(data)
+            {
                 messages.push((self.remote, message));
             }
         }
         messages
+    }
+}
+
+impl NonBlockingSocket<usize> for RoomSocket {
+    fn send_to(&mut self, message: &Message, address: &usize) {
+        self.send_tagged(message, address, None);
+    }
+    fn receive_all_messages(&mut self) -> Vec<(usize, Message)> {
+        self.receive_tagged(None)
     }
 }
 

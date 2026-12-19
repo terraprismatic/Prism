@@ -268,8 +268,13 @@ impl World {
         }
     }
 
-    pub(super) fn knockout(&self) -> bool {
-        (0..2).any(|s| self.combat.lives[s] == 0 && self.combat.state[s] == 2)
+    pub(super) fn winner(&self) -> Result<Option<u8>> {
+        match self.combat.lives {
+            [0, 0] => Err("simultaneous knockout"),
+            [0, 1..=2] if self.combat.state[0] == 2 => Ok(Some(1)),
+            [1..=2, 0] if self.combat.state[1] == 2 => Ok(Some(0)),
+            _ => Ok(None),
+        }
     }
     pub(super) fn index_from(&self, start: u32) -> usize {
         (self.frame - start) as usize

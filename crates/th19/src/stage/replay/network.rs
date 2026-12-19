@@ -1,7 +1,7 @@
 //! Steam replay adapter. The private trial delegates its GGRS seat to
 //! the local launcher. Checkpoints stay in the game process.
 use super::*;
-use crate::bridge::{Decision, Request};
+use crate::bridge::{Decision, ROUND_LIMIT, Request, TEST_TICKS};
 use crate::input::InputBlock;
 use crate::netlab::{
     BASE_RTT_MS, Match, Script, Stats, TAIL,
@@ -114,7 +114,9 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
                 return None;
             }
             let ticks = raw.parse().ok()?;
-            if !(300..=18000).contains(&ticks) {
+            if !((300..=18000).contains(&ticks)
+                || line.starts_with("live=") && ticks == ROUND_LIMIT)
+            {
                 return None;
             }
             config.script = if line.starts_with("live=") {
@@ -210,6 +212,9 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
                 "offline-host-single-auto" | "offline-guest-single-auto"
             ))
     {
+        return None;
+    }
+    if config.script == Script::Live(ROUND_LIMIT) && config.bridge.is_none() {
         return None;
     }
     if live && config.pair.is_none() && config.bridge.is_none() {
@@ -328,6 +333,7 @@ thread_local! {
     // Sample the real device poll for the next simulation tick. This
     // gives P1 the same one-frame delay as the replay and logs exactly
     // the pair sent through the normal device and gameplay clocks.
+    static BETWEEN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static HUMAN_INPUT: std::cell::Cell<u32> = const {std::cell::Cell::new(0)};
     static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
 }
@@ -339,6 +345,10 @@ pub(crate) fn sample_p1(base: usize) {
         end(Err("missing P1 poll"))
     };
     HUMAN_INPUT.set(buttons & 255);
+}
+
+pub(crate) fn between_rounds() -> bool {
+    BETWEEN.get()
 }
 
 pub(crate) fn after_poll(base: usize) {
@@ -432,9 +442,9 @@ impl Connected {
         })
     }
 
-    fn end(&mut self, knockout: bool) -> Result<usize> {
+    fn end(&mut self, winner: Option<u8>) -> Result<usize> {
         self.wire.send(&Request::End {
-            knockout,
+            winner,
             hashes: std::mem::take(&mut self.hashes),
         })?;
         self.wire.receive()
@@ -478,7 +488,89 @@ impl Session {
     }
 }
 
+// The constructor copies the second RNG into the round-local generator
+// at 0x1178b1. At the first visible frame the 256 choices are already set.
+pub(crate) fn prepare_next_round(base: usize, settings: Settings) {
+    if !between_rounds() {
+        end(Err("round reset without confirmed knockout"));
+    }
+    RUN.with(|cell| {
+        let Ok(mut run) = cell.try_borrow_mut() else {
+            end(Err("unexpected nested round reset"))
+        };
+        if let Err(reason) = run.seed_next_round(&crate::native::LocalMemory, base, settings) {
+            end(Err(reason));
+        }
+    });
+}
+
 impl Run {
+    // While results and the next stage load, TH19 owns the dispatcher.
+    // Read the raw clock because the active-round flag can still be clear.
+    pub(super) fn resume_round(&mut self, memory: &impl GameMemory, base: usize) -> Result<()> {
+        self.searched += 1;
+        if self.searched > 1000 {
+            return Err("timed out waiting for the next round");
+        }
+        let Some(root) = word(memory, base + layout::ROUND_ROOT).filter(|p| *p != 0) else {
+            return Ok(());
+        };
+        let Some(frame) = word(memory, root as usize + layout::ROUND_FRAME) else {
+            return Ok(());
+        };
+        if frame == 0 || frame > 60 {
+            return Ok(());
+        }
+        let lives =
+            [0, 1].map(|side| word(memory, base + layout::VERSUS_GLOBALS + side * 0xc8 + 0x54));
+        if lives != [Some(2); 2] {
+            return Ok(());
+        }
+        if frame != 1 || self.next_seed.is_none() {
+            return Err("missed next round seed boundary");
+        }
+        report(
+            json!({"event":"round_reset","round":self.score.round(),"score":self.score,
+            "seed":self.next_seed,"frame":frame,"transition_ticks":self.searched}),
+        );
+        self.searched = 0;
+        BETWEEN.set(false);
+        Ok(())
+    }
+
+    fn seed_next_round(
+        &mut self,
+        memory: &impl GameMemory,
+        base: usize,
+        settings: Settings,
+    ) -> Result<()> {
+        if self.next_seed.is_some() {
+            return Err("duplicate round seed");
+        }
+        let before = Round::rng(memory, base).ok_or("missing next round RNG")?;
+        let mut lock = WIRE.lock().map_err(|_| "lost launcher socket")?;
+        let wire = lock.as_mut().ok_or("missing next round bridge")?;
+        wire.send(&Request::Seed(before))?;
+        let seed: [u32; 4] = wire.receive()?;
+        if !valid_seed(seed) || (settings.seat == 0 && seed != before) {
+            return Err("invalid next round seed");
+        }
+        if settings.seat == 1 {
+            for (rva, value) in layout::RNG_WORDS.into_iter().zip(seed) {
+                // SAFETY: Same four verified globals as the first round.
+                unsafe { ((base + rva) as *mut u32).write_volatile(value) };
+            }
+        }
+        if Round::rng(memory, base) != Some(seed) {
+            return Err("next round seed write failed");
+        }
+        self.next_seed = Some(seed);
+        report(
+            json!({"event":"round_seed","round":self.score.round(),"before":before,"seed":seed}),
+        );
+        Ok(())
+    }
+
     pub(super) fn network_update(
         &mut self,
         memory: &impl GameMemory,
@@ -526,9 +618,10 @@ impl Run {
             } else {
                 None
             };
+            let seed = self.next_seed.as_ref().or_else(|| START.get());
             report(
-                json!({"event":"network_start","frame":now.frame,"seat":seat,"bridge":settings.bridge.is_some(),"base_rtt_ms":settings.bridge.is_none().then_some(BASE_RTT_MS),
-                "seed":START.get(),"seed_override":settings.seed.is_some() || ((settings.pair.is_some() || settings.bridge.is_some()) && seat==1),
+                json!({"event":"network_start","round":self.score.round(),"score":self.score,"frame":now.frame,"seat":seat,"bridge":settings.bridge.is_some(),"base_rtt_ms":settings.bridge.is_none().then_some(BASE_RTT_MS),
+                "seed":seed,"seed_override":settings.seed.is_some() || ((settings.pair.is_some() || settings.bridge.is_some()) && seat==1),
                 "paired":settings.pair.is_some(),"pipeline":if settings.pair.is_some() {PIPELINE} else {0},"reference":reference,
                 "rules":rules,"equipped_cards":cards,"initial":initial,"duel":duel,"live_pair":matches!(script,Script::Live(_)),"human_p1":settings.human,"recorded_p1_ticks":P1_RECORDING.get().map(Vec::len),"tape":crate::netlab::TAPE.get(),
                 "delay":delay,"ticks":script.ticks(),"single_pass":!audit}),
@@ -539,7 +632,7 @@ impl Run {
                     .map_err(|_| "paired socket unavailable")?
                     .take()
                     .ok_or("missed paired round handshake")?;
-                let seed = START.get().ok_or("unseeded paired game")?;
+                let seed = seed.ok_or("unseeded paired game")?;
                 let digest = checksum(&(
                     seed,
                     rules,
@@ -552,7 +645,10 @@ impl Run {
                     crate::netlab::TAPE.get(),
                 ));
                 if settings.bridge.is_some() {
-                    Driver::Connected(Connected::start(wire, checksum(&(digest, cards)))?)
+                    Driver::Connected(Connected::start(
+                        wire,
+                        checksum(&(digest, cards, self.score)),
+                    )?)
                 } else {
                     Driver::Live(Box::new(Pair::start(
                         wire,
@@ -616,6 +712,10 @@ impl Run {
         // consecutive entries. The last interval ends at network_complete.
         let interval_us = capture_start.duration_since(session.last).as_micros() as u64;
         session.last = capture_start;
+        if settings.bridge.is_some() && script.ticks() != TEST_TICKS && session.ticks >= ROUND_LIMIT
+        {
+            return Err("round watchdog expired without a confirmed result");
+        }
         if session.ticks >= script.ticks() + TAIL {
             let mut tail = Vec::new();
             let (stats, final_counts, matched) = match &mut session.driver {
@@ -642,7 +742,7 @@ impl Run {
                         &mut tail,
                     )?;
                     link.hashes.extend(tail.iter().map(world::World::check));
-                    let n = link.end(false)?;
+                    let n = link.end(None)?;
                     if n < script.ticks() + session.delay || n > session.worlds.through {
                         return Err("incomplete trial");
                     }
@@ -696,7 +796,16 @@ impl Run {
             } else if settings.human && (settings.bridge.is_some() || seat == 0) {
                 HUMAN_INPUT.get()
             } else {
-                bots::local_input(present, base, session.ticks, seat)?
+                // In the local set test one side deliberately leaves itself
+                // exposed. Alternate sides to exercise a deciding round.
+                if settings.bridge.is_some()
+                    && limit == ROUND_LIMIT
+                    && seat == usize::from(self.score.round() % 2)
+                {
+                    0
+                } else {
+                    bots::local_input(present, base, session.ticks, seat)?
+                }
             })
         } else {
             None
@@ -837,15 +946,40 @@ impl Run {
             crate::native::hud::advance(depth, plan.next);
             for w in &worlds {
                 link.hashes.push(w.check());
-                if w.knockout() {
-                    let matched = link.end(true)?;
+                if let Some(winner) = w.winner()? {
+                    let matched = link.end(Some(winner))?;
                     if matched != w.index_from(session.start.frame) {
                         return Err("unverified knockout");
                     }
+                    let number = self.score.round();
+                    self.score.award(winner)?;
                     report(
-                        json!({"event":"confirmed_knockout","frame":frame,"matched":matched,"worlds":worlds}),
+                        json!({"event":"confirmed_knockout","frame":frame,"round":number,
+                        "winner":winner,"score":self.score,"matched":matched,
+                        "worlds":worlds.iter().take_while(|x| x.index_from(session.start.frame) <= matched).collect::<Vec<_>>()}),
                     );
-                    end(Ok(()));
+                    if self.score.complete() {
+                        report(json!({"event":"match_complete","score":self.score}));
+                        end(Ok(()));
+                    }
+                    let Driver::Connected(link) =
+                        self.network.take().ok_or("missing session")?.driver
+                    else {
+                        return Err("lost match connection");
+                    };
+                    *WIRE.lock().map_err(|_| "lost launcher socket")? = Some(link.wire);
+                    // No checkpoint, poll, task owner or speculative input
+                    // may outlive its native round. Keep the room and score.
+                    *self = Self {
+                        score: self.score,
+                        ..Self::default()
+                    };
+                    crate::native::discard_retired(registry);
+                    PENDING.set(None);
+                    HUMAN_INPUT.set(0);
+                    BETWEEN.set(true);
+                    crate::native::hud::start(seat, settings.delay.unwrap_or_default());
+                    return Ok(());
                 }
             }
             if link.wait_us >= 1000 || session.ticks.is_multiple_of(60) {

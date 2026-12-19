@@ -36,6 +36,24 @@ const TRIAL_CARD: layout::CallSite = layout::CallSite {
 };
 type SelectCursor = unsafe extern "thiscall" fn(usize, u32) -> u32;
 
+// The Versus rematch path destroys the old stage at 0x132f8f then
+// constructs the next one at 0x132faa, inside the same dispatcher tick.
+const TRIAL_RESET: layout::CallSite = layout::CallSite {
+    name: "trial_round_reset",
+    rva: 0x132f8f,
+    instruction: [0xe8, 0x5c, 0x3d, 0xfe, 0xff],
+    target: 0x116cf0,
+    target_prefix: &[0x56, 0x8b, 0x35],
+};
+unsafe extern "C" fn trial_reset() {
+    let base = lab_base();
+    // SAFETY: The verified teardown has no parameters or return value.
+    unsafe { std::mem::transmute::<usize, unsafe extern "C" fn()>(base + TRIAL_RESET.target)() };
+    if let Some(settings) = MODE.get().and_then(|m| m.network()) {
+        crate::stage::replay::network::prepare_next_round(base, settings);
+    }
+}
+
 fn trial_selection(base: usize) -> bool {
     AUTO_MENU.load(Ordering::Relaxed)
         && crate::observe::word(&LocalMemory, base + layout::MODE) == Some(2)
@@ -94,6 +112,14 @@ unsafe extern "C" fn allocate_background(len: usize) -> *mut c_void {
     }
     // SAFETY: Only calls to the verified array allocator are redirected here.
     let ptr = unsafe { std::mem::transmute::<usize, Allocate>(native.base + BG_ALLOCATE)(len) };
+    // The same array wrapper also serves the 16-bit text outline filter.
+    // It allocates width * height * 2 + 1 bytes at 0xb378f, consumes them
+    // locally, then frees directly at 0xb38ef before returning. Recording
+    // this as a stage object leaves a dangling registry entry. Require
+    // the exact v1.10c caller as other arrays may have the same size.
+    if len % 2 == 1 && !effect && game_callers().any(|rva| rva == 0xb3794) {
+        return ptr;
+    }
     if !ptr.is_null()
         && let Some(live) = TRACKED.get()
         && let Ok(mut live) = live.lock()
@@ -257,6 +283,7 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         sites.push((hud::TEXT_PASS, hud::draw as *const ()));
         sites.push((TRIAL_CHARACTER, trial_character as *const ()));
         sites.push((TRIAL_CARD, trial_card as *const ()));
+        sites.push((TRIAL_RESET, trial_reset as *const ()));
     }
     if selected.is_some_and(|m| m.network().is_some()) {
         use crate::stage::replay::shake;
@@ -352,6 +379,11 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         // with flag zero before the final release. Priority 36 also
         // destroys a segment owned by each supported laser.
         let network_releases = [
+            // Between rounds TH19 destroys both projectile managers on
+            // each side. The first uses a shared delete helper and the
+            // second inlines it. Dedicated mappings must never reach CRT free.
+            (0xd37d, "projectile_manager_free"),
+            (0x11736f, "projectile_manager_free_inline"),
             // Priority 32 replaces or destroys the current bomb. The
             // character-specific virtual methods free it on expiry.
             (0xed816, "bomb_replace"),
@@ -453,10 +485,14 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
             }
         }
     }
-    // Only the short two-window tests (including the device poll test)
+    // Only the two-window tests (including the device poll test)
     // need the second game on this PC. Keep the mutex for private rooms.
     if config.bridge.is_some()
-        && matches!(config.script, crate::netlab::Script::Live(300))
+        && (!config.human
+            || matches!(
+                config.script,
+                crate::netlab::Script::Live(crate::bridge::TEST_TICKS)
+            ))
         && marker.starts_with("offline-host")
         && !allow_second_window(native.base)
     {
@@ -539,7 +575,9 @@ unsafe extern "C" fn poll_devices() -> i32 {
     }
     playback::poll(base);
     if let Some(settings) = MODE.get().and_then(|m| m.network()).filter(|s| s.human)
-        && Round::human_versus(&LocalMemory, base).is_some_and(|r| r.frame < settings.first_frame())
+        && (crate::stage::replay::network::between_rounds()
+            || Round::human_versus(&LocalMemory, base)
+                .is_some_and(|r| r.frame < settings.first_frame()))
     {
         if settings.bridge.is_some() {
             crate::stage::replay::network::sample_p1(base);

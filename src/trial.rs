@@ -1,17 +1,18 @@
-//! One WebRTC room per native round. The room's unordered input channel
+//! One WebRTC room per match. The room's unordered input channel
 //! drives GGRS. The ordered channel carries only setup and confirmed hashes.
 //! A separate authenticated loopback stream serves the local Steam adapter.
 use crate::rooms::{ConnectedRoom, Role};
 use bincode::Options;
 use prism_rollback::{Rollback, Seat, Tick, recommended_delay};
 use prism_th19::{
-    bridge::{Digest, LIMIT, Request, VERSION, WorldCheck},
+    bridge::{Digest, LIMIT, ROUND_LIMIT, Request, Score, TEST_TICKS, VERSION, WorldCheck},
     simulation::{Timeline, from_native},
     versus::Rules,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::VecDeque,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -44,7 +45,7 @@ enum Note {
         count: usize,
         knockout: bool,
     },
-    Ack(usize),
+    Ack(usize, Score),
 }
 
 pub struct Trial {
@@ -66,7 +67,7 @@ impl Trial {
         human: bool,
     ) -> Result<Self> {
         room.compatibility.clone()?;
-        if room.rules != Rules::default() || !(300..=18000).contains(&ticks) {
+        if room.rules != Rules::default() || !matches!(ticks, TEST_TICKS | ROUND_LIMIT) {
             return Err("Unexpected private trial rules or duration".into());
         }
         let seat = u8::from(role == Role::Guest);
@@ -150,7 +151,44 @@ impl Trial {
             return Err("Wrong game token".into());
         }
         send(&mut stream, &hello).await?;
-        let Request::Seed(seed) = read(&mut stream).await? else {
+        let socket = Arc::new(Mutex::new(
+            room.take_game_socket()
+                .ok_or("Missing WebRTC input channel")?,
+        ));
+        let mut total = 0;
+        let mut score = Score::default();
+        loop {
+            let n = score.round();
+            let (matched, winner) = self
+                .run_round(room, &mut stream, socket.clone(), score, &mut status)
+                .await?;
+            total += matched;
+            let Some(winner) = winner else {
+                return Ok(total);
+            };
+            score.award(winner)?;
+            status(format!(
+                "Round {n} verified   P{} wins   Score {}-{}",
+                winner + 1,
+                score.0[0],
+                score.0[1]
+            ));
+            if score.complete() {
+                return Ok(total);
+            }
+            status(format!("Waiting for round {}", score.round()));
+        }
+    }
+
+    async fn run_round(
+        &self,
+        room: &mut ConnectedRoom,
+        stream: &mut TcpStream,
+        socket: Arc<Mutex<crate::rooms::RoomSocket>>,
+        score: Score,
+        status: &mut impl FnMut(String),
+    ) -> Result<(usize, Option<u8>)> {
+        let Request::Seed(seed) = read(stream).await? else {
             return Err("Missing round seed".into());
         };
         let host = self.role == Role::Host;
@@ -165,11 +203,8 @@ impl Trial {
         {
             return Err("Invalid round seed".into());
         }
-        send(&mut stream, &seed).await?;
+        send(stream, &seed).await?;
         status("Seed agreed. Focus TH19. Held controls start on GO.".into());
-        let socket = room
-            .take_game_socket()
-            .ok_or("Missing WebRTC input channel")?;
         let seat = if host { Seat::Host } else { Seat::Guest };
         let mut session = Rollback::start(
             Timeline::default(),
@@ -178,14 +213,15 @@ impl Trial {
             self.delay,
             InputSocket {
                 socket,
-                simulate: self.ticks == 300,
+                round: score.round(),
+                simulate: !self.human || self.ticks == TEST_TICKS,
                 pending: VecDeque::new(),
             },
         )?;
         // Synchronize during the neutral countdown. Keep polling through
         // loading and verification even when the other machine is slower.
         let ready = async {
-            let Request::Ready(digest) = read(&mut stream).await? else {
+            let Request::Ready(digest) = read(stream).await? else {
                 return Err("Missing initial state".into());
             };
             if !matches!(exchange(room, Note::Ready(digest)).await?, Note::Ready(peer) if peer==digest)
@@ -212,7 +248,7 @@ impl Trial {
         })
         .await
         .map_err(|_| "GGRS or game startup timed out")??;
-        send(&mut stream, &digest).await?;
+        send(stream, &digest).await?;
         status(format!(
             "GO   {:?}   delay {}   use your P1 controls",
             self.role, self.delay
@@ -224,7 +260,7 @@ impl Trial {
         let mut deadline = Instant::now();
         let mut report_time = Instant::now();
         loop {
-            let request: Request = read(&mut stream).await?;
+            let request: Request = read(stream).await?;
             let (hashes, end, input) = match request {
                 Request::Frame {
                     frame: n,
@@ -233,8 +269,11 @@ impl Trial {
                 } if n == frame && n < self.ticks + 18 && (n < self.ticks || input == 0) => {
                     (hashes, None, input)
                 }
-                Request::End { knockout, hashes } if knockout || frame == self.ticks + 18 => {
-                    (hashes, Some(knockout), 0)
+                Request::End { winner, hashes }
+                    if winner.is_some()
+                        || (self.ticks == TEST_TICKS && frame == self.ticks + 18) =>
+                {
+                    (hashes, Some(winner), 0)
                 }
                 _ => return Err("Wrong native frame sequence".into()),
             };
@@ -255,7 +294,8 @@ impl Trial {
             while let Ok(bytes) = room.trial_messages().try_recv() {
                 ledger.receive(&bytes, self.ticks + 18)?;
             }
-            if let Some(knockout) = end {
+            if let Some(winner) = end {
+                let knockout = winner.is_some();
                 let count = ledger.count[0];
                 room.send_trial(&Note::End { count, knockout }).await?;
                 // Keep servicing GGRS while the trailing seat confirms its last inputs.
@@ -272,11 +312,16 @@ impl Trial {
                     }
                 }
                 let matched = ledger.finish(knockout, self.ticks + usize::from(self.delay))?;
-                if !matches!(exchange(room,Note::Ack(matched)).await?,Note::Ack(n) if n==matched) {
+                let mut result = score;
+                if let Some(side) = winner {
+                    result.award(side)?;
+                }
+                if !matches!(exchange(room,Note::Ack(matched,result)).await?,Note::Ack(n,peer) if n==matched && peer == result)
+                {
                     return Err("Missing final acknowledgment".into());
                 }
-                send(&mut stream, &matched).await?;
-                return Ok(matched);
+                send(stream, &matched).await?;
+                return Ok((matched, winner));
             }
             if !room.connected() {
                 return Err("WebRTC disconnected".into());
@@ -316,7 +361,7 @@ impl Trial {
                 session
                     .game()
                     .decision(frame, usize::from(depth), ledger.matched, wait_us)?;
-            send(&mut stream, &decision).await?;
+            send(stream, &decision).await?;
             peak = peak.max(depth);
             stalls += u32::from(wait_us != 0);
             frame += 1;
@@ -339,16 +384,20 @@ impl Trial {
 // The two-game smoke test uses real WebRTC, with 75 ms of additional
 // one-way latency on input packets only. Player sessions have no added delay.
 struct InputSocket {
-    socket: crate::rooms::RoomSocket,
+    socket: Arc<Mutex<crate::rooms::RoomSocket>>,
+    round: u8,
     simulate: bool,
     pending: VecDeque<(Instant, (usize, ggrs::Message))>,
 }
 impl ggrs::NonBlockingSocket<usize> for InputSocket {
     fn send_to(&mut self, packet: &ggrs::Message, addr: &usize) {
-        self.socket.send_to(packet, addr);
+        self.socket
+            .lock()
+            .unwrap()
+            .send_tagged(packet, addr, Some(self.round));
     }
     fn receive_all_messages(&mut self) -> Vec<(usize, ggrs::Message)> {
-        let messages = self.socket.receive_all_messages();
+        let messages = self.socket.lock().unwrap().receive_tagged(Some(self.round));
         if !self.simulate {
             return messages;
         }
@@ -575,10 +624,26 @@ mod integration {
         let hello = (3u32, trial.token);
         send(&mut stream, &hello).await?;
         assert_eq!(read::<(u32, u128)>(&mut stream).await?, hello);
-        send(&mut stream, &Request::Seed([5 + seat as u32; 4])).await?;
-        assert_eq!(read::<[u32; 4]>(&mut stream).await?, [5; 4]);
-        send(&mut stream, &Request::Ready([7; 32])).await?;
-        assert_eq!(read::<Digest>(&mut stream).await?, [7; 32]);
+        if trial.ticks == TEST_TICKS {
+            return simulate_round(&mut stream, trial, seat, 5, None).await;
+        }
+        for (seed, winner) in [(11, 0), (21, 1), (31, 1)] {
+            simulate_round(&mut stream, trial, seat, seed, Some(winner)).await?;
+        }
+        Ok(())
+    }
+
+    async fn simulate_round(
+        stream: &mut TcpStream,
+        trial: &Trial,
+        seat: usize,
+        seed: u32,
+        winner: Option<u8>,
+    ) -> Result<()> {
+        send(stream, &Request::Seed([seed + seat as u32; 4])).await?;
+        assert_eq!(read::<[u32; 4]>(stream).await?, [seed; 4]);
+        send(stream, &Request::Ready([7; 32])).await?;
+        assert_eq!(read::<Digest>(stream).await?, [7; 32]);
         let mut hashes = vec![];
         let mut inputs = vec![];
         let mut history = Vec::new();
@@ -597,7 +662,7 @@ mod integration {
             let word = input(frame, seat);
             inputs.push(word);
             send(
-                &mut stream,
+                stream,
                 &Request::Frame {
                     frame,
                     input: word as u8,
@@ -605,7 +670,7 @@ mod integration {
                 },
             )
             .await?;
-            let d: Decision = read(&mut stream).await?;
+            let d: Decision = read(stream).await?;
             d.validate(&inputs, trial.delay.into(), seat, confirmed, matched)?;
             confirmed = d.confirmed;
             matched = d.matched;
@@ -613,7 +678,8 @@ mod integration {
             corrections += d.redo.len();
             history.extend(d.redo);
             history.push(d.next);
-            while checked < confirmed.min(frame) {
+            let limit = if winner.is_some() { 60 } else { frame };
+            while checked < confirmed.min(frame).min(limit) {
                 let want = if checked == 0 {
                     [0, 0]
                 } else {
@@ -627,22 +693,32 @@ mod integration {
                 });
                 checked += 1;
             }
+            if winner.is_some() && checked == 60 {
+                break;
+            }
             sleep(Duration::from_millis(13)).await;
         }
-        send(
-            &mut stream,
-            &Request::End {
-                hashes,
-                knockout: false,
-            },
-        )
-        .await?;
-        assert!(read::<usize>(&mut stream).await? >= 301);
+        send(stream, &Request::End { hashes, winner }).await?;
+        let count = read::<usize>(stream).await?;
+        if winner.is_some() {
+            assert_eq!(count, 60);
+        } else {
+            assert!(count >= 301);
+        }
         assert!(corrections > 0);
         Ok(())
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn two_webrtc_seats_exchange_game_inputs_and_confirmations() -> Result<()> {
+        simulate_match(TEST_TICKS).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_room_plays_three_independent_rounds() -> Result<()> {
+        simulate_match(ROUND_LIMIT).await
+    }
+
+    async fn simulate_match(ticks: usize) -> Result<()> {
         let manifest = Manifest {
             protocol: PROTOCOL_REVISION,
             simulation: SIMULATION_REVISION,
@@ -656,8 +732,8 @@ mod integration {
         };
         let (mut a, mut b) = local_rooms(&manifest).await?;
         let (host, guest) = tokio::try_join!(
-            Trial::prepare(&mut a, Role::Host, [3; 32], Some(1), 300, false),
-            Trial::prepare(&mut b, Role::Guest, [3; 32], None, 300, false)
+            Trial::prepare(&mut a, Role::Host, [3; 32], Some(1), ticks, false),
+            Trial::prepare(&mut b, Role::Guest, [3; 32], None, ticks, false)
         )?;
         let (left, right, _, _) = tokio::try_join!(
             host.run(&mut a, |_| {}),
@@ -666,6 +742,9 @@ mod integration {
             client(&guest, 1)
         )?;
         assert_eq!(left, right);
+        if ticks == ROUND_LIMIT {
+            assert_eq!(left, 180);
+        }
         a.close().await;
         b.close().await;
         Ok(())

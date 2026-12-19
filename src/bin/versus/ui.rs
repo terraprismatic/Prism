@@ -160,7 +160,7 @@ impl Launcher {
                     self.code = None;
                     self.error = result.is_err();
                     self.status = match result {
-                        Ok(n) => format!("Round complete. {n} verified updates."),
+                        Ok(n) => format!("Match complete. {n} verified updates."),
                         Err(e) => e,
                     };
                 }
@@ -285,7 +285,7 @@ impl Launcher {
                     ui.colored_label(MINT, "Keep TH19 focused. Wait for GO! in the bottom left.");
                     ui.colored_label(
                         SUB,
-                        "Use your normal P1 controls. TH19 closes after one round.",
+                        "Use your normal P1 controls. First to win two rounds.",
                     );
                 }
             }
