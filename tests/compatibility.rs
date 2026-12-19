@@ -23,7 +23,7 @@ fn sample() -> Manifest {
 }
 
 #[test]
-fn trial_editions_share_a_version_but_require_matching_executables() {
+fn stock_v110c_cross_play_checks_archives_and_excludes_other_editions() {
     let standalone = sample();
     let mut steam = standalone.clone();
     steam.executable =
@@ -32,11 +32,24 @@ fn trial_editions_share_a_version_but_require_matching_executables() {
     assert_eq!(steam.build_label(), "Steam v1.10c");
     for (local, peer) in [(&steam, &standalone), (&standalone, &steam)] {
         assert_eq!(local.compare(local), Ok(()));
-        assert!(matches!(
-            local.compare(peer),
-            Err(Mismatch::GameBuild { .. })
-        ));
+        assert_eq!(local.compare(peer), Ok(()));
+        let listing = prism_netplay::lobby::Listing::new("Peer".into(), peer, Default::default());
+        assert!(listing.compatible(local));
+        let mut changed = peer.clone();
+        changed.game_data = Fingerprint([9; 32]);
+        assert_eq!(local.compare(&changed), Err(Mismatch::GameData));
+        assert!(!listing.compatible(&changed));
     }
+    let mut unpacked = steam.clone();
+    unpacked.executable =
+        executable("804107d9033601f69c251a5e6e449bd88d9add36591129db394765295893bac6");
+    assert!(matches!(
+        steam.compare(&unpacked),
+        Err(Mismatch::GameBuild { .. })
+    ));
+    steam.patch_engine = Some(Fingerprint([0; 32]));
+    assert!(steam.compare(&standalone).is_err());
+    assert!(standalone.compare(&steam).is_err());
 }
 
 #[test]

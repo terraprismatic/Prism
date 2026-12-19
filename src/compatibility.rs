@@ -165,6 +165,26 @@ pub enum Mismatch {
 }
 
 impl Manifest {
+    /// The two stock v1.10c images have different packaging and identical
+    /// simulation code at our verified sites. Preserve the real hash on wire.
+    pub(crate) fn supports_executable(&self, other: Fingerprint) -> bool {
+        let stock = |hash| {
+            matches!(
+                identify(hash),
+                Some(GameBuild {
+                    version: "v1.10c",
+                    edition: "Steam" | "Standalone",
+                    ..
+                })
+            )
+        };
+        self.executable == other
+            || (self.patch_engine.is_none()
+                && self.patches.is_empty()
+                && stock(self.executable)
+                && stock(other))
+    }
+
     pub fn build_label(&self) -> String {
         identify(self.executable)
             .map(|build| format!("{} {}", build.edition, build.version))
@@ -206,7 +226,8 @@ impl Manifest {
                 remote: peer.simulation,
             });
         }
-        if self.executable != peer.executable {
+        if !self.supports_executable(peer.executable) || !peer.supports_executable(self.executable)
+        {
             return Err(Mismatch::GameBuild {
                 local: self.build_label(),
                 remote: peer.build_label(),

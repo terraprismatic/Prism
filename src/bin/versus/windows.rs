@@ -2,14 +2,14 @@ use prism_netplay::{
     compatibility::{Manifest, identify},
     game_process::running_games,
     installation::{Installation, Profile},
-    lobby::RoomPlan,
-    rooms::{self, ConnectedRoom, Invitation, Invite, Role},
+    pairing::{self, Progress},
+    rooms::Role,
     trial::{Result, Trial, local_rooms},
 };
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
-    io::{self, Write},
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
@@ -17,6 +17,7 @@ use std::{
 use tokio::{sync::oneshot, time::sleep};
 
 mod display;
+mod ui;
 
 const LOADER: &str = "d374d4b9fee99052d74b2f1899bb9dff540e891f205b9434dbb4a04320a39a3c";
 const MODULE: &str = "modules/th19_prism.dll";
@@ -26,53 +27,50 @@ const GUEST: &str = "modules/prism-guest.jsonl";
 const PROXY: &str = "d3d9.dll";
 const GAME: &str = "th19.exe";
 
-pub fn prompt(label: &str) -> Result<String> {
-    print!("{label}  > ");
-    io::stdout().flush()?;
-    let mut answer = String::new();
-    if io::stdin().read_line(&mut answer)? == 0 {
-        return Err("Input closed".into());
+fn steam_folder() -> PathBuf {
+    env::var_os("PRISM_STEAM")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env::var_os("ProgramFiles(x86)").unwrap_or_default()).join("Steam")
+        })
+}
+
+fn directory() -> Result<PathBuf> {
+    Ok(env::current_exe()?
+        .parent()
+        .ok_or("Missing trial directory")?
+        .to_owned())
+}
+
+fn game_folder() -> PathBuf {
+    if let Some(path) = env::var_os("PRISM_TH19") {
+        return path.into();
     }
-    Ok(answer.trim().to_owned())
+    if let Ok(dir) = directory()
+        && let Ok(path) = fs::read_to_string(dir.join("game-folder.txt"))
+        && Path::new(path.trim()).join(GAME).is_file()
+    {
+        return path.trim().into();
+    }
+    steam_folder().join("steamapps/common/th19")
 }
 
 struct Setup {
-    dir: PathBuf,
     steam: Option<PathBuf>,
     game: PathBuf,
     loader: Vec<u8>,
     adapter: Vec<u8>,
     manifest: Manifest,
     display: display::Display,
-    role: Role,
 }
 impl Setup {
-    fn read(local: bool) -> Result<Self> {
-        let dir = env::current_exe()?
-            .parent()
-            .ok_or("Missing trial directory")?
-            .to_owned();
-        let steam = env::var_os("PRISM_STEAM")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env::var_os("ProgramFiles(x86)").unwrap_or_default()).join("Steam")
-            });
-        let default = steam.join("steamapps/common/th19");
-        let game = if let Some(game) = env::var_os("PRISM_TH19") {
-            PathBuf::from(game)
-        } else if default.join(GAME).is_file()
-            && (local
-                || prompt("Enter for Steam, or B to browse for a different TH19 folder")?
-                    .is_empty())
-        {
-            default
-        } else {
-            rfd::FileDialog::new()
-                .set_title("Select the v1.10c folder containing th19.exe")
-                .pick_folder()
-                .ok_or("No TH19 installation selected")?
-        };
-        let game = game.canonicalize()?;
+    fn read(path: &Path, local: bool) -> Result<Self> {
+        let dir = directory()?;
+        let steam = steam_folder();
+        if !path.join(GAME).is_file() {
+            return Err("Choose the folder containing th19.exe.".into());
+        }
+        let game = path.canonicalize()?;
         if !running_games()?.is_empty() {
             return Err("Close TH19 first".into());
         }
@@ -102,20 +100,14 @@ impl Setup {
             }
             _ => return Err("Use stock standalone or Steam v1.10c.".into()),
         };
-        println!(
-            "Detected {}. Both players must select the same build.",
-            manifest.build_label()
-        );
-        let (display, role) = display::select(&game, local)?;
+        let display = display::Display::read(local)?;
         Ok(Self {
-            dir,
             steam,
             game,
             loader,
             adapter,
             manifest,
             display,
-            role,
         })
     }
     fn digest(&self) -> [u8; 32] {
@@ -125,16 +117,19 @@ impl Setup {
     async fn launch(
         &self,
         first: &Trial,
-        second: Option<&Trial>,
+        same_folder_guest: Option<&Trial>,
+        paired_guest: bool,
         started: &mut bool,
     ) -> Result<()> {
-        if !running_games()?.is_empty() {
+        if !paired_guest && !running_games()?.is_empty() {
             return Err("Close TH19 before the trial".into());
         }
-        if display::Display::read(second.is_some())? != self.display {
+        if display::Display::read(false)? != self.display {
             return Err("TH19 display settings changed. Restart the trial.".into());
         }
-        fs::create_dir(self.game.join("modules"))?;
+        fs::create_dir(self.game.join("modules")).map_err(|e| format!(
+            "Could not stage Prism in the game folder. Check write access and existing mods. {e}"
+        ))?;
         let mut staging = Staging {
             setup: self,
             owned: vec![],
@@ -143,13 +138,6 @@ impl Setup {
         staging.create(MODULE, &self.adapter)?;
         staging.create(MARKER, first.marker()?.as_bytes())?;
         staging.create(PROXY, &self.loader)?;
-        if second.is_some() {
-            println!("Starting two games. Leave both players idle until the test finishes.");
-        } else {
-            println!(
-                "Starting TH19. Leave the menus alone. Play when GO! appears at the bottom left."
-            );
-        }
         if let Some(steam) = &self.steam {
             Command::new(steam.join("steam.exe"))
                 .args(["-applaunch", "2400340"])
@@ -167,7 +155,7 @@ impl Setup {
             GUEST
         };
         self.wait_for_load(first_log).await?;
-        if let Some(guest) = second {
+        if let Some(guest) = same_folder_guest {
             fs::write(self.game.join(MARKER), guest.marker()?)?;
             let mut second = Command::new(self.game.join(GAME));
             if self.steam.is_some() {
@@ -271,177 +259,243 @@ impl Drop for Staging<'_> {
     }
 }
 
-async fn direct(setup: &Setup, role: Role) -> Result<ConnectedRoom> {
-    let (outgoing, receive) = oneshot::channel::<String>();
-    let (reply, incoming) = oneshot::channel::<String>();
-    let dir = setup.dir.clone();
-    let transfer = async move {
-        let read_file = || async {
-            tokio::task::spawn_blocking(move || -> Result<String> {
-                let which = if role == Role::Host {
-                    "answer"
-                } else {
-                    "offer"
-                };
-                prompt(&format!(
-                    "Save your friend's {which} file, then press Enter to choose it"
-                ))?;
-                let path = rfd::FileDialog::new()
-                    .set_title(format!("Open your friend's {which}"))
-                    .add_filter("Prism invitation", &["txt"])
-                    .pick_file()
-                    .ok_or("No file selected")?;
-                if fs::metadata(&path)?.len() > rooms::MAX_SIGNAL as u64 {
-                    return Err("Invalid invitation size".into());
-                }
-                Ok(fs::read_to_string(path)?)
-            })
-            .await?
-        };
-        let mut selected = None;
-        if role == Role::Guest {
-            selected = Some(read_file().await?);
-        }
-        if let Some(text) = selected {
-            reply.send(text).map_err(|_| "Invitation closed")?;
-        } else {
-            write_invite(&dir, "offer", receive.await?)?;
-            reply
-                .send(read_file().await?)
-                .map_err(|_| "Invitation closed")?;
-            return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
-        }
-        write_invite(&dir, "answer", receive.await?)?;
-        Ok(())
-    };
-    let plan = RoomPlan::private(role, Invite::generate());
-    let stun = env::var("PRISM_STUN_URL").unwrap_or_else(|_| "stun:stun.l.google.com:19302".into());
-    let connect = async {
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-            rooms::direct(
-                plan,
-                &setup.manifest,
-                Invitation { outgoing, incoming },
-                (!stun.is_empty()).then_some(stun),
-            )
-            .await?,
-        )
-    };
-    let (room, ()) = tokio::try_join!(connect, transfer)?;
-    Ok(room)
+enum Mode {
+    Host(Option<u8>),
+    Join(String),
+    Local,
+    RoomTest(PathBuf),
 }
 
-fn write_invite(dir: &Path, kind: &str, text: String) -> Result<()> {
-    let path = dir.join(format!("Prism-{kind}-{:08x}.txt", rand::random::<u32>()));
-    fs::File::create_new(&path)?.write_all(text.as_bytes())?;
-    println!(
-        "Send this {kind} privately to your friend now.\n{}\nKeep Prism open.",
-        path.display()
-    );
-    Ok(())
+enum Event {
+    Logs(PathBuf),
+    Code(String),
+    Status(String),
+    Starting,
+    Done(std::result::Result<usize, String>),
+}
+
+type Events = std::sync::mpsc::Sender<Event>;
+
+struct Session {
+    events: Events,
+    folder: PathBuf,
+    log: fs::File,
+    began: Instant,
+}
+
+impl Session {
+    fn start(events: Events) -> Result<Self> {
+        let folder = directory()?.join("logs").join(format!(
+            "{}-{:08x}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs(),
+            rand::random::<u32>()
+        ));
+        fs::create_dir_all(&folder)?;
+        let log = fs::File::create_new(folder.join("session.txt"))?;
+        println!("Logs in {}", folder.display());
+        let _ = events.send(Event::Logs(folder.clone()));
+        let session = Self {
+            events,
+            folder,
+            log,
+            began: Instant::now(),
+        };
+        session.status("Checking TH19 v1.10c and game files");
+        Ok(session)
+    }
+
+    fn status(&self, message: impl Into<String>) {
+        let line = message.into();
+        let _ = writeln!(
+            &self.log,
+            "[{:>6.2}s] {line}",
+            self.began.elapsed().as_secs_f64()
+        );
+        println!("{line}");
+        let _ = self.events.send(Event::Status(line));
+    }
+
+    fn progress(&self, update: Progress) {
+        match update {
+            Progress::Stage(label) => self.status(label),
+            Progress::Code(code) => {
+                self.status("Waiting for your friend");
+                let _ = self.events.send(Event::Code(code));
+            }
+        }
+    }
+
+    async fn play(
+        &self,
+        game: PathBuf,
+        mode: Mode,
+        mut cancel: oneshot::Receiver<()>,
+    ) -> Result<usize> {
+        let test = matches!(mode, Mode::Local | Mode::RoomTest(_));
+        let setup = Setup::read(&game, test)?;
+        self.status(format!(
+            "{}   {}",
+            setup.manifest.build_label(),
+            setup.display
+        ));
+        writeln!(&self.log, "Adapter {}", hex::encode(setup.digest()))?;
+        let mut other = None;
+        let role = if matches!(mode, Mode::Join(_)) {
+            Role::Guest
+        } else {
+            Role::Host
+        };
+        let delay = match &mode {
+            Mode::Host(d) => *d,
+            Mode::Local => Some(1),
+            _ => None,
+        };
+        let (mut room, mut second) = match mode {
+            Mode::Local => {
+                self.status("Local WebRTC test with 75 ms extra delay each way");
+                let (a, b) = local_rooms(&setup.manifest).await?;
+                (a, Some(b))
+            }
+            Mode::RoomTest(path) => {
+                // Exercise the actual internet service and independent installs.
+                // Only pass the code across. The rest goes over the real link.
+                let guest = Setup::read(&path, true)?;
+                if guest.game == setup.game {
+                    return Err("Choose two different installations".into());
+                }
+                self.status(format!("Testing against {}", guest.manifest.build_label()));
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let host = pairing::connect(
+                    &setup.manifest,
+                    None,
+                    |event| match event {
+                        Progress::Code(code) => {
+                            let _ = tx.send(code);
+                        }
+                        stage => self.progress(stage),
+                    },
+                    std::future::pending(),
+                );
+                let join = async {
+                    let code = rx.recv().await.ok_or("Host did not create a code")?;
+                    pairing::connect(&guest.manifest, Some(&code), |_| {}, std::future::pending())
+                        .await
+                };
+                let (a, b) = tokio::try_join!(host, join)?;
+                other = Some(guest);
+                (a, Some(b))
+            }
+            request => {
+                let code = match &request {
+                    Mode::Join(code) => Some(code.as_str()),
+                    _ => None,
+                };
+                self.status(if code.is_some() {
+                    "Joining private room"
+                } else {
+                    "Creating private room"
+                });
+                let room = pairing::connect(&setup.manifest, code, |p| self.progress(p), async {
+                    let _ = (&mut cancel).await;
+                })
+                .await?;
+                (room, None)
+            }
+        };
+        self.status(format!(
+            "Connected to {}   {}   {} ms",
+            room.peer_manifest.build_label(),
+            room.route.label(),
+            room.ping.as_millis()
+        ));
+        let mut started = false;
+        let mut other_started = false;
+        let result: Result<usize> = async {
+            let (trial, guest) = if let Some(b) = &mut second {
+                let (host, guest) = tokio::try_join!(
+                    Trial::prepare(&mut room, Role::Host, setup.digest(), delay, 300, false),
+                    Trial::prepare(b, Role::Guest, other.as_ref().unwrap_or(&setup).digest(), None, 300, false)
+                )?;
+                (host, Some(guest))
+            } else {
+                let trial = tokio::select! {
+                    _ = &mut cancel => return Err("Room cancelled".into()),
+                    trial = Trial::prepare(&mut room, role, setup.digest(), delay, 18000, true) => trial?,
+                };
+                (trial, None)
+            };
+            let _ = self.events.send(Event::Starting);
+            self.status(format!("Starting TH19 with {} frames of delay", trial.delay));
+            let same_folder = guest.as_ref().filter(|_| other.is_none());
+            setup.launch(&trial, same_folder, false, &mut started).await?;
+            if let (Some(install), Some(guest)) = (&other, &guest) {
+                install.launch(guest, None, true, &mut other_started).await?;
+            }
+            self.status("Game loaded. Waiting for character select");
+            if let (Some(guest), Some(b)) = (guest, second.as_mut()) {
+                let (a, b) = tokio::try_join!(
+                    trial.run(&mut room, |s| self.status(s)),
+                    guest.run(b, |s| self.status(format!("Guest  {s}")))
+                )?;
+                if a != b {
+                    return Err("Final counts differ".into());
+                }
+                Ok(a)
+            } else {
+                trial.run(&mut room, |s| self.status(s)).await
+            }
+        }.await;
+        if let Err(e) = &result {
+            self.status(format!("Trial stopped. {e}"));
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), room.close()).await;
+        if let Some(other) = second {
+            let _ = tokio::time::timeout(Duration::from_secs(2), other.close()).await;
+        }
+        if started {
+            self.status("Collecting match logs");
+            let first = setup.archive(&self.folder).await;
+            if other_started && let Some(guest) = other {
+                guest.archive(&self.folder).await?;
+            }
+            first?;
+        }
+        result
+    }
+}
+
+async fn execute(
+    game: PathBuf,
+    mode: Mode,
+    events: Events,
+    cancel: oneshot::Receiver<()>,
+) -> Result<usize> {
+    let session = Session::start(events)?;
+    let result = session.play(game, mode, cancel).await;
+    match &result {
+        Ok(n) => session.status(format!("Verified {n} updates on both games.")),
+        Err(e) => session.status(format!("Stopped. {e}")),
+    }
+    result
 }
 
 pub async fn run() -> Result<()> {
-    println!(
-        "\nPRISM    /    TH19    /    PRIVATE TRIAL\nv1.10c    Lunatic    Reimu vs Marisa    2 lives    300 seconds\n"
-    );
-    let mode = env::args().nth(1);
-    let local = mode.as_deref() == Some("--local-test");
-    if mode.is_some() && !local {
-        return Err("Run without arguments or use --local-test".into());
-    }
-    let setup = Setup::read(local)?;
-    let folder = setup.dir.join("logs").join(format!(
-        "{}-{:04x}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs(),
-        rand::random::<u16>()
-    ));
-    fs::create_dir_all(&folder)?;
-    let mut log = fs::File::create_new(folder.join("session.txt"))?;
-    let (trial, mut room, mut second) = if local {
-        println!("Local WebRTC smoke test. Two bots, 75 ms each way.");
-        let (mut a, mut b) = local_rooms(&setup.manifest).await?;
-        let (host, guest) = tokio::try_join!(
-            Trial::prepare(&mut a, Role::Host, setup.digest(), Some(1), 300, false),
-            Trial::prepare(&mut b, Role::Guest, setup.digest(), None, 300, false)
-        )?;
-        (host, a, Some((guest, b)))
-    } else {
-        let role = setup.role;
-        let delay = if role == Role::Host {
-            let input = prompt("Delay 0-9 frames, or press Enter for Auto")?;
-            if input.is_empty() {
-                None
-            } else {
-                Some(
-                    input
-                        .parse::<u8>()
-                        .ok()
-                        .filter(|n| *n <= 9)
-                        .ok_or("Invalid delay")?,
-                )
-            }
-        } else {
-            None
-        };
-        let mut room = if let Ok(url) = env::var("PRISM_SIGNAL_URL") {
-            let text = prompt("Private room code")?;
-            rooms::connect(&url, Invite::parse(&text)?, role, &setup.manifest).await?
-        } else {
-            println!(
-                "Direct WebRTC uses STUN. Invitation files include network addresses.\nShare them only with your opponent."
-            );
-            direct(&setup, role).await?
-        };
-        let trial = Trial::prepare(&mut room, role, setup.digest(), delay, 18000, true).await?;
-        (trial, room, None)
+    let mut args = env::args_os().skip(1);
+    let Some(arg) = args.next() else {
+        return ui::run().map_err(|e| e.to_string().into());
     };
-    let info = format!(
-        "{:?}   {} ms   delay {}   adapter {}",
-        room.route,
-        room.ping.as_millis(),
-        trial.delay,
-        hex::encode(setup.digest())
-    );
-    println!("{info}\nLogs in {}", folder.display());
-    writeln!(log, "Display {}", setup.display)?;
-    writeln!(log, "{info}")?;
-    let mut started = false;
-    let result: Result<usize> = async {
-        setup
-            .launch(&trial, second.as_ref().map(|x| &x.0), &mut started)
-            .await?;
-        let status = |line: String| {
-            println!("{line}");
-            let _ = writeln!(log, "{line}");
-        };
-        if let Some((guest, other)) = second.as_mut() {
-            let (a, b) = tokio::try_join!(
-                trial.run(&mut room, status),
-                guest.run(other, |s| println!("Guest  {s}"))
-            )?;
-            if a != b {
-                return Err("Final counts differ".into());
-            }
-            Ok(a)
-        } else {
-            trial.run(&mut room, status).await
-        }
-    }
-    .await;
-    if let Err(e) = &result {
-        eprintln!("Connection stopped. {e}");
-    }
-    let _ = writeln!(log, "Result {result:?}");
-    let _ = tokio::time::timeout(Duration::from_secs(2), room.close()).await;
-    if let Some((_, other)) = second {
-        let _ = tokio::time::timeout(Duration::from_secs(2), other.close()).await;
-    }
-    if started {
-        setup.archive(&folder).await?;
-    }
-    println!("Verified {} updates on both games.", result?);
-    Ok(())
+    let mode = if arg == "--local-test" {
+        Mode::Local
+    } else if arg == "--room-test" {
+        Mode::RoomTest(args.next().ok_or("Provide the guest game folder")?.into())
+    } else {
+        return Err("Unknown trial option".into());
+    };
+    let (events, _updates) = std::sync::mpsc::channel();
+    let (_stop, cancel) = oneshot::channel();
+    execute(game_folder(), mode, events, cancel)
+        .await
+        .map(|_| ())
 }

@@ -1,6 +1,6 @@
 //! TH19 v1.10c display preferences belong to this PC. Keep them outside
 //! the room manifest, rules and initial gameplay digest.
-use super::{Result, Role, prompt};
+use super::Result;
 use sha2::{Digest, Sha256};
 use std::{env, fmt, fs, path::Path, process::Command};
 
@@ -71,7 +71,7 @@ impl Display {
     }
 }
 
-fn configure(game: &Path) -> Result<()> {
+pub(super) fn configure(game: &Path) -> Result<()> {
     // Only run the stock configuration utility on an explicit request.
     let path = game.join("custom.exe");
     if hex::encode(Sha256::digest(fs::read(&path)?)) != CUSTOM {
@@ -82,44 +82,6 @@ fn configure(game: &Path) -> Result<()> {
     );
     Command::new(path).current_dir(game).status()?;
     Ok(())
-}
-
-pub(super) fn select(game: &Path, local: bool) -> Result<(Display, Role)> {
-    if !local {
-        println!(
-            "One round with a trusted friend. Both use P1 controls.\nTH19 closes after the trial. Keep Prism open for cleanup."
-        );
-    }
-    loop {
-        let display = match Display::read(local) {
-            Ok(d) => d,
-            Err(e) if !local => {
-                println!("{e}");
-                if prompt("[D] Display settings    [Enter] Exit")?.eq_ignore_ascii_case("d") {
-                    configure(game)?;
-                    continue;
-                }
-                return Err(e);
-            }
-            Err(e) => return Err(e),
-        };
-        println!("Display   {display}");
-        if display.skip != 0 {
-            println!("For 60 FPS, set Frame skip to 0 in custom.exe.");
-        }
-        if local {
-            return Ok((display, Role::Host));
-        }
-        match prompt("[H] Host as Reimu    [J] Join as Marisa    [D] Display settings")?
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "h" | "host" => return Ok((display, Role::Host)),
-            "j" | "join" => return Ok((display, Role::Guest)),
-            "d" => configure(game)?,
-            _ => println!("Choose H, J or D."),
-        }
-    }
 }
 
 #[cfg(test)]

@@ -12,9 +12,11 @@ description = "Rollback netplay tooling for Touhou 19"
 default-run = "prism-netplay"
 
 [dependencies]
+aes-gcm = "0.10"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 bincode = "1.3"
+data-encoding = "2"
 futures-util = "0.3"
 ggrs = "0.13"
 hex = "0.4"

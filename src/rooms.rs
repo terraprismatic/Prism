@@ -345,8 +345,7 @@ async fn connect_with_policy(
     outcome
 }
 
-/// Offline signaling for two friends exchanging one private offer and
-/// one answer. The same peer connection and manifest checks run either way.
+/// Exchange a private offer and answer through a caller-supplied channel.
 pub struct Invitation {
     pub outgoing: oneshot::Sender<String>,
     pub incoming: oneshot::Receiver<String>,
@@ -380,11 +379,27 @@ pub async fn direct(
             })
             .await?,
     );
+    // The launcher can cancel or time out while ICE gathering is still
+    // in progress. Release the agent's background tasks on that path too.
+    struct Pending(Option<Arc<RTCPeerConnection>>);
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            if let Some(peer) = self.0.take()
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                handle.spawn(async move {
+                    let _ = peer.close().await;
+                });
+            }
+        }
+    }
+    let mut pending = Pending(Some(connection.clone()));
     let mut signal = Exchange::Manual(Some(invitation.outgoing), invitation.incoming);
     let result = connect_peer(&connection, &mut signal, &plan, manifest).await;
     if result.is_err() {
         let _ = connection.close().await;
     }
+    pending.0 = None;
     result
 }
 

@@ -55,6 +55,55 @@ fn manifest() -> Manifest {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "uses the public pairing service and STUN"]
+async fn private_code_connects_stock_editions() -> prism_netplay::trial::Result<()> {
+    use prism_netplay::pairing::{self, Progress};
+    use std::future::pending;
+    let a = manifest();
+    let mut b = a.clone();
+    b.executable = Fingerprint(
+        hex::decode("fe8b1584420d3c2cca08d66f3ab54d0b7a0b383f18a2eae5b3c9607f67405b72")?
+            .try_into()
+            .unwrap(),
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let host = pairing::connect(
+        &a,
+        None,
+        |p| match p {
+            Progress::Code(c) => tx.send(c).unwrap(),
+            Progress::Stage(s) => println!("Host {s}"),
+        },
+        pending(),
+    );
+    let guest = async {
+        let c = rx.recv().await.unwrap();
+        pairing::connect(
+            &b,
+            Some(&c),
+            |p| {
+                if let Progress::Stage(s) = p {
+                    println!("Guest {s}")
+                }
+            },
+            pending(),
+        )
+        .await
+    };
+    let (mut h, mut g) = tokio::try_join!(host, guest)?;
+    h.compatibility.clone()?;
+    g.compatibility.clone()?;
+    use prism_netplay::trial::Trial;
+    tokio::try_join!(
+        Trial::prepare(&mut h, Role::Host, [1; 32], None, 18000, true),
+        Trial::prepare(&mut g, Role::Guest, [1; 32], None, 18000, true)
+    )?;
+    h.close().await;
+    g.close().await;
+    Ok(())
+}
+
 async fn pair(url: &str, host: Manifest, guest: Manifest) -> (ConnectedRoom, ConnectedRoom) {
     let invite = Invite::generate();
     let host_code = invite.clone();

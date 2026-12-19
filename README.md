@@ -2,9 +2,9 @@
 
 Prism is a Windows development preview. The standard launcher connects two players, negotiates Versus rules and runs an input and movement test over WebRTC.
 
-**[Private v1.10c trial](docs/private-trial.md)** — The separate `prism-versus.exe` test build connects two native v1.10c games over WebRTC for one Reimu vs. Marisa round. Both players need the same edition, either stock standalone or stock Steam. It checks the installations and adapter builds, agrees on the seed and delay, and compares confirmed gameplay hashes. Start here for a private test with a friend. Cross-country play and complete competitive rounds remain unverified.
+**[Private v1.10c trial](docs/private-trial.md)** — The separate `prism-versus.exe` test build connects two native v1.10c games over WebRTC for one Reimu vs. Marisa round. Stock Steam and standalone v1.10c can play each other. It checks the installations and adapter builds, agrees on the seed and delay, and compares confirmed gameplay hashes. Start here for a private test with a friend. Cross-country play and complete competitive rounds remain unverified.
 
-Press **D** in the trial launcher to choose a window size, borderless mode or fullscreen. Each player can use a different display mode. The game shows the start cue, input delay and peak rollback depth at the bottom left.
+Click **Host room** and **Copy code**, then send the code privately. Your friend pastes it and clicks **Join room**. Wait for **GO!** in the game. Use **Display** to change resolution or fullscreen. Each player can use a different display mode. The game shows the start cue, input delay and peak rollback depth at the bottom left.
 
 The [offline development module](docs/rollback.md#two-independent-games) can run two Steam v1.10c games side by side, synchronize their round seed, simulate delayed inputs and compare confirmed gameplay after native rollback. A third, independent game can replay the same inputs on time to check the result. The tests use scripted controls, close the games afterward and stay out of the preview package.
 
@@ -86,6 +86,12 @@ The experimental `stage-probe` command is for offline development on stock **sta
 On **Steam v1.10c**, the separate [offline rollback lab](docs/rollback.md#committing-late-inputs-to-a-live-match) can apply simulated late movement and fire to a running local match and check that the game continues from the correction. The standard preview package excludes this experimental module.
 
 Build the [private trial](docs/private-trial.md) with `./scripts/package-versus.ps1 -LoaderSource path/to/junowen` using the pinned checkout and compiled loader described in the guide. The script checks the exact loader digest and includes the loader source and license. The resulting `dist/Prism-Versus-Trial-win64.zip` contains no game files. After a trial, compare logs with `python scripts/verify-versus.py path/to/prism-lab.jsonl path/to/prism-guest.jsonl --export controls.json`. The export contains the seed, rules, delay and verified input prefix. Interrupted runs return a failure status even if that prefix matches.
+
+## Verify a private room
+
+The trial exchanges encrypted WebRTC descriptions through a [Magic Wormhole mailbox](https://magic-wormhole.readthedocs.io/en/latest/server-protocol.html) over WSS. The room code contains a fresh random key. The service sees connection metadata. Game packets travel between players. Both players can still set `PRISM_SIGNAL_URL` to use a separate Prism room server with TURN.
+
+With Steam selected as the default and the game closed in windowed mode, run `prism-versus.exe --room-test "PATH_TO_STANDALONE_FOLDER"` to test stock cross-play. It pairs through the live service, launches both installations and simulates 75 ms of additional input latency each way for a short bot round. A successful result checks local gameplay and real room setup. It cannot establish connectivity across two home routers.
 
 ## Host a signaling endpoint
 

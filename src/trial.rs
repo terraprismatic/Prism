@@ -487,8 +487,7 @@ mod tests {
     }
 }
 
-/// Local end-to-end smoke test with the same signaling payloads a player
-/// would exchange via files. No STUN service or room server required.
+/// Pass WebRTC descriptions directly between local peers without a service.
 pub async fn local_rooms(
     manifest: &crate::compatibility::Manifest,
 ) -> Result<(ConnectedRoom, ConnectedRoom)> {

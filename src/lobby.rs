@@ -49,7 +49,12 @@ impl Listing {
             )
     }
     pub fn compatible(&self, manifest: &Manifest) -> bool {
-        self.valid() && *self == Self::new(self.name.clone(), manifest, self.rules)
+        if !self.valid() || !manifest.supports_executable(self.executable) {
+            return false;
+        }
+        let mut expected = manifest.clone();
+        expected.executable = self.executable;
+        *self == Self::new(self.name.clone(), &expected, self.rules)
     }
     pub fn build(&self) -> String {
         identify(self.executable).map_or_else(
