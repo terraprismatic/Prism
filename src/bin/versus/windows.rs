@@ -6,6 +6,7 @@ use prism_netplay::{
     rooms::Role,
     trial::{Result, Trial, local_rooms},
 };
+use prism_th19::bridge::Pick;
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
@@ -188,7 +189,8 @@ impl Setup {
         Err("TH19 did not start the verified adapter in time".into())
     }
 
-    async fn archive(&self, logs: &Path, match_id: u64, failure: Option<&str>) -> Result<()> {
+    async fn archive(&self, logs: &Path, setup: &LogSetup, failure: Option<&str>) -> Result<()> {
+        let match_id = setup.id;
         let start = Instant::now();
         while !running_games()?.is_empty() {
             if start.elapsed() > Duration::from_secs(30) {
@@ -218,7 +220,8 @@ impl Setup {
                 // launcher can diagnose failures invisible to the adapter.
                 let header = serde_json::json!({
                     "event":"trial_log", "match_id":format!("{match_id:016x}"),
-                    "role":role, "launcher_error":failure
+                    "role":role, "launcher_error":failure, "host_ping_us":setup.host_ping_us,
+                    "auto_delay":setup.auto, "delay":setup.delay, "picks":setup.picks
                 });
                 writeln!(out, "{header}")?;
                 std::io::copy(&mut fs::File::open(&source)?, &mut out)?;
@@ -293,9 +296,17 @@ impl Drop for Staging<'_> {
     }
 }
 
+struct LogSetup {
+    id: u64,
+    host_ping_us: u64,
+    auto: bool,
+    delay: u8,
+    picks: [Pick; 2],
+}
+
 enum Mode {
-    Host(Option<u8>),
-    Join(String),
+    Host(Option<u8>, Pick),
+    Join(String, Pick),
     Local { full: bool },
     RoomTest { path: PathBuf, controls: bool },
 }
@@ -383,15 +394,27 @@ impl Session {
         ));
         writeln!(&self.log, "Adapter {}", hex::encode(setup.digest()))?;
         let mut other = None;
-        let role = if matches!(mode, Mode::Join(_)) {
+        let role = if matches!(mode, Mode::Join(..)) {
             Role::Guest
         } else {
             Role::Host
         };
         let delay = match &mode {
-            Mode::Host(d) => *d,
+            Mode::Host(d, _) => *d,
             Mode::Local { full } => Some(u8::from(!full)),
             _ => None,
+        };
+        let pick = match &mode {
+            Mode::Host(_, pick) | Mode::Join(_, pick) => *pick,
+            _ => Pick::DEFAULTS[0],
+        };
+        let test_picks = if test {
+            match env::var("PRISM_TEST_PICKS") {
+                Ok(raw) => serde_json::from_str::<[Pick; 2]>(&raw)?,
+                Err(_) => Pick::DEFAULTS,
+            }
+        } else {
+            Pick::DEFAULTS
         };
         let (mut room, mut second) = match mode {
             Mode::Local { .. } => {
@@ -433,7 +456,7 @@ impl Session {
             }
             request => {
                 let code = match &request {
-                    Mode::Join(code) => Some(code.as_str()),
+                    Mode::Join(code, _) => Some(code.as_str()),
                     _ => None,
                 };
                 self.status(if code.is_some() {
@@ -456,23 +479,25 @@ impl Session {
         ));
         let mut started = false;
         let mut other_started = false;
-        let mut match_id = None;
+        let mut log_setup = None;
         let result: Result<usize> = async {
             let (trial, guest) = if let Some(b) = &mut second {
                 let (host, guest) = tokio::try_join!(
-                    Trial::prepare(&mut room, Role::Host, setup.digest(), delay, limit, controls),
-                    Trial::prepare(b, Role::Guest, other.as_ref().unwrap_or(&setup).digest(), None, limit, controls)
+                    Trial::prepare(&mut room, Role::Host, setup.digest(), delay, limit, controls, test_picks[0]),
+                    Trial::prepare(b, Role::Guest, other.as_ref().unwrap_or(&setup).digest(), None, limit, controls, test_picks[1])
                 )?;
                 (host, Some(guest))
             } else {
                 let trial = tokio::select! {
                     _ = &mut cancel => return Err("Room cancelled".into()),
-                    trial = Trial::prepare(&mut room, role, setup.digest(), delay, ROUND_LIMIT, true) => trial?,
+                    trial = Trial::prepare(&mut room, role, setup.digest(), delay, ROUND_LIMIT, true, pick) => trial?,
                 };
                 (trial, None)
             };
-            match_id = Some(trial.match_id);
+            log_setup = Some(LogSetup {id:trial.match_id, host_ping_us:trial.host_ping_us, auto:trial.auto, delay:trial.delay, picks:trial.picks});
             self.status(format!("Match ID {:016x}", trial.match_id));
+            let [a,b] = trial.picks.map(|p|format!("{} card {}",Pick::CHARACTERS[p.character as usize],p.card+1));
+            self.status(format!("{a} vs {b}   Host {:.1} ms   {} delay {}",trial.host_ping_us as f64 / 1000., if trial.auto {"Auto"}else{"Manual"},trial.delay));
             let _ = self.events.send(Event::Starting);
             self.status(format!("Starting TH19 with {} frames of delay", trial.delay));
             let same_folder = guest.as_ref().filter(|_| other.is_none());
@@ -503,17 +528,21 @@ impl Session {
         }
         if started {
             self.status("Collecting match logs");
-            let id = match_id.ok_or("Missing match ID")?;
+            let details = log_setup.ok_or("Missing match ID")?;
             let failure = result.as_ref().err().map(ToString::to_string);
-            let first = setup.archive(&self.folder, id, failure.as_deref()).await;
+            let first = setup
+                .archive(&self.folder, &details, failure.as_deref())
+                .await;
             if other_started && let Some(guest) = other {
-                guest.archive(&self.folder, id, failure.as_deref()).await?;
+                guest
+                    .archive(&self.folder, &details, failure.as_deref())
+                    .await?;
             }
             first?;
             if result.is_err()
                 && let Some(reason) = ["host", "guest"]
                     .iter()
-                    .find_map(|role| game_failure(&match_log(&self.folder, id, role)))
+                    .find_map(|role| game_failure(&match_log(&self.folder, details.id, role)))
             {
                 return Err(reason.into());
             }

@@ -5,7 +5,7 @@ use crate::rooms::{ConnectedRoom, Role};
 use bincode::Options;
 use prism_rollback::{Rollback, Seat, Tick, recommended_delay};
 use prism_th19::{
-    bridge::{Digest, LIMIT, ROUND_LIMIT, Request, Score, TEST_TICKS, VERSION, WorldCheck},
+    bridge::{Digest, LIMIT, Pick, ROUND_LIMIT, Request, Score, TEST_TICKS, VERSION, WorldCheck},
     simulation::{Timeline, from_native},
     versus::Rules,
 };
@@ -30,6 +30,9 @@ enum Note {
     Setup {
         revision: u32,
         match_id: Option<u64>,
+        pick: Pick,
+        auto: bool,
+        ping_us: u64,
         adapter: Digest,
         delay: u8,
         seat: u8,
@@ -50,6 +53,9 @@ enum Note {
 }
 
 pub struct Trial {
+    pub host_ping_us: u64,
+    pub auto: bool,
+    pub picks: [Pick; 2],
     pub match_id: u64,
     pub delay: u8,
     pub listener: TcpListener,
@@ -67,6 +73,7 @@ impl Trial {
         requested: Option<u8>,
         ticks: usize,
         human: bool,
+        pick: Pick,
     ) -> Result<Self> {
         room.compatibility.clone()?;
         if room.rules != Rules::default() || !matches!(ticks, TEST_TICKS | ROUND_LIMIT) {
@@ -75,6 +82,7 @@ impl Trial {
         let seat = u8::from(role == Role::Guest);
         // Public log identifier, independent of the invitation and loopback token.
         let match_id = (role == Role::Host).then(rand::random::<u64>);
+        let ping_us = room.ping.as_micros().try_into()?;
         let proposal = requested.unwrap_or_else(|| recommended_delay(room.ping));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let remote = exchange(
@@ -82,6 +90,9 @@ impl Trial {
             Note::Setup {
                 revision: VERSION,
                 match_id,
+                pick,
+                auto: requested.is_none(),
+                ping_us,
                 adapter,
                 delay: proposal,
                 seat,
@@ -93,6 +104,9 @@ impl Trial {
         let Note::Setup {
             revision,
             match_id: peer_id,
+            pick: other_pick,
+            auto,
+            ping_us: other_ping,
             adapter: peer,
             delay,
             seat: other,
@@ -103,6 +117,8 @@ impl Trial {
             return Err("Expected trial handshake".into());
         };
         if revision != VERSION
+            || !pick.valid()
+            || !other_pick.valid()
             || adapter != peer
             || other != 1 - seat
             || ticks != limit
@@ -115,6 +131,21 @@ impl Trial {
         // Host owns the delay, both games verify it again in the initial digest.
         let delay = if role == Role::Host { proposal } else { delay };
         Ok(Self {
+            auto: if role == Role::Host {
+                requested.is_none()
+            } else {
+                auto
+            },
+            host_ping_us: if role == Role::Host {
+                ping_us
+            } else {
+                other_ping
+            },
+            picks: if role == Role::Host {
+                [pick, other_pick]
+            } else {
+                [other_pick, pick]
+            },
             match_id: match_id.xor(peer_id).ok_or("Wrong match ID authority")?,
             listener,
             role,
@@ -132,9 +163,10 @@ impl Trial {
         };
         let human = if self.human { "human\n" } else { "" };
         Ok(format!(
-            "offline-{side}-single-auto\nlive={}\n{human}delay={}\nbridge={},{:032x}\n",
+            "offline-{side}-single-auto\nlive={}\n{human}delay={}\npicks={}\nbridge={},{:032x}\n",
             self.ticks,
             self.delay,
+            serde_json::to_string(&self.picks)?,
             self.listener.local_addr()?.port(),
             self.token
         ))
@@ -739,10 +771,28 @@ mod integration {
         };
         let (mut a, mut b) = local_rooms(&manifest).await?;
         let (host, guest) = tokio::try_join!(
-            Trial::prepare(&mut a, Role::Host, [3; 32], Some(1), ticks, false),
-            Trial::prepare(&mut b, Role::Guest, [3; 32], None, ticks, false)
+            Trial::prepare(
+                &mut a,
+                Role::Host,
+                [3; 32],
+                Some(1),
+                ticks,
+                false,
+                Pick::DEFAULTS[1]
+            ),
+            Trial::prepare(
+                &mut b,
+                Role::Guest,
+                [3; 32],
+                None,
+                ticks,
+                false,
+                Pick::DEFAULTS[0]
+            )
         )?;
         assert_eq!(host.match_id, guest.match_id);
+        assert_eq!(host.picks, [Pick::DEFAULTS[1], Pick::DEFAULTS[0]]);
+        assert_eq!(host.picks, guest.picks);
         let (left, right, _, _) = tokio::try_join!(
             host.run(&mut a, |_| {}),
             guest.run(&mut b, |_| {}),

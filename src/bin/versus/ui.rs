@@ -14,7 +14,7 @@ pub(super) fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([596., 434.])
-            .with_min_inner_size([540., 420.]),
+            .with_min_inner_size([588., 420.]),
         ..Default::default()
     };
     eframe::run_native(
@@ -47,6 +47,7 @@ struct Launcher {
     edition: String,
     display: std::result::Result<String, String>,
     delay: Option<u8>,
+    picks: [Pick; 2],
     paste: String,
     code: Option<String>,
     copied: bool,
@@ -72,6 +73,34 @@ fn action(ui: &mut Ui, label: &str, color: Color32) -> bool {
     .clicked()
 }
 
+fn select_pick(ui: &mut Ui, seat: usize, pick: &mut Pick) {
+    ui.spacing_mut().item_spacing.x = 6.;
+    ui.label(
+        RichText::new(format!("P{}", seat + 1))
+            .color([MINT, LILAC][seat])
+            .strong()
+            .size(17.),
+    );
+    egui::ComboBox::from_id_salt(("character", seat))
+        .width(88.)
+        .selected_text(Pick::CHARACTERS[pick.character as usize])
+        .show_ui(ui, |ui| {
+            for (i, name) in Pick::CHARACTERS.iter().enumerate() {
+                ui.selectable_value(&mut pick.character, i as u8, *name);
+            }
+        });
+    egui::ComboBox::from_id_salt(("card", seat))
+        .width(82.)
+        .selected_text(format!("Card {}", pick.card + 1))
+        .show_ui(ui, |ui| {
+            for i in 0..Pick::CARD_COUNT {
+                ui.selectable_value(&mut pick.card, i, format!("Card {}", i + 1));
+            }
+        })
+        .response
+        .on_hover_text("Starting card by position in TH19's All list");
+}
+
 impl Launcher {
     fn new() -> Self {
         let mut app = Self {
@@ -79,6 +108,7 @@ impl Launcher {
             edition: String::new(),
             display: Ok(String::new()),
             delay: None,
+            picks: Pick::DEFAULTS,
             paste: String::new(),
             code: None,
             copied: false,
@@ -204,10 +234,10 @@ impl Launcher {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.set_height(36.);
-                ui.label(RichText::new("P1   Reimu").color(MINT).strong().size(18.));
+                select_pick(ui, 0, &mut self.picks[0]);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if action(ui, "Host room", MINT) {
-                        self.start(Mode::Host(self.delay));
+                        self.start(Mode::Host(self.delay, self.picks[0]));
                     }
                     egui::ComboBox::from_id_salt("delay")
                         .width(78.)
@@ -226,13 +256,13 @@ impl Launcher {
             ui.add_space(3.);
             ui.horizontal(|ui| {
                 ui.set_height(36.);
-                ui.label(RichText::new("P2   Marisa").color(LILAC).strong().size(18.));
+                select_pick(ui, 1, &mut self.picks[1]);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let join = action(ui, "Join room", LILAC);
                     let input = ui.add_sized(
                         [ui.available_width(), 36.],
                         egui::TextEdit::singleline(&mut self.paste)
-                            .hint_text("Paste room code")
+                            .hint_text("Room code")
                             .char_limit(96)
                             .vertical_align(egui::Align::Center),
                     );
@@ -243,7 +273,7 @@ impl Launcher {
                             self.error = true;
                             self.status = "Paste the code from your friend first.".into();
                         } else {
-                            self.start(Mode::Join(self.paste.trim().to_owned()));
+                            self.start(Mode::Join(self.paste.trim().to_owned(), self.picks[1]));
                         }
                     }
                 });
@@ -283,10 +313,7 @@ impl Launcher {
                 });
                 if self.playing {
                     ui.colored_label(MINT, "Keep TH19 focused. Wait for GO! in the bottom left.");
-                    ui.colored_label(
-                        SUB,
-                        "Use your normal P1 controls. First to win two rounds.",
-                    );
+                    ui.colored_label(SUB, "Use your normal P1 controls. First to win two rounds.");
                 }
             }
         });
@@ -333,7 +360,7 @@ impl Launcher {
                         ui.label(RichText::new("TH19   /   PRIVATE TRIAL").color(SUB).size(12.).strong());
                     });
                 });
-                ui.colored_label(SUB,"Lunatic     /     300 seconds     /     2 lives     /     1 round");
+                ui.colored_label(SUB,"Lunatic     /     300 seconds     /     2 lives     /     First to 2 wins");
                 ui.add_space(8.);
                 if active {self.active(ui);} else {self.home(ui);}
                 ui.add_space(6.);
@@ -341,7 +368,7 @@ impl Launcher {
                 if !active && !self.status.is_empty() {
                     ui.colored_label(if self.error {ERROR} else {MINT},&self.status);
                 } else if !active {
-                    ui.colored_label(SUB,"Host and share one code, or paste a code to join. TH19 starts automatically.");
+                    ui.colored_label(SUB,"Choose your character and card on the row you use. P1 hosts and P2 joins.");
                 }
                 if let Some(path)=&self.logs {
                     if ui.button("Open logs").clicked() {
@@ -415,7 +442,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         assert!(app.error && app.code.is_none() && app.updates.is_none());
         assert_eq!(app.status, "Check failed");
-        click(&mut app, &ctx, 240., 199.);
+        click(&mut app, &ctx, 325., 199.);
         frame(&mut app, &ctx, vec![egui::Event::Paste(code.into())]);
         assert_eq!(app.paste, code);
     }
@@ -446,7 +473,7 @@ mod tests {
         }
         let log = fs::read_to_string(app.logs.as_ref().unwrap().join("session.txt")).unwrap();
         assert!(log.contains("Waiting for your friend") && !log.contains(&code));
-        click(&mut app, &ctx, 240., 199.);
+        click(&mut app, &ctx, 325., 199.);
         frame(&mut app, &ctx, vec![egui::Event::Paste("typo".into())]);
         click(&mut app, &ctx, 490., 199.);
         assert!(app.updates.is_some());

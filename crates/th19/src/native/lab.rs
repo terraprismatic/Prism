@@ -34,6 +34,12 @@ const TRIAL_CARD: layout::CallSite = layout::CallSite {
     instruction: [0xe8, 0x03, 0x6a, 0xf2, 0xff],
     ..TRIAL_CHARACTER
 };
+const TRIAL_GUEST_CHARACTER: layout::CallSite = layout::CallSite {
+    name: "trial_guest_character_cursor",
+    rva: 0x1569cf,
+    instruction: [0xe8, 0x9c, 0x3c, 0xeb, 0xff],
+    ..TRIAL_CHARACTER
+};
 type SelectCursor = unsafe extern "thiscall" fn(usize, u32) -> u32;
 
 // The Versus rematch path destroys the old stage at 0x132f8f then
@@ -54,27 +60,76 @@ unsafe extern "C" fn trial_reset() {
     }
 }
 
-fn trial_selection(base: usize) -> bool {
-    AUTO_MENU.load(Ordering::Relaxed)
+fn trial_selection(base: usize) -> Option<[crate::bridge::Pick; 2]> {
+    if AUTO_MENU.load(Ordering::Relaxed)
         && crate::observe::word(&LocalMemory, base + layout::MODE) == Some(2)
         && crate::observe::word(&LocalMemory, base + layout::MATCHUP) == Some(0)
+    {
+        Some(MODE.get()?.network()?.picks)
+    } else {
+        None
+    }
 }
 
 unsafe extern "thiscall" fn trial_character(cursor: usize, index: u32) -> u32 {
     let base = lab_base();
-    if trial_selection(base) {
+    let index = if let Some(picks) = trial_selection(base) {
         crate::stage::replay::network::trial_rules(base);
-    }
+        trial_pick(base, 0, picks[0])
+    } else {
+        index
+    };
     // SAFETY: Forward the original cursor and index to the checked thiscall.
     unsafe {
         std::mem::transmute::<usize, SelectCursor>(base + TRIAL_CHARACTER.target)(cursor, index)
     }
 }
 
+fn trial_pick(base: usize, side: usize, pick: crate::bridge::Pick) -> u32 {
+    let index = u32::from(pick.character);
+    // SAFETY: Same active character slot that TH19 writes immediately
+    // before the cursor call. Neither cursor modifies the saved profile.
+    let address = base + layout::VERSUS_GLOBALS + side * 0xc8 + 0xc;
+    unsafe { (address as *mut u32).write_volatile(index) };
+    index
+}
+
+unsafe extern "thiscall" fn trial_guest_character(cursor: usize, saved: u32) -> u32 {
+    let base = lab_base();
+    let index = if let Some(picks) = trial_selection(base) {
+        trial_pick(base, 1, picks[1])
+    } else {
+        saved
+    };
+    // SAFETY: Same verified cursor routine as P1.
+    unsafe {
+        std::mem::transmute::<usize, SelectCursor>(base + TRIAL_GUEST_CHARACTER.target)(
+            cursor, index,
+        )
+    }
+}
+
 unsafe extern "thiscall" fn trial_card(cursor: usize, saved: u32) -> u32 {
     let base = lab_base();
     // TH19 retains a cursor independently of the active card word.
-    let index = if trial_selection(base) { 0 } else { saved };
+    let index = if let Some(picks) = trial_selection(base) {
+        // The selector at +0x1c0 references the seat root via +0x17dc.
+        // Use its actual side even if the two selectors initialize in reverse.
+        let stats = cursor
+            .checked_add(0x17dc - 0x1c0)
+            .and_then(|addr| crate::observe::word(&LocalMemory, addr))
+            .and_then(|p| (p as usize).checked_add(0x2c))
+            .and_then(|addr| crate::observe::word(&LocalMemory, addr));
+        let side =
+            (0..2).find(|&i| stats == Some((base + layout::VERSUS_GLOBALS + i * 0xc8) as u32));
+        let Some(side) = side else {
+            report(json!({"event":"replay_end","result":{"Err":"unknown card selector side"}}));
+            std::process::exit(1);
+        };
+        picks[side].card.into()
+    } else {
+        saved
+    };
     // SAFETY: Same verified cursor routine at the card initialization call.
     unsafe { std::mem::transmute::<usize, SelectCursor>(base + TRIAL_CARD.target)(cursor, index) }
 }
@@ -192,6 +247,7 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
     let seed = config.seed;
     let network = |seat, audit| {
         Some(Mode::Network(crate::stage::replay::network::Settings {
+            picks: config.picks.unwrap_or(crate::bridge::Pick::DEFAULTS),
             human: config.human,
             delay: config.delay,
             seat,
@@ -282,6 +338,7 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
     if config.bridge.is_some() {
         sites.push((hud::TEXT_PASS, hud::draw as *const ()));
         sites.push((TRIAL_CHARACTER, trial_character as *const ()));
+        sites.push((TRIAL_GUEST_CHARACTER, trial_guest_character as *const ()));
         sites.push((TRIAL_CARD, trial_card as *const ()));
         sites.push((TRIAL_RESET, trial_reset as *const ()));
     }
@@ -299,7 +356,12 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
                 ),
                 (0x13c59c, 0xb9f00, "reimu_shake", shake::start as *const ()),
                 (0x13da3c, 0xb9f00, "marisa_shake", shake::start as *const ()),
-                (0x102e67, 0xb9f00, "script_shake", shake::script as *const ()),
+                (
+                    0x102e67,
+                    0xb9f00,
+                    "script_shake",
+                    shake::script as *const (),
+                ),
             ] {
                 let mut instruction = [0xe8, 0, 0, 0, 0];
                 instruction[1..]
@@ -691,7 +753,7 @@ fn menu_input(base: usize) {
     };
     if let Some(settings) = MODE.get().and_then(|m| m.network()) {
         if settings.bridge.is_some() && screen == 11 {
-            crate::stage::replay::network::trial_cards(base);
+            crate::stage::replay::network::trial_cards(base, settings.picks);
         }
         if action == [0, 1, 0] {
             crate::stage::replay::network::prepare(base, settings);

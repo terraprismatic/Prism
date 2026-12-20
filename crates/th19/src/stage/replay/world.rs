@@ -212,11 +212,35 @@ impl World {
     // On v1.10c the firing loop at 0x14e808 walks a separate list, even
     // when both player selection words at +0x94 are zero. Compare the
     // equipped classes, independent of process addresses, before GO.
-    pub(super) fn starting_cards(&self, memory: &impl GameMemory, base: usize) -> Result<[u32; 2]> {
-        if self.players.iter().any(|player| player[1] != 0) {
-            return Err("unexpected starting card index");
+    pub(super) fn starting_cards(
+        &self,
+        memory: &impl GameMemory,
+        base: usize,
+        picks: [crate::bridge::Pick; 2],
+    ) -> Result<[u32; 2]> {
+        if self
+            .players
+            .iter()
+            .zip(picks)
+            .any(|(player, p)| player[..2] != [i32::from(p.character), i32::from(p.card)])
+        {
+            report(json!({"event":"selection_mismatch","expected":picks,"players":self.players}));
+            return Err("unexpected starting character or card");
         }
-        Self::equipped_cards(memory, base)
+        let actual = Self::equipped_cards(memory, base)?;
+        // First three entries of the vanilla v1.10c All list. The
+        // selector index alone does not guarantee the firing class.
+        const CLASSES: [u32; crate::bridge::Pick::CARD_COUNT as usize] =
+            [0x1a823c, 0x1a81dc, 0x1a817c];
+        if picks
+            .iter()
+            .zip(actual)
+            .any(|(p, c)| CLASSES.get(usize::from(p.card)) != Some(&c))
+        {
+            report(json!({"event":"card_mismatch","picks":picks,"equipped":actual}));
+            return Err("equipped card differs from the agreed choice");
+        }
+        Ok(actual)
     }
 
     fn equipped_cards(memory: &impl GameMemory, base: usize) -> Result<[u32; 2]> {

@@ -4,7 +4,33 @@ use crate::simulation::Timeline;
 use prism_rollback::MAX_PREDICTION;
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pick {
+    pub character: u8,
+    pub card: u8,
+}
+
+impl Pick {
+    pub const DEFAULTS: [Self; 2] = [
+        Self {
+            character: 0,
+            card: 0,
+        },
+        Self {
+            character: 1,
+            card: 0,
+        },
+    ];
+    pub const CHARACTERS: [&str; 2] = ["Reimu", "Marisa"];
+    pub const CARD_COUNT: u8 = 3;
+
+    pub fn valid(self) -> bool {
+        usize::from(self.character) < Self::CHARACTERS.len() && self.card < Self::CARD_COUNT
+    }
+}
 pub const TEST_TICKS: usize = 300;
 // TH19's countdown stops for cut-ins. This is a watchdog, not the timer.
 pub const ROUND_LIMIT: usize = 36_000;

@@ -83,6 +83,12 @@ def verify_round(host, guest, score):
             raise ValueError(f"Different {field} at setup")
     if a.get("equipped_cards") != b.get("equipped_cards"):
         raise ValueError("Different equipped ability cards at setup")
+    if a.get("picks") != b.get("picks"):
+        raise ValueError("Different character or card choices")
+    if a.get("picks") is not None:
+        expected = [[p["character"], p["card"]] for p in a["picks"]]
+        if expected != [p[:2] for p in a["initial"]["players"]]:
+            raise ValueError("Game loaded a different character or card")
     matched = min(len(left), len(right))
     complete = one and two and one["event"] == two["event"]
     if complete:

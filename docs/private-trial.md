@@ -3,14 +3,17 @@
 1. Both players close TH19, extract the same zip and open prism-versus.exe.
    Use clean v1.10c. Steam and standalone can play each other.
    If needed, choose Game folder once.
-2. Host clicks Host room, then Copy code. Send the code privately.
-3. Guest pastes it and clicks Join room. Both games start automatically.
+2. Host chooses a character and card on the P1 row, clicks Host room,
+   then Copy code. Send the code privately.
+3. Guest chooses a character and card on the P2 row, pastes the code
+   and clicks Join room. Both games start automatically.
    Focus TH19. Both players use their P1 controls. You can hold a
    direction during WAIT. Prism starts applying inputs at GO!
 
-Host plays Reimu. Guest plays Marisa. First to win two rounds on Lunatic,
-with 300 seconds and two lives per round. Both sides use the All card
-rule with the first card selected.
+Each player chooses Reimu or Marisa and one of the first three cards
+in the game's All list. Card 1 is the original trial default. Each
+player controls only their own selection. The picks stay fixed for the
+match. First to win two rounds on Lunatic, 300 seconds and two lives per round.
 Your saved rules stay unchanged. TH19 closes after the test. For a rematch, make a new room.
 
 If it stops early, click Open logs. Keep that folder from both PCs.
@@ -29,6 +32,10 @@ and affected parts of the game in session.txt.
   including predictions. U/D/L/R mean direction, S shot, C charge,
   B bomb and F focus. A dash means neutral.
   Auto delay is the default. The host can pick 0 to 9 frames.
+  Auto estimates one-way travel from the host's setup ping and budgets
+  four frames for rollback. Zero delay is expected up to about 133 ms
+  round trip. The header in both logs records the host's ping in
+  microseconds, the selected delay and whether Auto was used.
 - Display opens the game's settings. Turn off "Ask each startup time"
   and use frame skip 0. Both players can choose different display modes.
 - Steam users should be signed in. Extract Prism outside the game folder.

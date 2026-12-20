@@ -1,7 +1,7 @@
 //! Steam replay adapter. The private trial delegates its GGRS seat to
 //! the local launcher. Checkpoints stay in the game process.
 use super::*;
-use crate::bridge::{Decision, ROUND_LIMIT, Request, TEST_TICKS};
+use crate::bridge::{Decision, Pick, ROUND_LIMIT, Request, TEST_TICKS};
 use crate::input::InputBlock;
 use crate::netlab::{
     BASE_RTT_MS, Match, Script, Stats, TAIL,
@@ -12,6 +12,7 @@ use std::net::{Ipv4Addr, TcpListener};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Settings {
+    pub picks: [Pick; 2],
     pub delay: Option<u8>,
     pub human: bool,
     pub seat: usize,
@@ -66,6 +67,7 @@ pub(crate) fn listen() -> Result<u16> {
 }
 
 pub(crate) struct Config<'a> {
+    pub picks: Option<[Pick; 2]>,
     pub delay: Option<u8>,
     pub p1: Option<Vec<u8>>,
     pub human: bool,
@@ -81,6 +83,7 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
     let mut lines = text.lines();
     let mode = lines.next()?;
     let mut config = Config {
+        picks: None,
         delay: None,
         mode,
         human: false,
@@ -148,6 +151,11 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
                 return None;
             }
             config.tape = Some(inputs);
+        } else if let Some(raw) = line.strip_prefix("picks=") {
+            let picks: [Pick; 2] = serde_json::from_str(raw).ok()?;
+            if !picks.into_iter().all(Pick::valid) || config.picks.replace(picks).is_some() {
+                return None;
+            }
         } else if let Some(raw) = line.strip_prefix("bridge=") {
             let (port, key) = raw.split_once(',')?;
             let port = port.parse::<u16>().ok()?;
@@ -214,7 +222,9 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
     {
         return None;
     }
-    if config.script == Script::Live(ROUND_LIMIT) && config.bridge.is_none() {
+    if (config.script == Script::Live(ROUND_LIMIT) || config.picks.is_some())
+        && config.bridge.is_none()
+    {
         return None;
     }
     if live && config.pair.is_none() && config.bridge.is_none() {
@@ -269,17 +279,17 @@ pub(crate) fn trial_rules(base: usize) {
     write_rules(base, crate::versus::Rules::default());
 }
 
-pub(crate) fn trial_cards(base: usize) {
+pub(crate) fn trial_cards(base: usize, picks: [Pick; 2]) {
     if crate::versus::Rules::read(&crate::native::LocalMemory, base)
         != Some(crate::versus::Rules::default())
     {
         end(Err("trial rules changed entering character selection"));
     }
-    for side in 0..2 {
+    for (side, pick) in picks.iter().enumerate() {
         // SAFETY: The same active card indices read in World::read. Do
         // not edit the saved VS profile or its card selection history.
         let addr = base + layout::VERSUS_GLOBALS + side * 0xc8 + 0x94;
-        unsafe { (addr as *mut u32).write_volatile(0) };
+        unsafe { (addr as *mut u32).write_volatile(pick.card.into()) };
     }
 }
 
@@ -614,7 +624,7 @@ impl Run {
             }
             let initial = world::World::read(present, base)?;
             let cards = if settings.bridge.is_some() {
-                Some(initial.starting_cards(memory, base)?)
+                Some(initial.starting_cards(memory, base, settings.picks)?)
             } else {
                 None
             };
@@ -623,7 +633,7 @@ impl Run {
                 json!({"event":"network_start","round":self.score.round(),"score":self.score,"frame":now.frame,"seat":seat,"bridge":settings.bridge.is_some(),"base_rtt_ms":settings.bridge.is_none().then_some(BASE_RTT_MS),
                 "seed":seed,"seed_override":settings.seed.is_some() || ((settings.pair.is_some() || settings.bridge.is_some()) && seat==1),
                 "paired":settings.pair.is_some(),"pipeline":if settings.pair.is_some() {PIPELINE} else {0},"reference":reference,
-                "rules":rules,"equipped_cards":cards,"initial":initial,"duel":duel,"live_pair":matches!(script,Script::Live(_)),"human_p1":settings.human,"recorded_p1_ticks":P1_RECORDING.get().map(Vec::len),"tape":crate::netlab::TAPE.get(),
+                "rules":rules,"picks":settings.bridge.map(|_| settings.picks),"equipped_cards":cards,"initial":initial,"duel":duel,"live_pair":matches!(script,Script::Live(_)),"human_p1":settings.human,"recorded_p1_ticks":P1_RECORDING.get().map(Vec::len),"tape":crate::netlab::TAPE.get(),
                 "delay":delay,"ticks":script.ticks(),"single_pass":!audit}),
             );
             let driver = if settings.pair.is_some() || settings.bridge.is_some() {
@@ -1060,6 +1070,22 @@ mod tests {
     fn bridge_is_exclusive_and_needs_an_agreed_delay() {
         let marker = "offline-guest-single-auto\nlive=300\nhuman\ndelay=2\nbridge=9123,0123456789abcdef0123456789abcdef";
         assert!(parse_marker(marker).unwrap().bridge.is_some());
+        let picks = [
+            Pick {
+                character: 1,
+                card: 2,
+            },
+            Pick {
+                character: 0,
+                card: 1,
+            },
+        ];
+        let encoded = serde_json::to_string(&picks).unwrap();
+        let good = format!("{marker}\npicks={encoded}");
+        assert_eq!(parse_marker(&good).unwrap().picks, Some(picks));
+        assert!(parse_marker(&format!("{good}\npicks={encoded}")).is_none());
+        assert!(parse_marker(&good.replace("\"character\":1", "\"character\":2")).is_none());
+        assert!(parse_marker(&good.replace("\"card\":2", "\"card\":3")).is_none());
         for bad in [
             marker.replace("9123,", "0,"),
             marker.replace("delay=2\n", ""),
