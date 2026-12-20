@@ -7,14 +7,6 @@ use prism_th19::observe::{Round, VersusJournal, update_tasks, word};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
-pub fn observe(pid: u32, seconds: u64, delay: usize) -> Result<(), Box<dyn std::error::Error>> {
-    if !(1..=prism_netplay::rollback::MAX_PREDICTION).contains(&delay) {
-        return Err("Packet delay must be 1 through 8 ticks".into());
-    }
-    let (process, base) = checked_game(pid, seconds)?;
-    observe_game(process, base, seconds, delay)
-}
-
 fn checked_game(pid: u32, seconds: u64) -> Result<(Process, usize), Box<dyn std::error::Error>> {
     if !(1..=120).contains(&seconds) {
         return Err("Observe duration must be 1–120 seconds".into());
@@ -117,12 +109,11 @@ pub fn stage(pid: u32, seconds: u64) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn observe_game(
-    process: Process,
-    base: usize,
-    seconds: u64,
-    delay: usize,
-) -> Result<(), Box<dyn std::error::Error>> {
+pub fn observe(pid: u32, seconds: u64, delay: usize) -> Result<(), Box<dyn std::error::Error>> {
+    if !(1..=prism_netplay::rollback::MAX_PREDICTION).contains(&delay) {
+        return Err("Packet delay must be 1 through 8 ticks".into());
+    }
+    let (process, base) = checked_game(pid, seconds)?;
     let until = Instant::now() + Duration::from_secs(seconds);
     let mut last_mode = None;
     let mut last_rules = None;

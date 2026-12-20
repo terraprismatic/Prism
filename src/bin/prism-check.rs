@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use prism_netplay::compatibility::{Manifest, identify};
@@ -10,7 +10,8 @@ use prism_netplay::installation::{Installation, Profile, profiles};
 mod steam_observer;
 
 fn main() -> ExitCode {
-    match run(std::env::args_os().skip(1).collect()) {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}");
@@ -19,9 +20,9 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
+fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     let help = "Usage:\n  prism-check benchmark\n  prism-check versus PID RULES.json\n  prism-check profiles GAME_FOLDER\n  prism-check inspect GAME_FOLDER [PROFILE]\n  prism-check compare LOCAL.json PEER.json\n  prism-check probe GAME_FOLDER PROFILE PRISM_TH19.dll STAGE_PARENT\n  prism-check stage-probe GAME_FOLDER Stock PRISM_TH19.dll STAGE_PARENT\n  prism-check rules-probe GAME_FOLDER PRISM_TH19.dll STAGE_PARENT RULES.json\n  prism-check rollback-layout GAME_FOLDER\n  prism-check observe PID SECONDS [PACKET_DELAY_TICKS]\n  prism-check stage PID SECONDS";
-    match args.as_slice() {
+    match args {
         #[cfg(windows)]
         [command, pid, path] if command == "versus" => {
             use prism_th19::versus::{MatchCheck, Rules};
@@ -146,6 +147,5 @@ fn arg_profile(name: Option<&OsString>) -> Result<Profile, Box<dyn std::error::E
 }
 
 fn parse_manifest(path: &Path) -> Result<Manifest, Box<dyn std::error::Error>> {
-    let path = PathBuf::from(path);
     Ok(serde_json::from_reader(std::fs::File::open(path)?)?)
 }
