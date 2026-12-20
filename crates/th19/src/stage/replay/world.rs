@@ -163,9 +163,16 @@ fn attack_hash(stage: &Stage, base: usize, root: usize) -> Result<(usize, String
             stage,
             address,
             &[
-                0x10, 0x14, 0x18, 0x40, 0x4c, 0x54, 0x58, 0x5c, 0x60, 0x6c, 0x70, 0x74, 0x78, 0x774,
+                0x10, 0x14, 0x18, 0x40, 0x4c, 0x54, 0x58, 0x5c, 0x60, 0x6c,
             ],
         )?;
+        // Reimu's small attack writes screen-space X/Y at 0x13be78
+        // and 0x13be89 using the local display scale. Keep these in
+        // rollback snapshots, but compare the world coordinates above.
+        if class != 0x1a8ad4 {
+            digest_fields(&mut hash, stage, address, &[0x70, 0x74])?;
+        }
+        digest_fields(&mut hash, stage, address, &[0x78, 0x774])?;
         count += 1;
         if count > MAX_ENEMIES {
             return Err("cyclic attack list");

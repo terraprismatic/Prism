@@ -7,8 +7,10 @@
 3. Guest pastes the code and clicks Join room. Both games start
    automatically. Focus TH19 and wait for character select.
 4. Use your usual P1 controls in TH19. The host controls P1 and the
-   guest controls P2. Tap left or right to change characters. Hold focus
-   and tap left or right to change cards. Press shot to confirm. You can
+   guest controls P2. Tap either arrow left or right to switch characters.
+   Hold focus and tap left or right to change cards, or tap focus on its
+   own to step through them. Shift also works as focus on this screen.
+   Press shot to confirm. You can
    undo with bomb until both players confirm. You have about three minutes.
 5. Prism checks both choices and starts the round. You can hold a
    direction during WAIT. Play begins at GO!

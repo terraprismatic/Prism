@@ -12,6 +12,7 @@ struct Menu {
     tick: usize,
     last: Option<Selection>,
     held: [u8; 2],
+    focus_tap: [bool; 2],
     done: bool,
 }
 
@@ -57,15 +58,22 @@ fn buttons(pick: Pick, ready: bool, input: u8, previous: u8) -> u8 {
     if ready {
         return pressed & 6;
     }
-    let (index, count) = if input & 8 != 0 {
-        (pick.card, Pick::CARD_COUNT)
+    if pressed & 0xf0 == 0 {
+        return pressed & 1;
+    }
+    // Both directions cycle the two supported characters. At either
+    // end of the three-card list step inward instead of dropping a press.
+    if input & 8 == 0 {
+        return if pick.character == 0 { 128 } else { 64 };
+    }
+    card_step(pick, pressed & 0x50 != 0)
+}
+
+fn card_step(pick: Pick, left: bool) -> u8 {
+    if pick.card + 1 == Pick::CARD_COUNT || (left && pick.card > 0) {
+        72
     } else {
-        (pick.character, Pick::CHARACTERS.len() as u8)
-    };
-    match input & 0xc0 {
-        64 if index > 0 && pressed & 64 != 0 => input & 0xc8,
-        128 if index + 1 < count && pressed & 128 != 0 => input & 0xc8,
-        _ => pressed & 1,
+        136
     }
 }
 
@@ -94,6 +102,35 @@ fn scripted(tick: usize, state: Selection, settings: Settings) -> u8 {
         if target.card > pick.card { 136 } else { 72 }
     } else {
         1
+    }
+}
+
+// Some two-player keyboard layouts route arrows outside the P1 block.
+// Offer the stock navigation keys only while this game owns focus.
+fn navigation_keys() -> u8 {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetForegroundWindow() -> usize;
+        fn GetWindowThreadProcessId(window: usize, pid: *mut u32) -> u32;
+        fn GetAsyncKeyState(key: i32) -> i16;
+    }
+    let mut pid = 0;
+    // SAFETY: The process ID output is writable and the five VK codes
+    // below are fixed. No text input or gameplay keys are queried.
+    unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+        if pid != std::process::id() {
+            return 0;
+        }
+        [(0x10, 8), (0x25, 64), (0x26, 16), (0x27, 128), (0x28, 32)]
+            .into_iter()
+            .fold(0, |mask, (vk, bit)| {
+                if GetAsyncKeyState(vk) < 0 {
+                    mask | bit
+                } else {
+                    mask
+                }
+            })
     }
 }
 
@@ -148,7 +185,12 @@ pub(super) fn poll(base: usize, settings: Settings) -> Result<bool> {
             let raw = crate::observe::word(&LocalMemory, base + layout::P1_INPUT)
                 .ok_or("missing local menu poll")?;
             // TH19 accepts both the local shot binding and menu confirm.
-            raw as u8 | u8::from(raw & 0x80000 != 0)
+            let shared = crate::observe::word(&LocalMemory,base+layout::P1_INPUT+2*layout::INPUT_BLOCK_LEN).unwrap_or_default();
+            let sample = raw as u8 | (shared as u8 & 0xf8) | navigation_keys() | u8::from(raw & 0x80000 != 0);
+            if sample != menu.held[settings.seat] && sample != 0 {
+                report(json!({"event":"menu_sample","tick":menu.tick,"local":raw & 255,"shared":shared & 255}));
+            }
+            sample
         } else {
             scripted(menu.tick, state, settings)
         };
@@ -158,7 +200,17 @@ pub(super) fn poll(base: usize, settings: Settings) -> Result<bool> {
         let action = if menu.tick < 30 {
             [0; 2]
         } else {
-            std::array::from_fn(|i| buttons(state.picks[i], state.ready[i], pair[i], menu.held[i]))
+            std::array::from_fn(|i| {
+                let input = pair[i];
+                let prior = menu.held[i];
+                let tap = menu.focus_tap[i] && input == 0;
+                menu.focus_tap[i] = !state.ready[i] && input == 8 && (prior & 8 == 0 || menu.focus_tap[i]);
+                if tap && !state.ready[i] {
+                    card_step(state.picks[i], false)
+                } else {
+                    buttons(state.picks[i], state.ready[i], input, prior)
+                }
+            })
         };
         menu.held = pair;
         hud::select(settings.seat, state, menu.tick >= 30);
@@ -201,5 +253,7 @@ mod tests {
         assert_eq!(buttons(last, false, 4, 0), 0);
         assert_eq!(buttons(first, false, 136, 0), 136);
         assert_eq!(buttons(last, false, 64, 0), 64);
+        assert_eq!(buttons(first, false, 64, 0), 128);
+        assert_eq!(buttons(last, false, 128, 0), 64);
     }
 }
