@@ -442,7 +442,8 @@ struct Session {
 
 impl Session {
     fn start(events: Events) -> Result<Self> {
-        let folder = directory()?.join("logs").join(format!(
+        let root = directory()?;
+        let folder = root.join("logs").join(format!(
             "{}-{:08x}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
@@ -459,6 +460,12 @@ impl Session {
             log,
             began: Instant::now(),
         };
+        if let Ok(info) = fs::read_to_string(root.join("BUILD.txt"))
+            && let Some(build_id) = info.lines().next()
+            && !build_id.is_empty()
+        {
+            session.status(format!("Prism build {build_id}"));
+        }
         session.status("Checking TH19 v1.10c and game files");
         Ok(session)
     }

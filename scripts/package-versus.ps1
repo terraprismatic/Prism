@@ -4,6 +4,16 @@ $ErrorActionPreference = 'Stop'
 $stage = $null
 Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 try {
+    $prismRevision = git rev-parse HEAD
+    if ($LASTEXITCODE) { throw 'Could not identify the Prism revision' }
+    $prismChanges = git status --porcelain
+    if ($LASTEXITCODE) { throw 'Could not check for local Prism changes' }
+    $prismBuiltAt = [DateTime]::UtcNow
+    $buildId = $prismBuiltAt.ToString('yyyyMMdd-HHmmss') + '-' + $prismRevision.Substring(0, 8)
+    if ($prismChanges) {
+        $buildId += '-dirty'
+    }
+
     $revision = 'db097d8898623283d48a820acc121303cd60f8dc'
     $source = (Get-Item -LiteralPath $LoaderSource).FullName
     if ((git -C $source rev-parse HEAD) -ne $revision -or (git -C $source status --porcelain --untracked-files=no)) {
@@ -20,7 +30,7 @@ try {
     $stageRoot = (Get-Item -LiteralPath 'target').FullName
     $stage = (New-Item -ItemType Directory -Path (Join-Path $stageRoot ('versus-package-' + [guid]::NewGuid()))).FullName
     $dist = (New-Item -ItemType Directory -Path dist -Force).FullName
-    $package = Join-Path $dist 'Prism-Versus-Trial-win64.zip'
+    $package = Join-Path $dist "Prism-Versus-Trial-win64-$buildId.zip"
     Copy-Item -LiteralPath $loader -Destination "$stage/th19loader.dll"
     Copy-Item -LiteralPath "$source/LICENSE" -Destination "$stage/th19loader-LICENSE.txt"
     git -C $source archive --format=zip "--output=$stage/th19loader-source.zip" $revision
@@ -29,7 +39,12 @@ try {
     Copy-Item -LiteralPath 'target/i686-pc-windows-msvc/release/prism_th19.dll' -Destination "$stage/th19_prism.dll"
     Copy-Item -LiteralPath 'LICENSE' -Destination "$stage/Prism-LICENSE.txt"
     Copy-Item -LiteralPath 'docs/private-trial.md' -Destination "$stage/START-HERE.txt"
-    Compress-Archive -Path "$stage/*" -DestinationPath $package -Force
+    @(
+        $buildId
+        "Prism revision $prismRevision"
+        "Build started $($prismBuiltAt.ToString('u'))"
+    ) | Set-Content -LiteralPath "$stage/BUILD.txt" -Encoding ascii
+    Compress-Archive -LiteralPath (Get-ChildItem -LiteralPath $stage -File).FullName -DestinationPath $package
     Get-FileHash -LiteralPath $package
 } finally {
     Pop-Location

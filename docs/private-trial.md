@@ -1,6 +1,7 @@
 # Prism Versus | Play a friend
 
 1. Both players close TH19, extract the same zip and open prism-versus.exe.
+   Match the build ID in the ZIP name or the first line of BUILD.txt.
    Use clean v1.10c. Steam and standalone can play each other.
    If needed, choose Game folder once.
 2. Host clicks Host room, then Copy code. Send the code privately.
@@ -39,7 +40,8 @@ launching Prism. This stops both games at the first mismatch.
 Click Open logs. Share session.txt and the matching diagnostic files from
 both PCs, for example prism-1234567890abcdef-host.jsonl.gz and
 prism-1234567890abcdef-guest.jsonl.gz. The ID is independent of the room
-code. The logs use gzip and contain JSON lines. Prism compresses them after
+code. The build ID is recorded in session.txt. The logs use gzip and
+contain JSON lines. Prism compresses them after
 the game closes, so the temporary game log can still be large.
 
 The smaller .inputs.jsonl.gz file records each round's starting data and
