@@ -348,7 +348,7 @@ impl Launcher {
                 }
                 if let Some(path)=&self.logs {
                     if ui.button("Open logs").clicked() {
-                        let _=Command::new("explorer.exe").arg(path).spawn();
+                        let _=Command::new("explorer.exe").arg("/select,").arg(path).spawn();
                     }
                 } else {
                     let info = if env::var_os("PRISM_SIGNAL_URL").is_some() {
@@ -447,7 +447,7 @@ mod tests {
             }
             sleep(Duration::from_millis(100)).await;
         }
-        let log = fs::read_to_string(app.logs.as_ref().unwrap().join("session.txt")).unwrap();
+        let log = fs::read_to_string(app.logs.as_ref().unwrap()).unwrap();
         assert!(log.contains("Waiting for your friend") && !log.contains(&code));
         click(&mut app, &ctx, 325., 199.);
         frame(&mut app, &ctx, vec![egui::Event::Paste("typo".into())]);
@@ -460,7 +460,7 @@ mod tests {
             }
             sleep(Duration::from_millis(100)).await;
         }
-        let log = fs::read_to_string(app.logs.as_ref().unwrap().join("session.txt")).unwrap();
+        let log = fs::read_to_string(app.logs.as_ref().unwrap()).unwrap();
         assert!(app.error && log.contains("Paste the complete code") && !log.contains("typo"));
     }
 }

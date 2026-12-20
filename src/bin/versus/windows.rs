@@ -218,7 +218,7 @@ impl Setup {
                 let path = match_log(logs, match_id, role);
                 let mut out = gzip(&path)?;
                 let mut replay = gzip(
-                    &path.with_file_name(format!("prism-{match_id:016x}-{role}.inputs.jsonl.gz")),
+                    &path.with_file_name(format!("{match_id:016x}-inputs-{role}.jsonl.gz")),
                 )?;
                 let full = env::var_os("PRISM_FULL_LOG").is_some();
                 // Keep the ID even if somebody renames the download. The
@@ -245,7 +245,7 @@ impl Setup {
 }
 
 fn match_log(folder: &Path, id: u64, role: &str) -> PathBuf {
-    folder.join(format!("prism-{id:016x}-{role}.jsonl.gz"))
+    folder.join(format!("{id:016x}-match-{role}.jsonl.gz"))
 }
 
 fn gzip(path: &Path) -> Result<flate2::write::GzEncoder<fs::File>> {
@@ -436,28 +436,27 @@ type Events = std::sync::mpsc::Sender<Event>;
 struct Session {
     events: Events,
     folder: PathBuf,
+    log_path: PathBuf,
     log: fs::File,
+    match_id: Option<u64>,
     began: Instant,
 }
 
 impl Session {
     fn start(events: Events) -> Result<Self> {
         let root = directory()?;
-        let folder = root.join("logs").join(format!(
-            "{}-{:08x}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs(),
-            rand::random::<u32>()
-        ));
+        let folder = root.join("logs");
         fs::create_dir_all(&folder)?;
-        let log = fs::File::create_new(folder.join("session.txt"))?;
+        let log_path = folder.join(format!("attempt-{:016x}-session.txt", rand::random::<u64>()));
+        let log = fs::File::create_new(&log_path)?;
         println!("Logs in {}", folder.display());
-        let _ = events.send(Event::Logs(folder.clone()));
+        let _ = events.send(Event::Logs(log_path.clone()));
         let session = Self {
             events,
             folder,
+            log_path,
             log,
+            match_id: None,
             began: Instant::now(),
         };
         if let Ok(info) = fs::read_to_string(root.join("BUILD.txt"))
@@ -491,8 +490,21 @@ impl Session {
         }
     }
 
+    fn finish(self) {
+        let Some(id) = self.match_id else {
+            return;
+        };
+        let path = self.folder.join(format!("{id:016x}-session.txt"));
+        drop(self.log);
+        if !path.exists() && fs::rename(&self.log_path, &path).is_ok() {
+            let _ = self.events.send(Event::Logs(path));
+        } else {
+            eprintln!("Session log saved as {}", self.log_path.display());
+        }
+    }
+
     async fn play(
-        &self,
+        &mut self,
         game: PathBuf,
         mode: Mode,
         mut cancel: oneshot::Receiver<()>,
@@ -611,6 +623,7 @@ impl Session {
                 (trial, None)
             };
             log_setup = Some(LogSetup {id:trial.match_id, host_ping_us:trial.host_ping_us, auto:trial.auto, delay:trial.delay});
+            self.match_id = Some(trial.match_id);
             self.status(format!("Match ID {:016x}", trial.match_id));
             self.status(format!("Host {:.1} ms   {} delay {}",trial.host_ping_us as f64 / 1000., if trial.auto {"Auto"}else{"Manual"},trial.delay));
             let _ = self.events.send(Event::Starting);
@@ -672,12 +685,13 @@ async fn execute(
     events: Events,
     cancel: oneshot::Receiver<()>,
 ) -> Result<Outcome> {
-    let session = Session::start(events)?;
+    let mut session = Session::start(events)?;
     let result = session.play(game, mode, cancel).await;
     match &result {
         Ok(n) => session.status(format!("Match complete. {n}")),
         Err(e) => session.status(format!("Stopped. {e}")),
     }
+    session.finish();
     result
 }
 

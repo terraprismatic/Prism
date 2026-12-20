@@ -2,4 +2,8 @@
 /dist/
 /games/prism-*.jsonl
 /games/prism-*.jsonl.gz
+/games/*-match-*.jsonl
+/games/*-match-*.jsonl.gz
+/games/*-inputs-*.jsonl.gz
+/games/*-session.txt
 *.pdb

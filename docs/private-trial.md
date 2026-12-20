@@ -26,8 +26,7 @@ Your saved rules stay unchanged. TH19 closes after the test. For a rematch, make
 
 Friend matches keep running when confirmed game states differ. DESYNC shows
 the first affected update in the round. The warning stays visible even if
-the states agree again. Check session.txt for changes in the affected
-systems and recoveries. Later differences can be consequences of the first.
+the states agree again. Check the session log for changes in the affected systems and recoveries. Later differences can be consequences of the first.
 A match with a warning is unverified, even when both games finish.
 
 Prism still stops for inconsistent controls, a different knockout or score,
@@ -37,14 +36,14 @@ launching Prism. This stops both games at the first mismatch.
 
 ## Sharing logs
 
-Click Open logs. Share session.txt and the matching diagnostic files from
-both PCs, for example prism-1234567890abcdef-host.jsonl.gz and
-prism-1234567890abcdef-guest.jsonl.gz. The ID is independent of the room
-code. The build ID is recorded in session.txt. The logs use gzip and
-contain JSON lines. Prism compresses them after
-the game closes, so the temporary game log can still be large.
+Click Open logs to select the session log in the logs folder. Files are
+grouped by match ID. For example, share 1234567890abcdef-match-host.jsonl.gz
+and 1234567890abcdef-match-guest.jsonl.gz. The build ID and launcher messages
+are in 1234567890abcdef-session.txt on each PC. If setup fails before the
+match ID is agreed, look for attempt-ID-session.txt. The diagnostic logs use
+gzip and contain JSON lines. Prism compresses them after TH19 closes.
 
-The smaller .inputs.jsonl.gz file records each round's starting data and
+The smaller ID-inputs-ROLE.jsonl.gz file records each round's starting data and
 confirmed input pairs in P1, P2 order. This is a replay data file for
 analysis. It cannot verify world states or play directly in TH19.
 The diagnostic log also includes timings, corrections, player positions
