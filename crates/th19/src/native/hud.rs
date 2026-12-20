@@ -38,6 +38,7 @@ const _: () = assert!(size_of::<Line>() == 0x13c);
 
 #[derive(Clone, Copy, Default)]
 struct Status {
+    selection: Option<(crate::bridge::Selection, bool)>,
     player: usize,
     delay: u8,
     inputs: [u32; 2],
@@ -81,6 +82,25 @@ impl Status {
             self.previous
         };
         let mut text = &mut line.message[..255];
+        if let Some((state, enabled)) = self.selection {
+            let i = self.player - 1;
+            let pick = state.picks[i];
+            let name = crate::bridge::Pick::CHARACTERS[pick.character as usize];
+            let hint = if !enabled {
+                "WAIT"
+            } else if state.ready[i] {
+                "READY   Bomb to undo"
+            } else {
+                "L/R   Focus+L/R card   Shot ready"
+            };
+            let _ = write!(
+                text,
+                "P{}   {name}   Card {}   {hint}",
+                self.player,
+                pick.card + 1
+            );
+            return line;
+        }
         let _ = write!(
             text,
             "{cue}P{}   DELAY {}   ROLLBACK {rollback}",
@@ -107,6 +127,14 @@ impl Status {
 
 thread_local! {
     static STATUS: Cell<Option<Status>> = const { Cell::new(None) };
+}
+
+pub(super) fn select(seat: usize, state: crate::bridge::Selection, enabled: bool) {
+    STATUS.set(Some(Status {
+        player: seat + 1,
+        selection: Some((state, enabled)),
+        ..Status::default()
+    }));
 }
 
 pub(crate) fn start(seat: usize, delay: u8) {

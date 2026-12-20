@@ -14,6 +14,7 @@ const STANDALONE: [u8; 28] = [
 ];
 pub(super) static MODE: OnceLock<crate::stage::replay::Mode> = OnceLock::new();
 mod playback;
+mod selection;
 pub(super) static CPU: AtomicBool = AtomicBool::new(false);
 static AUTO_MENU: AtomicBool = AtomicBool::new(false);
 static VERIFIED: AtomicBool = AtomicBool::new(false);
@@ -65,7 +66,8 @@ fn trial_selection(base: usize) -> Option<[crate::bridge::Pick; 2]> {
         && crate::observe::word(&LocalMemory, base + layout::MODE) == Some(2)
         && crate::observe::word(&LocalMemory, base + layout::MATCHUP) == Some(0)
     {
-        Some(MODE.get()?.network()?.picks)
+        MODE.get()?.network()?.bridge?;
+        Some(crate::bridge::Pick::DEFAULTS)
     } else {
         None
     }
@@ -126,6 +128,7 @@ unsafe extern "thiscall" fn trial_card(cursor: usize, saved: u32) -> u32 {
             report(json!({"event":"replay_end","result":{"Err":"unknown card selector side"}}));
             std::process::exit(1);
         };
+        selection::card_initialized(side);
         picks[side].card.into()
     } else {
         saved
@@ -636,21 +639,35 @@ unsafe extern "C" fn poll_devices() -> i32 {
     if AUTO_MENU.load(Ordering::Relaxed) {
         if crate::observe::word(&LocalMemory, base + layout::ROUND_ROOT) != Some(0) {
             AUTO_MENU.store(false, Ordering::Relaxed);
+        } else if let Some(settings) = MODE
+            .get()
+            .and_then(|m| m.network())
+            .filter(|s| s.bridge.is_some())
+        {
+            match selection::poll(base, settings) {
+                Ok(true) => (),
+                Ok(false) => menu_input(base),
+                Err(reason) => {
+                    report(json!({"event":"replay_end","result":{"Err":reason}}));
+                    std::process::exit(1);
+                }
+            }
         } else {
             menu_input(base);
         }
     }
     playback::poll(base);
-    if let Some(settings) = MODE.get().and_then(|m| m.network()).filter(|s| s.human)
+    if let Some(settings) = MODE.get().and_then(|m| m.network())
         && (crate::stage::replay::network::between_rounds()
-            || Round::human_versus(&LocalMemory, base)
-                .is_some_and(|r| r.frame < settings.first_frame()))
+            || settings.human
+                && Round::human_versus(&LocalMemory, base)
+                    .is_some_and(|r| r.frame < settings.first_frame()))
     {
-        if settings.bridge.is_some() {
+        if settings.bridge.is_some() && settings.human {
             crate::stage::replay::network::sample_p1(base);
         }
-        // Match the neutral preroll of the two replay processes even
-        // when P1 starts firing as soon as the stage appears.
+        // Neutral during load, except for the winner's movement before reset.
+        let motion = crate::stage::replay::network::victory(base, settings);
         for (input, previous) in [
             (layout::P1_INPUT, layout::P1_PREVIOUS),
             (layout::P2_INPUT, layout::P2_PREVIOUS),
@@ -659,13 +676,13 @@ unsafe extern "C" fn poll_devices() -> i32 {
             if LocalMemory.read(base + previous, &mut bytes)
                 && let Some(block) = crate::input::InputBlock::decode(&bytes)
             {
-                let neutral = block.device_poll(0);
+                let next = block.device_poll(motion[usize::from(input == layout::P2_INPUT)]);
                 // SAFETY: Same verified player device blocks as menu_input.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
-                        neutral.words().as_ptr(),
+                        next.words().as_ptr(),
                         (base + input) as *mut u32,
-                        neutral.words().len(),
+                        next.words().len(),
                     );
                 }
             }
@@ -753,7 +770,7 @@ fn menu_input(base: usize) {
     };
     if let Some(settings) = MODE.get().and_then(|m| m.network()) {
         if settings.bridge.is_some() && screen == 11 {
-            crate::stage::replay::network::trial_cards(base, settings.picks);
+            return;
         }
         if action == [0, 1, 0] {
             crate::stage::replay::network::prepare(base, settings);

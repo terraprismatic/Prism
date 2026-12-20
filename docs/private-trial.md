@@ -3,12 +3,15 @@
 1. Both players close TH19, extract the same zip and open prism-versus.exe.
    Use clean v1.10c. Steam and standalone can play each other.
    If needed, choose Game folder once.
-2. Host chooses a character and card on the P1 row, clicks Host room,
-   then Copy code. Send the code privately.
-3. Guest chooses a character and card on the P2 row, pastes the code
-   and clicks Join room. Both games start automatically.
-   Focus TH19. Both players use their P1 controls. You can hold a
-   direction during WAIT. Prism starts applying inputs at GO!
+2. Host clicks Host room, then Copy code. Send the code privately.
+3. Guest pastes the code and clicks Join room. Both games start
+   automatically. Focus TH19 and wait for character select.
+4. Use your usual P1 controls in TH19. The host controls P1 and the
+   guest controls P2. Tap left or right to change characters. Hold focus
+   and tap left or right to change cards. Press shot to confirm. You can
+   undo with bomb until both players confirm. You have about three minutes.
+5. Prism checks both choices and starts the round. You can hold a
+   direction during WAIT. Play begins at GO!
 
 Each player chooses Reimu or Marisa and one of the first three cards
 in the game's All list. Card 1 is the original trial default. Each
@@ -42,8 +45,9 @@ and affected parts of the game in session.txt.
   Use a clean game without Junowen, thcrap or the balance patch.
   Prism temporarily installs the loader and adapter and removes them
   after TH19 closes. Leave Prism running through cleanup.
-- After a knockout, both games verify the score and start the next round
-  in the same room. Leave TH19 focused through the transition. The trial
+- After a knockout, both games verify the score. The winner can move
+  and focus for another second during the finish, including on match point.
+  Leave TH19 focused through the transition to the next round. The trial
   supports knockout wins. A simultaneous knockout, timeout, disconnect
   or unverified game state may stop the match early. Look for a verified
   count in Prism. A watchdog limits each round to 36,000 updates,
@@ -71,7 +75,8 @@ and affected parts of the game in session.txt.
 - With two separate installs, use
   prism-versus.exe --controls-test "path to second game folder"
   to test real P1 controls with the same simulated latency. Both windows
-  launch on this PC. Focus the game you want to control and move at GO!
+  launch on this PC. Focus each game in turn and confirm its pick.
+  Focus the game you want to control and move at GO!
   This test runs for five seconds of input and uses the room service.
 
 ## Included loader

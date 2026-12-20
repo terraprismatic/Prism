@@ -4,7 +4,7 @@ use crate::simulation::Timeline;
 use prism_rollback::MAX_PREDICTION;
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,7 +31,15 @@ impl Pick {
         usize::from(self.character) < Self::CHARACTERS.len() && self.card < Self::CARD_COUNT
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Selection {
+    pub picks: [Pick; 2],
+    pub ready: [bool; 2],
+}
+
 pub const TEST_TICKS: usize = 300;
+pub const VICTORY_TICKS: u8 = 60;
+pub const MOVEMENT: u8 = 0xf8;
 // TH19's countdown stops for cut-ins. This is a watchdog, not the timer.
 pub const ROUND_LIMIT: usize = 36_000;
 
@@ -96,6 +104,9 @@ impl WorldCheck {
 
 #[derive(Serialize, Deserialize, Debug)]
 pub enum Request {
+    Select(Selection, u8),
+    Selected([Pick; 2]),
+    Victory(u8, u8),
     Seed([u32; 4]),
     Ready(Digest),
     Frame {

@@ -20,6 +20,7 @@ def match_id(path, role):
 
 def rounds(path, seat):
     start = reset = last = None
+    selection = []
     with path.open(encoding="utf8") as handle:
         for line in handle:
             if not line.endswith("\n"):
@@ -29,7 +30,11 @@ def rounds(path, seat):
             event = row["event"]
             if event == "network_error":
                 print(f"P{seat+1} stopped at native frame {row['frame']}   {row['reason']}")
-            if event == "round_reset":
+            if event == "selection":
+                if start or reset or (selection and row["tick"] <= selection[-1]["tick"]):
+                    raise ValueError(f"Out-of-order selection in {path}")
+                selection.append(row)
+            elif event == "round_reset":
                 if start or reset or row["frame"] != 1:
                     raise ValueError(f"Invalid transition in {path}")
                 reset = row
@@ -42,12 +47,32 @@ def rounds(path, seat):
                     raise ValueError(f"Round setup changed after reset in {path}")
                 reset = None
                 start = row
+                if selection:
+                    final = selection[-1]["state"]
+                    if final["ready"] != [True, True] or final["picks"] != row["picks"]:
+                        raise ValueError(f"Selection changed after confirmation in {path}")
+                    start["selection"] = selection
                 worlds, inputs, depth = [], [], []
             elif event in ("network_tick", "network_complete", "confirmed_knockout"):
                 if not start:
                     raise ValueError(f"Missing round start in {path}")
                 worlds.extend(row["worlds"])
                 if event != "network_tick":
+                    if "victory_ticks" in row:
+                        if row["victory_ticks"] != 60 or event != "confirmed_knockout":
+                            raise ValueError("Incorrect post-knockout interval")
+                        row["motion"] = []
+                        positions = set()
+                        for i in range(row["victory_ticks"]):
+                            motion = json.loads(next(handle, "null"))
+                            if (not motion or motion.get("event") != "victory_input"
+                                    or motion["tick"] != i or motion["winner"] != row["winner"]
+                                    or motion["mask"] & ~0xf8):
+                                raise ValueError(f"Missing or invalid victory input {i} in {path}")
+                            row["motion"].append(motion["mask"])
+                            if motion["position"]:
+                                positions.add(tuple(motion["position"]))
+                        print(f"P{seat+1} saw {len(positions)} distinct winner positions after KO")
                     yield summary(seat, start, worlds, inputs, depth, row)
                     start = None
                     continue
@@ -85,6 +110,8 @@ def verify_round(host, guest, score):
         raise ValueError("Different equipped ability cards at setup")
     if a.get("picks") != b.get("picks"):
         raise ValueError("Different character or card choices")
+    if a.get("selection") != b.get("selection"):
+        raise ValueError("Different character select inputs or cursor history")
     if a.get("picks") is not None:
         expected = [[p["character"], p["card"]] for p in a["picks"]]
         if expected != [p[:2] for p in a["initial"]["players"]]:
@@ -117,6 +144,8 @@ def verify_round(host, guest, score):
     trace = dict(frame=a["frame"], seed=a["seed"], rules=a["rules"], delay=a["delay"],
                  inputs=list(zip(p1[:count], p2[:count])))
     if complete and one["event"] == "confirmed_knockout" and "round" in a:
+        if one.get("motion") != two.get("motion"):
+            raise ValueError("Winner movement inputs differ after knockout")
         combat = left[matched - 1]["combat"]
         losers = [i for i in range(2) if combat["lives"][i] == 0 and combat["state"][i] == 2]
         if len(losers) != 1 or combat["lives"][1-losers[0]] <= 0:

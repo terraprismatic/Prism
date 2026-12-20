@@ -47,7 +47,6 @@ struct Launcher {
     edition: String,
     display: std::result::Result<String, String>,
     delay: Option<u8>,
-    picks: [Pick; 2],
     paste: String,
     code: Option<String>,
     copied: bool,
@@ -73,34 +72,6 @@ fn action(ui: &mut Ui, label: &str, color: Color32) -> bool {
     .clicked()
 }
 
-fn select_pick(ui: &mut Ui, seat: usize, pick: &mut Pick) {
-    ui.spacing_mut().item_spacing.x = 6.;
-    ui.label(
-        RichText::new(format!("P{}", seat + 1))
-            .color([MINT, LILAC][seat])
-            .strong()
-            .size(17.),
-    );
-    egui::ComboBox::from_id_salt(("character", seat))
-        .width(88.)
-        .selected_text(Pick::CHARACTERS[pick.character as usize])
-        .show_ui(ui, |ui| {
-            for (i, name) in Pick::CHARACTERS.iter().enumerate() {
-                ui.selectable_value(&mut pick.character, i as u8, *name);
-            }
-        });
-    egui::ComboBox::from_id_salt(("card", seat))
-        .width(82.)
-        .selected_text(format!("Card {}", pick.card + 1))
-        .show_ui(ui, |ui| {
-            for i in 0..Pick::CARD_COUNT {
-                ui.selectable_value(&mut pick.card, i, format!("Card {}", i + 1));
-            }
-        })
-        .response
-        .on_hover_text("Starting card by position in TH19's All list");
-}
-
 impl Launcher {
     fn new() -> Self {
         let mut app = Self {
@@ -108,7 +79,6 @@ impl Launcher {
             edition: String::new(),
             display: Ok(String::new()),
             delay: None,
-            picks: Pick::DEFAULTS,
             paste: String::new(),
             code: None,
             copied: false,
@@ -234,10 +204,10 @@ impl Launcher {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.set_height(36.);
-                select_pick(ui, 0, &mut self.picks[0]);
+                ui.label(RichText::new("P1    Host").color(MINT).strong().size(17.));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if action(ui, "Host room", MINT) {
-                        self.start(Mode::Host(self.delay, self.picks[0]));
+                        self.start(Mode::Host(self.delay));
                     }
                     egui::ComboBox::from_id_salt("delay")
                         .width(78.)
@@ -256,7 +226,7 @@ impl Launcher {
             ui.add_space(3.);
             ui.horizontal(|ui| {
                 ui.set_height(36.);
-                select_pick(ui, 1, &mut self.picks[1]);
+                ui.label(RichText::new("P2    Guest").color(LILAC).strong().size(17.));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let join = action(ui, "Join room", LILAC);
                     let input = ui.add_sized(
@@ -273,7 +243,7 @@ impl Launcher {
                             self.error = true;
                             self.status = "Paste the code from your friend first.".into();
                         } else {
-                            self.start(Mode::Join(self.paste.trim().to_owned(), self.picks[1]));
+                            self.start(Mode::Join(self.paste.trim().to_owned()));
                         }
                     }
                 });
@@ -312,8 +282,14 @@ impl Launcher {
                     ui.label(RichText::new(&self.status).strong());
                 });
                 if self.playing {
-                    ui.colored_label(MINT, "Keep TH19 focused. Wait for GO! in the bottom left.");
-                    ui.colored_label(SUB, "Use your normal P1 controls. First to win two rounds.");
+                    ui.colored_label(
+                        MINT,
+                        "In TH19, use left/right to choose. Hold focus to change cards.",
+                    );
+                    ui.colored_label(
+                        SUB,
+                        "Shot confirms. Wait for GO! Both players use P1 controls.",
+                    );
                 }
             }
         });
@@ -368,7 +344,7 @@ impl Launcher {
                 if !active && !self.status.is_empty() {
                     ui.colored_label(if self.error {ERROR} else {MINT},&self.status);
                 } else if !active {
-                    ui.colored_label(SUB,"Choose your character and card on the row you use. P1 hosts and P2 joins.");
+                    ui.colored_label(SUB,"Choose in TH19. Reimu or Marisa, cards 1?3. Both players use P1 controls.");
                 }
                 if let Some(path)=&self.logs {
                     if ui.button("Open logs").clicked() {

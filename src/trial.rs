@@ -1,9 +1,11 @@
 //! One WebRTC room per match. The room's unordered input channel
-//! drives GGRS. The ordered channel carries only setup and confirmed hashes.
+//! drives GGRS. The ordered channel carries setup, menus, confirmed
+//! hashes and the winner's movement after the score is locked.
 //! A separate authenticated loopback stream serves the local Steam adapter.
 use crate::rooms::{ConnectedRoom, Role};
 use bincode::Options;
 use prism_rollback::{Rollback, Seat, Tick, recommended_delay};
+use prism_th19::bridge::{MOVEMENT, Selection, VICTORY_TICKS};
 use prism_th19::{
     bridge::{Digest, LIMIT, Pick, ROUND_LIMIT, Request, Score, TEST_TICKS, VERSION, WorldCheck},
     simulation::{Timeline, from_native},
@@ -39,6 +41,8 @@ enum Note {
         ticks: usize,
         human: bool,
     },
+    Select(usize, Selection, u8),
+    Selected(usize, [Pick; 2]),
     Seed(Option<[u32; 4]>),
     Ready(Digest),
     Hashes {
@@ -50,6 +54,8 @@ enum Note {
         knockout: bool,
     },
     Ack(usize, Score),
+    Victory(u8, u8),
+    Finished(Score, Vec<u8>),
 }
 
 pub struct Trial {
@@ -190,6 +196,16 @@ impl Trial {
             return Err("Wrong game token".into());
         }
         send(&mut stream, &hello).await?;
+        status("Choose in TH19. Left/right for character, focus + left/right for card, shot to confirm.".into());
+        let picks = self.select(room, &mut stream).await?;
+        let [a, b] = picks.map(|p| {
+            format!(
+                "{} card {}",
+                Pick::CHARACTERS[p.character as usize],
+                p.card + 1
+            )
+        });
+        status(format!("{a} vs {b}"));
         let socket = Arc::new(Mutex::new(
             room.take_game_socket()
                 .ok_or("Missing WebRTC input channel")?,
@@ -212,11 +228,104 @@ impl Trial {
                 score.0[0],
                 score.0[1]
             ));
+            self.victory(room, &mut stream, winner, score).await?;
             if score.complete() {
                 return Ok(total);
             }
             status(format!("Waiting for round {}", score.round()));
         }
+    }
+
+    // Once a KO is confirmed the defeated side has no inputs to predict.
+    // Forward the winner's movement immediately and drain it before reset.
+    async fn victory(
+        &self,
+        room: &mut ConnectedRoom,
+        stream: &mut TcpStream,
+        winner: u8,
+        score: Score,
+    ) -> Result<()> {
+        let local = winner == u8::from(self.role == Role::Guest);
+        let mut inputs = Vec::new();
+        for i in 0..VICTORY_TICKS {
+            let Request::Victory(n, input) = read(stream).await? else {
+                return Err("Missing victory input".into());
+            };
+            if n != i || input & !MOVEMENT != 0 {
+                return Err("Invalid victory input".into());
+            }
+            let mask = if local {
+                room.send_trial(&Note::Victory(i, input)).await?;
+                input
+            } else {
+                let packet = timeout(SETUP, room.trial_messages().recv())
+                    .await?
+                    .ok_or("Peer left after KO")?;
+                match serde_json::from_slice(&packet)? {
+                    Note::Victory(index, mask) if index == i && mask & !MOVEMENT == 0 => mask,
+                    _ => return Err("Incorrect victory movement".into()),
+                }
+            };
+            inputs.push(mask);
+            send(stream, &mask).await?;
+        }
+        if !matches!(exchange(room,Note::Finished(score,inputs.clone())).await?,Note::Finished(s,peer) if s==score && peer==inputs)
+        {
+            return Err("Post-KO movement mismatch".into());
+        }
+        Ok(())
+    }
+
+    // The two native menus run in lockstep. Buffer a little over one-way
+    // travel so the game doesn't have to wait a round trip on each poll.
+    // Ordered control messages are drained before the first seed exchange.
+    async fn select(&self, room: &mut ConnectedRoom, stream: &mut TcpStream) -> Result<[Pick; 2]> {
+        let lead = (self
+            .host_ping_us
+            .saturating_mul(60)
+            .div_ceil(2_000_000)
+            .min(15)
+            + 3) as usize;
+        let mut queue = std::collections::VecDeque::new();
+        for tick in 0..10_800 {
+            let request: Request = read(stream).await?;
+            let done = match request {
+                Request::Select(state, input) if state.picks.into_iter().all(Pick::valid) => {
+                    room.send_trial(&Note::Select(tick, state, input)).await?;
+                    queue.push_back((tick, state, input));
+                    None
+                }
+                Request::Selected(picks) if picks.into_iter().all(Pick::valid) => Some(picks),
+                _ => return Err("Invalid character select message".into()),
+            };
+            let mut pair = [0u8; 2];
+            while queue.len() > lead || (done.is_some() && !queue.is_empty()) {
+                let (index, state, local) = queue.pop_front().ok_or("Missing menu input")?;
+                let packet = timeout(SETUP, room.trial_messages().recv())
+                    .await?
+                    .ok_or("Peer left at character select")?;
+                match serde_json::from_slice(&packet)? {
+                    Note::Select(n, remote, other) if n == index && state == remote => {
+                        pair = if self.role == Role::Host {
+                            [local, other]
+                        } else {
+                            [other, local]
+                        };
+                    }
+                    _ => return Err("Character select cursors disagree".into()),
+                }
+            }
+            if let Some(picks) = done {
+                if !matches!(exchange(room, Note::Selected(tick,picks)).await?, Note::Selected(n,peer) if n==tick && peer==picks)
+                {
+                    return Err("Different final character or card choices".into());
+                }
+                send(stream, &picks).await?;
+                return Ok(picks);
+            }
+            send(stream, &pair).await?;
+        }
+        Err("Character select timed out".into())
     }
 
     async fn run_round(
@@ -663,6 +772,22 @@ mod integration {
         let hello = (3u32, trial.token);
         send(&mut stream, &hello).await?;
         assert_eq!(read::<(u32, u128)>(&mut stream).await?, hello);
+        let state = Selection {
+            picks: trial.picks,
+            ready: [false; 2],
+        };
+        let mut seen = false;
+        for _ in 0..24 {
+            send(&mut stream, &Request::Select(state, [128, 64][seat])).await?;
+            let pair: [u8; 2] = read(&mut stream).await?;
+            if pair != [0, 0] {
+                assert_eq!(pair, [128, 64]);
+                seen = true;
+            }
+        }
+        assert!(seen);
+        send(&mut stream, &Request::Selected(state.picks)).await?;
+        assert_eq!(read::<[Pick; 2]>(&mut stream).await?, state.picks);
         if trial.ticks == TEST_TICKS {
             return simulate_round(&mut stream, trial, seat, 5, None).await;
         }
@@ -739,8 +864,17 @@ mod integration {
         }
         send(stream, &Request::End { hashes, winner }).await?;
         let count = read::<usize>(stream).await?;
-        if winner.is_some() {
+        if let Some(side) = winner {
             assert_eq!(count, 60);
+            for i in 0..VICTORY_TICKS {
+                let mask = if i < 30 { 64 } else { 128 };
+                send(
+                    stream,
+                    &Request::Victory(i, if side as usize == seat { mask } else { 0 }),
+                )
+                .await?;
+                assert_eq!(read::<u8>(stream).await?, mask);
+            }
         } else {
             assert!(count >= 301);
         }

@@ -51,6 +51,7 @@ fn check_clock(previous: u32, current: u32, logical: u32, recording: bool) -> Re
 }
 
 static START: std::sync::OnceLock<[u32; 4]> = std::sync::OnceLock::new();
+static SELECTED: std::sync::OnceLock<[Pick; 2]> = std::sync::OnceLock::new();
 
 static LISTENER: Mutex<Option<TcpListener>> = Mutex::new(None);
 static WIRE: Mutex<Option<Wire>> = Mutex::new(None);
@@ -241,15 +242,38 @@ pub(crate) fn parse_marker(text: &str) -> Option<Config<'_>> {
     Some(config)
 }
 
+pub(crate) fn select(
+    settings: Settings,
+    state: crate::bridge::Selection,
+    input: u8,
+) -> Result<[u8; 2]> {
+    let (port, token) = settings.bridge.ok_or("missing selection bridge")?;
+    let mut lock = WIRE.lock().map_err(|_| "lost launcher socket")?;
+    if lock.is_none() {
+        *lock = Some(Wire::connect(None, port, token)?);
+    }
+    let wire = lock.as_mut().ok_or("missing menu wire")?;
+    if state.ready == [true; 2] {
+        wire.send(&Request::Selected(state.picks))?;
+        if wire.receive::<[Pick; 2]>()? != state.picks || SELECTED.set(state.picks).is_err() {
+            return Err("incorrect character select agreement");
+        }
+        Ok([0; 2])
+    } else {
+        wire.send(&Request::Select(state, input))?;
+        wire.receive()
+    }
+}
+
 fn join(settings: Settings, before: [u32; 4]) -> Result<[u32; 4]> {
-    if let Some((port, token)) = settings.bridge {
-        let mut wire = Wire::connect(None, port, token)?;
+    if settings.bridge.is_some() {
+        let mut lock = WIRE.lock().map_err(|_| "lost launcher socket")?;
+        let wire = lock.as_mut().ok_or("missing selection handshake")?;
         wire.send(&Request::Seed(before))?;
         let seed = wire.receive()?;
         if !valid_seed(seed) || (settings.seat == 0 && before != seed) {
             return Err("launcher seed rejected");
         }
-        *WIRE.lock().map_err(|_| "lost launcher socket")? = Some(wire);
         return Ok(seed);
     }
     let proposed = settings.seed.unwrap_or(before);
@@ -343,6 +367,7 @@ thread_local! {
     // Sample the real device poll for the next simulation tick. This
     // gives P1 the same one-frame delay as the replay and logs exactly
     // the pair sent through the normal device and gameplay clocks.
+    static VICTORY: std::cell::Cell<Option<(usize, u8, crate::bridge::Score)>> = const {std::cell::Cell::new(None)};
     static BETWEEN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static HUMAN_INPUT: std::cell::Cell<u32> = const {std::cell::Cell::new(0)};
     static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
@@ -359,6 +384,56 @@ pub(crate) fn sample_p1(base: usize) {
 
 pub(crate) fn between_rounds() -> bool {
     BETWEEN.get()
+}
+
+// TH19 starts freeing the defeated player's objects during the animation.
+// The score is final and all snapshots have been dropped. Let the native
+// dispatcher run the transition, forwarding only movement and focus.
+pub(crate) fn victory(base: usize, settings: Settings) -> [u32; 2] {
+    use crate::bridge::{MOVEMENT, VICTORY_TICKS};
+    let Some((winner, tick, score)) = VICTORY.get() else {
+        return [0; 2];
+    };
+    if tick == VICTORY_TICKS {
+        VICTORY.set(None);
+        if score.complete() {
+            report(json!({"event":"match_complete","score":score}));
+            end(Ok(()));
+        }
+        crate::native::hud::start(settings.seat, settings.delay.unwrap_or_default());
+        return [0; 2];
+    }
+    let input = if settings.seat != winner {
+        0
+    } else if settings.human {
+        HUMAN_INPUT.get() as u8 & MOVEMENT
+    } else if tick < VICTORY_TICKS / 2 {
+        64
+    } else {
+        128
+    };
+    let transfer = || -> Result<u8> {
+        let mut lock = WIRE.lock().map_err(|_| "lost launcher socket")?;
+        let wire = lock.as_mut().ok_or("missing victory connection")?;
+        wire.send(&Request::Victory(tick, input))?;
+        wire.receive()
+    };
+    let mask = match transfer() {
+        Ok(mask) if mask & !MOVEMENT == 0 && (winner != settings.seat || input == mask) => mask,
+        _ => end(Err("victory input transfer failed")),
+    };
+    let mut words = [0; 2];
+    words[winner] = mask.into();
+    let memory = &crate::native::LocalMemory;
+    let position = word(memory, base + layout::P1_ROOT + winner * 0x3c)
+        .filter(|&p| p != 0)
+        .map(|p| [0x698, 0x69c].map(|offset| word(memory, p as usize + offset).map(|v| v as i32)));
+    report(
+        json!({"event":"victory_input","tick":tick,"winner":winner,"mask":mask,"position":position}),
+    );
+    VICTORY.set(Some((winner, tick + 1, score)));
+    crate::native::hud::advance(0, words);
+    words
 }
 
 pub(crate) fn after_poll(base: usize) {
@@ -623,8 +698,9 @@ impl Run {
                 return Err("unexpected trial settings or late start");
             }
             let initial = world::World::read(present, base)?;
+            let picks = SELECTED.get().copied();
             let cards = if settings.bridge.is_some() {
-                Some(initial.starting_cards(memory, base, settings.picks)?)
+                Some(initial.starting_cards(memory, base, picks.ok_or("missing in-game picks")?)?)
             } else {
                 None
             };
@@ -633,7 +709,7 @@ impl Run {
                 json!({"event":"network_start","round":self.score.round(),"score":self.score,"frame":now.frame,"seat":seat,"bridge":settings.bridge.is_some(),"base_rtt_ms":settings.bridge.is_none().then_some(BASE_RTT_MS),
                 "seed":seed,"seed_override":settings.seed.is_some() || ((settings.pair.is_some() || settings.bridge.is_some()) && seat==1),
                 "paired":settings.pair.is_some(),"pipeline":if settings.pair.is_some() {PIPELINE} else {0},"reference":reference,
-                "rules":rules,"picks":settings.bridge.map(|_| settings.picks),"equipped_cards":cards,"initial":initial,"duel":duel,"live_pair":matches!(script,Script::Live(_)),"human_p1":settings.human,"recorded_p1_ticks":P1_RECORDING.get().map(Vec::len),"tape":crate::netlab::TAPE.get(),
+                "rules":rules,"picks":picks,"equipped_cards":cards,"initial":initial,"duel":duel,"live_pair":matches!(script,Script::Live(_)),"human_p1":settings.human,"recorded_p1_ticks":P1_RECORDING.get().map(Vec::len),"tape":crate::netlab::TAPE.get(),
                 "delay":delay,"ticks":script.ticks(),"single_pass":!audit}),
             );
             let driver = if settings.pair.is_some() || settings.bridge.is_some() {
@@ -965,13 +1041,10 @@ impl Run {
                     self.score.award(winner)?;
                     report(
                         json!({"event":"confirmed_knockout","frame":frame,"round":number,
-                        "winner":winner,"score":self.score,"matched":matched,
+                        "winner":winner,"score":self.score,"matched":matched,"victory_ticks":crate::bridge::VICTORY_TICKS,
                         "worlds":worlds.iter().take_while(|x| x.index_from(session.start.frame) <= matched).collect::<Vec<_>>()}),
                     );
-                    if self.score.complete() {
-                        report(json!({"event":"match_complete","score":self.score}));
-                        end(Ok(()));
-                    }
+                    VICTORY.set(Some((winner as usize, 0, self.score)));
                     let Driver::Connected(link) =
                         self.network.take().ok_or("missing session")?.driver
                     else {
@@ -988,7 +1061,6 @@ impl Run {
                     PENDING.set(None);
                     HUMAN_INPUT.set(0);
                     BETWEEN.set(true);
-                    crate::native::hud::start(seat, settings.delay.unwrap_or_default());
                     return Ok(());
                 }
             }
