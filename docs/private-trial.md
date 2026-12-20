@@ -14,7 +14,10 @@ rule with the first card selected.
 Your saved rules stay unchanged. TH19 closes after the test. For a rematch, make a new room.
 
 If it stops early, click Open logs. Keep that folder from both PCs.
-The host log is prism-lab.jsonl and the guest log is prism-guest.jsonl.
+Pair the host and guest files by the same 16-character match ID, for
+example prism-1234567890abcdef-host.jsonl and prism-1234567890abcdef-guest.jsonl.
+The ID is also in session.txt and the first line of each log. It is
+independent of the private room code.
 On a desync, Prism closes TH19 and lists the first mismatched update
 and affected parts of the game in session.txt.
 

@@ -188,7 +188,7 @@ impl Setup {
         Err("TH19 did not start the verified adapter in time".into())
     }
 
-    async fn archive(&self, logs: &Path) -> Result<()> {
+    async fn archive(&self, logs: &Path, match_id: u64, failure: Option<&str>) -> Result<()> {
         let start = Instant::now();
         while !running_games()?.is_empty() {
             if start.elapsed() > Duration::from_secs(30) {
@@ -210,11 +210,19 @@ impl Setup {
         {
             return Err("Files changed during the test. Check the game directory manually.".into());
         }
-        for name in [HOST, GUEST] {
+        for (name, role) in [(HOST, "host"), (GUEST, "guest")] {
             let source = self.game.join(name);
             if source.try_exists()? {
-                let out = logs.join(source.file_name().unwrap());
-                fs::copy(&source, &out)?;
+                let mut out = fs::File::create_new(match_log(logs, match_id, role))?;
+                // Keep the ID even if somebody renames the download. The
+                // launcher can diagnose failures invisible to the adapter.
+                let header = serde_json::json!({
+                    "event":"trial_log", "match_id":format!("{match_id:016x}"),
+                    "role":role, "launcher_error":failure
+                });
+                writeln!(out, "{header}")?;
+                std::io::copy(&mut fs::File::open(&source)?, &mut out)?;
+                out.sync_all()?;
                 fs::remove_file(source)?;
             }
         }
@@ -224,6 +232,10 @@ impl Setup {
         fs::remove_dir(self.game.join("modules"))?;
         Ok(())
     }
+}
+
+fn match_log(folder: &Path, id: u64, role: &str) -> PathBuf {
+    folder.join(format!("prism-{id:016x}-{role}.jsonl"))
 }
 
 // The adapter logs the reason just before closing its loopback stream.
@@ -444,6 +456,7 @@ impl Session {
         ));
         let mut started = false;
         let mut other_started = false;
+        let mut match_id = None;
         let result: Result<usize> = async {
             let (trial, guest) = if let Some(b) = &mut second {
                 let (host, guest) = tokio::try_join!(
@@ -458,6 +471,8 @@ impl Session {
                 };
                 (trial, None)
             };
+            match_id = Some(trial.match_id);
+            self.status(format!("Match ID {:016x}", trial.match_id));
             let _ = self.events.send(Event::Starting);
             self.status(format!("Starting TH19 with {} frames of delay", trial.delay));
             let same_folder = guest.as_ref().filter(|_| other.is_none());
@@ -488,15 +503,17 @@ impl Session {
         }
         if started {
             self.status("Collecting match logs");
-            let first = setup.archive(&self.folder).await;
+            let id = match_id.ok_or("Missing match ID")?;
+            let failure = result.as_ref().err().map(ToString::to_string);
+            let first = setup.archive(&self.folder, id, failure.as_deref()).await;
             if other_started && let Some(guest) = other {
-                guest.archive(&self.folder).await?;
+                guest.archive(&self.folder, id, failure.as_deref()).await?;
             }
             first?;
             if result.is_err()
-                && let Some(reason) = [HOST, GUEST]
+                && let Some(reason) = ["host", "guest"]
                     .iter()
-                    .find_map(|name| game_failure(&self.folder.join(Path::new(name).file_name()?)))
+                    .find_map(|role| game_failure(&match_log(&self.folder, id, role)))
             {
                 return Err(reason.into());
             }

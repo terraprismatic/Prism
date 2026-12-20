@@ -29,6 +29,7 @@ const MAX_LEAD: usize = 180;
 enum Note {
     Setup {
         revision: u32,
+        match_id: Option<u64>,
         adapter: Digest,
         delay: u8,
         seat: u8,
@@ -49,6 +50,7 @@ enum Note {
 }
 
 pub struct Trial {
+    pub match_id: u64,
     pub delay: u8,
     pub listener: TcpListener,
     pub token: u128,
@@ -71,12 +73,15 @@ impl Trial {
             return Err("Unexpected private trial rules or duration".into());
         }
         let seat = u8::from(role == Role::Guest);
+        // Public log identifier, independent of the invitation and loopback token.
+        let match_id = (role == Role::Host).then(rand::random::<u64>);
         let proposal = requested.unwrap_or_else(|| recommended_delay(room.ping));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let remote = exchange(
             room,
             Note::Setup {
                 revision: VERSION,
+                match_id,
                 adapter,
                 delay: proposal,
                 seat,
@@ -87,6 +92,7 @@ impl Trial {
         .await?;
         let Note::Setup {
             revision,
+            match_id: peer_id,
             adapter: peer,
             delay,
             seat: other,
@@ -109,6 +115,7 @@ impl Trial {
         // Host owns the delay, both games verify it again in the initial digest.
         let delay = if role == Role::Host { proposal } else { delay };
         Ok(Self {
+            match_id: match_id.xor(peer_id).ok_or("Wrong match ID authority")?,
             listener,
             role,
             token: rand::random(),
@@ -735,6 +742,7 @@ mod integration {
             Trial::prepare(&mut a, Role::Host, [3; 32], Some(1), ticks, false),
             Trial::prepare(&mut b, Role::Guest, [3; 32], None, ticks, false)
         )?;
+        assert_eq!(host.match_id, guest.match_id);
         let (left, right, _, _) = tokio::try_join!(
             host.run(&mut a, |_| {}),
             guest.run(&mut b, |_| {}),

@@ -5,6 +5,19 @@ from itertools import zip_longest
 from pathlib import Path
 
 
+def match_id(path, role):
+    with path.open(encoding="utf8") as handle:
+        header = json.loads(handle.readline())
+    if header.get("event") != "trial_log":
+        return None  # Legacy log
+    key = header["match_id"]
+    if header["role"] != role or len(key) != 16 or any(c not in "0123456789abcdef" for c in key):
+        raise ValueError(f"Invalid match ID or wrong seat in {path}")
+    if header.get("launcher_error"):
+        print(f"{role} launcher   {header['launcher_error']}")
+    return key
+
+
 def rounds(path, seat):
     start = reset = last = None
     with path.open(encoding="utf8") as handle:
@@ -14,6 +27,8 @@ def rounds(path, seat):
             row = json.loads(line)
             last = row
             event = row["event"]
+            if event == "network_error":
+                print(f"P{seat+1} stopped at native frame {row['frame']}   {row['reason']}")
             if event == "round_reset":
                 if start or reset or row["frame"] != 1:
                     raise ValueError(f"Invalid transition in {path}")
@@ -111,6 +126,11 @@ def verify_round(host, guest, score):
 
 
 def verify(host, guest, export):
+    key = match_id(host, "host")
+    if key != match_id(guest, "guest"):
+        raise ValueError("Different match IDs. Select the host and guest files with the same ID.")
+    if key:
+        print(f"Match {key}")
     score, traces = [0, 0], []
     finished = False
     for a, b in zip_longest(rounds(host, 0), rounds(guest, 1)):

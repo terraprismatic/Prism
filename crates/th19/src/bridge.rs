@@ -4,7 +4,7 @@ use crate::simulation::Timeline;
 use prism_rollback::MAX_PREDICTION;
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 pub const TEST_TICKS: usize = 300;
 // TH19's countdown stops for cut-ins. This is a watchdog, not the timer.
 pub const ROUND_LIMIT: usize = 36_000;
