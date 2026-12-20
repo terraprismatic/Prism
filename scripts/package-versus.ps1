@@ -8,8 +8,7 @@ try {
     if ($LASTEXITCODE) { throw 'Could not identify the Prism revision' }
     $prismChanges = git status --porcelain
     if ($LASTEXITCODE) { throw 'Could not check for local Prism changes' }
-    $prismBuiltAt = [DateTime]::UtcNow
-    $buildId = $prismBuiltAt.ToString('yyyyMMdd-HHmmss') + '-' + $prismRevision.Substring(0, 8)
+    $buildId = $prismRevision.Substring(0, 8)
     if ($prismChanges) {
         $buildId += '-dirty'
     }
@@ -42,9 +41,8 @@ try {
     @(
         $buildId
         "Prism revision $prismRevision"
-        "Build started $($prismBuiltAt.ToString('u'))"
     ) | Set-Content -LiteralPath "$stage/BUILD.txt" -Encoding ascii
-    Compress-Archive -LiteralPath (Get-ChildItem -LiteralPath $stage -File).FullName -DestinationPath $package
+    Compress-Archive -LiteralPath (Get-ChildItem -LiteralPath $stage -File).FullName -DestinationPath $package -Force
     Get-FileHash -LiteralPath $package
 } finally {
     Pop-Location
