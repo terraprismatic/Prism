@@ -42,6 +42,9 @@ contain the compressed match log, input replay, and session log. The
 session log includes the build ID and launcher messages. If setup fails
 before the match ID is agreed, look for attempt-ID-session.txt.
 
+Use `--pacing` with `scripts/verify-versus.py` to report update timing per
+round and compare long intervals with and without a preceding rewind.
+
 The smaller ID-inputs-ROLE.jsonl.gz file records each round's starting data and
 confirmed input pairs in P1, P2 order. This is a replay data file for
 analysis. It cannot verify world states or play directly in TH19.

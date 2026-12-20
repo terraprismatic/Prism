@@ -39,7 +39,7 @@ def match_id(path, role):
     return key
 
 
-def rounds(path, seat):
+def rounds(path, seat, pacing=False):
     start = reset = last = None
     selection = []
     with open_log(path, ("host", "guest")[seat]) as handle:
@@ -73,7 +73,7 @@ def rounds(path, seat):
                     if final["ready"] != [True, True] or final["picks"] != row["picks"]:
                         raise ValueError(f"Selection changed after confirmation in {path}")
                     start["selection"] = selection
-                worlds, inputs, depth = [], [], []
+                worlds, inputs, depth, intervals = [], [], [], []
             elif event in ("network_tick", "network_complete", "confirmed_knockout"):
                 if not start:
                     raise ValueError(f"Missing round start in {path}")
@@ -94,18 +94,55 @@ def rounds(path, seat):
                             if motion["position"]:
                                 positions.add(tuple(motion["position"]))
                         print(f"P{seat+1} saw {len(positions)} distinct winner positions after KO")
+                    if pacing:
+                        report_pacing(seat, start.get("round", 1), intervals)
                     yield summary(seat, start, worlds, inputs, depth, row)
                     start = None
                     continue
                 word = row["submitted"]
                 if row["index"] != len(inputs) or type(word) is not int or not 0 <= word <= 255:
                     raise ValueError(f"Bad local input at update {len(inputs)}")
+                interval = row.get("interval_us")
+                # interval_us measures the time since the preceding poll.
+                # Associate it with that poll's work and skip the first sample.
+                if pacing and depth and type(interval) is int and interval > 0:
+                    intervals.append((interval, depth[-1], len(inputs)))
                 inputs.append(word)
                 depth.append(row["depths"][seat])
     if start:
+        if pacing:
+            report_pacing(seat, start.get("round", 1), intervals)
         yield summary(seat, start, worlds, inputs, depth, None)
     if reset or not last or last["event"] != "replay_end" or last["result"] != {"Ok": None}:
         raise ValueError(f"Game did not finish successfully in {path}")
+
+
+def report_pacing(seat, round_number, intervals):
+    label = f"P{seat + 1} round {round_number} pacing"
+    if not intervals:
+        print(f"{label}   no frame timing samples")
+        return
+
+    durations = sorted(interval for interval, _, _ in intervals)
+    count = len(durations)
+
+    def percentile(percent):
+        index = (count * percent + 99) // 100 - 1
+        return durations[index] / 1000
+
+    worst, rewind, update = max(intervals)
+    print(f"{label}   {count} intervals   {count * 1_000_000 / sum(durations):.2f} Hz"
+          f"   p95 {percentile(95):.2f} ms   p99 {percentile(99):.2f} ms"
+          f"   worst {worst / 1000:.2f} ms after update {update} (rewind {rewind})")
+    for description, select in (
+        ("after a rewind", lambda depth: depth > 0),
+        ("after a 4+ frame rewind", lambda depth: depth >= 4),
+        ("without a rewind", lambda depth: depth == 0),
+    ):
+        group = [interval for interval, depth, _ in intervals if select(depth)]
+        if group:
+            long = sum(interval > 25_000 for interval in group)
+            print(f"  {description}   {long}/{len(group)} over 25 ms ({long / len(group):.1%})")
 
 
 def summary(seat, start, worlds, inputs, depth, finish):
@@ -186,7 +223,7 @@ def verify_round(host, guest, score):
     return trace, complete, differences
 
 
-def verify(host, guest, export):
+def verify(host, guest, export, pacing=False):
     key = match_id(host, "host")
     if key != match_id(guest, "guest"):
         raise ValueError("Different match IDs. Select the host and guest files with the same ID.")
@@ -195,7 +232,7 @@ def verify(host, guest, export):
     score, traces = [0, 0], []
     finished = False
     mismatches = 0
-    for a, b in zip_longest(rounds(host, 0), rounds(guest, 1)):
+    for a, b in zip_longest(rounds(host, 0, pacing), rounds(guest, 1, pacing)):
         if not a or not b or finished:
             raise ValueError("Unexpected or missing round")
         trace, complete, differences = verify_round(a, b, score)
@@ -220,8 +257,9 @@ if __name__ == "__main__":
     parser.add_argument("host", type=Path)
     parser.add_argument("guest", type=Path)
     parser.add_argument("--export", type=Path, help="Write the verified input prefix to a new file")
+    parser.add_argument("--pacing", action="store_true", help="Report update timing and rollback per round")
     args = parser.parse_args()
     try:
-        verify(args.host, args.guest, args.export)
+        verify(args.host, args.guest, args.export, args.pacing)
     except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as error:
         parser.exit(1, f"{error}\n")
