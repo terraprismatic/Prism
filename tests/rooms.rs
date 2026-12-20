@@ -21,7 +21,7 @@ fn action(frame: i32, seat: usize) -> Buttons {
 fn manifest() -> Manifest {
     Manifest {
         protocol: prism_netplay::compatibility::PROTOCOL_REVISION,
-        simulation: 1,
+        simulation: prism_netplay::compatibility::SIMULATION_REVISION,
         executable: Fingerprint(
             hex::decode("8918fb39d511c9906ef769c6dd2761e7cb44ded5b7c4c1cd99c8992d12c078e9")
                 .unwrap()
@@ -76,7 +76,7 @@ async fn private_code_connects_stock_editions() -> prism_netplay::trial::Result<
     g.compatibility.clone()?;
     use prism_netplay::trial::Trial;
     use prism_th19::bridge::{Pick, ROUND_LIMIT};
-    tokio::try_join!(
+    let (host, guest) = tokio::try_join!(
         Trial::prepare(
             &mut h,
             Role::Host,
@@ -96,6 +96,12 @@ async fn private_code_connects_stock_editions() -> prism_netplay::trial::Result<
             Pick::DEFAULTS[1]
         )
     )?;
+    assert_eq!(host.match_id, guest.match_id);
+    assert_eq!(host.picks, Pick::DEFAULTS);
+    assert_eq!(host.picks, guest.picks);
+    assert!(host.auto && guest.auto);
+    assert_eq!(host.delay, guest.delay);
+    assert_eq!(host.host_ping_us, guest.host_ping_us);
     h.close().await;
     g.close().await;
     Ok(())

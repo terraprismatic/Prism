@@ -34,9 +34,21 @@ try {
 } finally {
     Pop-Location
     if ($stage) {
-        $directory = Get-Item -LiteralPath $stage
-        if ($directory.Parent.FullName -eq $stageRoot -and !$directory.LinkType) {
-            Remove-Item -LiteralPath $directory.FullName -Recurse -Force
+        try {
+            if (Test-Path -LiteralPath $stage) {
+                $root = Get-Item -LiteralPath $stageRoot
+                $directory = Get-Item -LiteralPath $stage
+                $reparsePoint = [IO.FileAttributes]::ReparsePoint
+                if ($directory.PSIsContainer -and
+                    $directory.Parent.FullName -eq $root.FullName -and
+                    !(($directory.Attributes -bor $root.Attributes) -band $reparsePoint)) {
+                    Remove-Item -LiteralPath $directory.FullName -Recurse -Force
+                } else {
+                    Write-Warning "Could not safely clean the temporary packaging directory $stage"
+                }
+            }
+        } catch {
+            Write-Warning "Could not remove the temporary packaging directory $stage. $_"
         }
     }
 }
