@@ -1,6 +1,7 @@
 # Package the experimental v1.10c trial separately from the public preview.
 param([string]$LoaderSource = 'target/juno-ref')
 $ErrorActionPreference = 'Stop'
+$stage = $null
 Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
 try {
     $revision = 'db097d8898623283d48a820acc121303cd60f8dc'
@@ -16,7 +17,8 @@ try {
     if ($LASTEXITCODE) { throw 'Trial launcher build failed' }
     cargo build --locked --release --target i686-pc-windows-msvc -p prism-th19 --features offline-lab
     if ($LASTEXITCODE) { throw 'Trial module build failed' }
-    $stage = (New-Item -ItemType Directory -Path ('target/versus-package-' + [guid]::NewGuid())).FullName
+    $stageRoot = (Get-Item -LiteralPath 'target').FullName
+    $stage = (New-Item -ItemType Directory -Path (Join-Path $stageRoot ('versus-package-' + [guid]::NewGuid()))).FullName
     $dist = (New-Item -ItemType Directory -Path dist -Force).FullName
     $package = Join-Path $dist 'Prism-Versus-Trial-win64.zip'
     Copy-Item -LiteralPath $loader -Destination "$stage/th19loader.dll"
@@ -31,4 +33,10 @@ try {
     Get-FileHash -LiteralPath $package
 } finally {
     Pop-Location
+    if ($stage) {
+        $directory = Get-Item -LiteralPath $stage
+        if ($directory.Parent.FullName -eq $stageRoot -and !$directory.LinkType) {
+            Remove-Item -LiteralPath $directory.FullName -Recurse -Force
+        }
+    }
 }

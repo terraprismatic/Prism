@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 $prismRoot = Split-Path -Parent $PSScriptRoot
 Push-Location -LiteralPath $prismRoot
 try {
-    cargo build --locked --release --bins --target x86_64-pc-windows-msvc
+    cargo build --locked --release --target x86_64-pc-windows-msvc --bin prism-netplay --bin prism-check --bin prism-room-server
     if ($LASTEXITCODE -ne 0) { throw 'The launcher and server build failed.' }
     cargo build --locked --release -p prism-th19 --target i686-pc-windows-msvc
     if ($LASTEXITCODE -ne 0) { throw 'The 32-bit Touhou 19 probe build failed.' }

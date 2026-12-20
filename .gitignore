@@ -1,3 +1,4 @@
 /target/
 /dist/
+/games/prism-*.jsonl
 *.pdb

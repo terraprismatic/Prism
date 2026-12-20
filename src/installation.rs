@@ -320,12 +320,11 @@ impl Installation {
             }
         }
 
-        let uses_loader = probe.is_some() || matches!(self.profile, Profile::Thcrap(_));
-        let mut config_name = match &self.profile {
-            Profile::Stock => "prism-stock".to_owned(),
-            Profile::Thcrap(name) => name.clone(),
+        let profile_config = match &self.profile {
+            Profile::Stock => None,
+            Profile::Thcrap(name) => Some(format!("{name}.js")),
         };
-        if uses_loader {
+        let loader_config = if profile_config.is_some() || probe.is_some() {
             let thcrap_source = self.root.join("thcrap");
             let thcrap_stage = path.join("thcrap");
             let bin_source = thcrap_source.join("bin");
@@ -360,10 +359,9 @@ impl Installation {
                 )?;
                 staged_config["patches"] = json!([{ "archive": id_path }]);
             }
-            let config_path = thcrap_stage
-                .join("config")
-                .join(format!("{config_name}.js"));
-            write_json(&config_path, &staged_config)?;
+            if let Some(name) = &profile_config {
+                write_json(&thcrap_stage.join("config").join(name), &staged_config)?;
+            }
             write_json(
                 &thcrap_stage.join("config/games.js"),
                 &json!({ "th19": "../th19.exe" }),
@@ -413,21 +411,22 @@ impl Installation {
                     .as_array_mut()
                     .expect("validated patch array");
                 patches.push(json!({ "archive": "repos/Prism/probe/" }));
-                config_name = "prism-runtime-probe".to_owned();
-                write_json(
-                    &thcrap_stage.join("config/prism-runtime-probe.js"),
-                    &staged_config,
-                )?;
+                let name = "prism-runtime-probe.js";
+                write_json(&thcrap_stage.join("config").join(name), &staged_config)?;
+                Some(name.to_owned())
+            } else {
+                profile_config
             }
-        }
+        } else {
+            None
+        };
         let actual = Self::scan(path, self.profile.clone())?;
         if actual.manifest != self.manifest {
             return Err(InstallError::Changed);
         }
         Ok(StagedGame {
             directory,
-            uses_loader,
-            config_name,
+            loader_config,
             probe: probe.is_some(),
             rules,
         })
@@ -436,8 +435,7 @@ impl Installation {
 
 pub struct StagedGame {
     directory: tempfile::TempDir,
-    uses_loader: bool,
-    config_name: String,
+    loader_config: Option<String>,
     probe: bool,
     rules: Option<Rules>,
 }
@@ -449,13 +447,10 @@ impl StagedGame {
 
     pub fn command(&self) -> std::process::Command {
         let path = self.path();
-        if self.uses_loader {
+        if let Some(config) = &self.loader_config {
             let thcrap = path.join("thcrap");
             let mut command = std::process::Command::new(thcrap.join("bin/thcrap_loader.exe"));
-            command
-                .current_dir(&thcrap)
-                .arg(format!("{}.js", self.config_name))
-                .arg("th19");
+            command.current_dir(&thcrap).arg(config).arg("th19");
             command
                 .env_remove("PRISM_MATCH_RULES")
                 .env_remove("PRISM_STAGE_TRIAL");

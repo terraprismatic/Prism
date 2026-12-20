@@ -89,6 +89,22 @@ fn distinguishes_builds_stacks_and_patch_revisions() {
 }
 
 #[test]
+fn staged_stock_game_launches_directly() {
+    let source = tempfile::tempdir().unwrap();
+    let stage = tempfile::tempdir().unwrap();
+    fixture(source.path(), false);
+    let staged = Installation::scan(source.path(), Profile::Stock)
+        .unwrap()
+        .stage(stage.path(), None)
+        .unwrap();
+    let command = staged.command();
+    assert_eq!(command.get_program(), staged.path().join("th19.exe"));
+    assert_eq!(command.get_current_dir(), Some(staged.path()));
+    assert_eq!(command.get_args().len(), 0);
+    assert!(!staged.path().join("thcrap").exists());
+}
+
+#[test]
 fn compares_fingerprints_with_machine_specific_paths_removed() {
     let source = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
@@ -104,6 +120,11 @@ fn compares_fingerprints_with_machine_specific_paths_removed() {
     let peer = Installation::scan(other.path(), profile.clone()).unwrap();
     assert_eq!(scan.manifest, peer.manifest);
     let staged = scan.stage(stage.path(), None).unwrap();
+    let command = staged.command();
+    let thcrap = staged.path().join("thcrap");
+    assert_eq!(command.get_program(), thcrap.join("bin/thcrap_loader.exe"));
+    assert_eq!(command.get_current_dir(), Some(thcrap.as_path()));
+    assert!(command.get_args().eq(["Balance.js", "th19"]));
     assert!(!staged.path().join("d3d9.dll").exists());
     assert!(!staged.path().join("thcrap/bin/thcrap_update.dll").exists());
     assert!(staged.path().join("thcrap/config/Balance.js").exists());

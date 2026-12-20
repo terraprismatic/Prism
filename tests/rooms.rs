@@ -4,27 +4,7 @@ use prism_netplay::compatibility::{Fingerprint, Manifest, Mismatch, PatchIdentit
 use prism_netplay::rollback::{Buttons, Rollback, Seat, Tick};
 use prism_netplay::room_server::{ServerConfig, router};
 use prism_netplay::rooms::{ConnectedRoom, Invite, Role, Route, connect};
-
-use prism_th19::input::Poll;
-use prism_th19::movement::{Movement, Sample};
-
-fn start_state() -> Sample {
-    let player = Movement {
-        position: [0, 40000],
-        velocity: [0; 2],
-        direction: 0,
-        focus: 0,
-        speeds: [512, 256, 362, 181],
-        history: [[0, 40000]; 33],
-    };
-    Sample {
-        poll: Poll {
-            previous: Default::default(),
-            current: Default::default(),
-        },
-        movement: Some([player.clone(), player]),
-    }
-}
+use prism_netplay::th19_replay::initial;
 
 fn action(frame: i32, seat: usize) -> Buttons {
     if frame >= 96 {
@@ -95,9 +75,26 @@ async fn private_code_connects_stock_editions() -> prism_netplay::trial::Result<
     h.compatibility.clone()?;
     g.compatibility.clone()?;
     use prism_netplay::trial::Trial;
+    use prism_th19::bridge::{Pick, ROUND_LIMIT};
     tokio::try_join!(
-        Trial::prepare(&mut h, Role::Host, [1; 32], None, 18000, true),
-        Trial::prepare(&mut g, Role::Guest, [1; 32], None, 18000, true)
+        Trial::prepare(
+            &mut h,
+            Role::Host,
+            [1; 32],
+            None,
+            ROUND_LIMIT,
+            true,
+            Pick::DEFAULTS[0]
+        ),
+        Trial::prepare(
+            &mut g,
+            Role::Guest,
+            [1; 32],
+            None,
+            ROUND_LIMIT,
+            true,
+            Pick::DEFAULTS[1]
+        )
     )?;
     h.close().await;
     g.close().await;
@@ -140,7 +137,7 @@ async fn exchanges_manifests_over_a_real_peer_link_and_gates_input_on_mismatches
     assert_eq!(host.route, Route::Direct);
     assert_eq!(guest.peer_manifest, stock);
     let mut first = Rollback::start(
-        start_state(),
+        initial(),
         Seat::Host,
         1,
         1,
@@ -148,7 +145,7 @@ async fn exchanges_manifests_over_a_real_peer_link_and_gates_input_on_mismatches
     )
     .unwrap();
     let mut second = Rollback::start(
-        start_state(),
+        initial(),
         Seat::Guest,
         0,
         1,
@@ -189,7 +186,7 @@ async fn exchanges_manifests_over_a_real_peer_link_and_gates_input_on_mismatches
     assert!(rewinds > 0);
     // One input-delay frame at the start and neutral input after frame 95
     // leave both peers at the same resting position and button history.
-    let mut reference = start_state();
+    let mut reference = initial();
     for frame in 0..120 {
         reference.advance(if frame >= 96 {
             [0, 0]
@@ -446,8 +443,8 @@ async fn paced_rollback() {
             hold: depth - 1,
         };
         let mut peers = [
-            Rollback::start(start_state(), Seat::Host, 1, 0, socket(&mut host)).unwrap(),
-            Rollback::start(start_state(), Seat::Guest, 0, 0, socket(&mut guest)).unwrap(),
+            Rollback::start(initial(), Seat::Host, 1, 0, socket(&mut host)).unwrap(),
+            Rollback::start(initial(), Seat::Guest, 0, 0, socket(&mut guest)).unwrap(),
         ];
         let mut clock = tokio::time::interval(Duration::from_secs_f64(1. / 60.));
         let mut start: Option<(Instant, [usize; 2])> = None;
