@@ -154,6 +154,37 @@ unsafe extern "system" {
     fn FlushInstructionCache(process: *mut c_void, address: *const c_void, len: usize) -> i32;
 }
 
+fn unlock_trial_roster(base: usize) -> bool {
+    for site in versus::ROSTER {
+        let mut bytes = [0; 8];
+        let original = &mut bytes[..site.original.len()];
+        if !LocalMemory.read(base + site.rva, original) || original != site.original {
+            report(json!({"event":"unsupported_roster_site","rva":site.rva}));
+            return false;
+        }
+    }
+    for site in versus::ROSTER {
+        let address = (base + site.rva) as *mut c_void;
+        let len = site.enabled.len();
+        let mut protection = 0;
+        let mut unused = 0;
+        // SAFETY: The startup hook runs before Versus selection. The
+        // executable and all original instructions were checked above.
+        unsafe {
+            if VirtualProtect(address, len, 0x40, &mut protection) == 0 {
+                std::process::abort();
+            }
+            std::ptr::copy_nonoverlapping(site.enabled.as_ptr(), address.cast(), len);
+            if VirtualProtect(address, len, protection, &mut unused) == 0
+                || FlushInstructionCache(GetCurrentProcess(), address, len) == 0
+            {
+                std::process::abort();
+            }
+        }
+    }
+    versus::roster_enabled(&LocalMemory, base)
+}
+
 // The background uses the game's separate array-new and array-delete
 // calls. Track stage and effect buffers, keeping the original allocator pair.
 const BG_ALLOCATE: usize = 0x7a4d0;
@@ -531,6 +562,9 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
             return false;
         }
     }
+    if config.bridge.is_some() && !unlock_trial_roster(native.base) {
+        return false;
+    }
     TRACKED.get_or_init(|| Mutex::new(Allocations::default()));
     // Only change the destination of these existing game calls during
     // single-threaded startup. The original ABI and instruction size stay fixed.
@@ -581,6 +615,9 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         None
     };
     report(json!({"event":"offline_lab_loaded","pid":std::process::id(),"port":port}));
+    if config.bridge.is_some() {
+        report(json!({"event":"trial_roster","unlocked":true,"playable":crate::bridge::Pick::CHARACTERS}));
+    }
     true
 }
 

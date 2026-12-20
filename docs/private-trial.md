@@ -16,8 +16,9 @@
 5. Prism checks both choices and starts the round. You can hold a
    direction during WAIT. Play begins at GO!
 
-Each player chooses Reimu or Marisa and one of the first three cards
-in the game's All list. Card 1 is the original trial default. Each
+Prism unlocks the roster for the session and uses the All ability cards
+rule. The trial currently supports Reimu, Marisa, and the first three
+cards. Card 1 is the original trial default. Each
 player controls only their own selection. The picks stay fixed for the
 match. First to win two rounds on Lunatic, 300 seconds and two lives per round.
 Your saved rules stay unchanged. TH19 closes after the test. For a rematch, make a new room.

@@ -92,7 +92,7 @@ impl Status {
             } else if state.ready[i] {
                 "READY   Bomb to undo"
             } else {
-                "L/R   Focus+L/R card   Shot ready"
+                "L/R Reimu/Marisa   Focus cards 1-3   Shot ready"
             };
             let _ = write!(
                 text,

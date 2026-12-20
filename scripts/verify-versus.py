@@ -86,6 +86,8 @@ def rounds(path, seat, pacing=False):
                         positions = set()
                         for i in range(row["victory_ticks"]):
                             motion = json.loads(next(handle, "null"))
+                            while motion and motion.get("event") == "script_shake":
+                                motion = json.loads(next(handle, "null"))
                             if (not motion or motion.get("event") != "victory_input"
                                     or motion["tick"] != i or motion["winner"] != row["winner"]
                                     or motion["mask"] & ~0xf8):
