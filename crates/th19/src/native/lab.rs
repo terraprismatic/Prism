@@ -299,6 +299,7 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
                 ),
                 (0x13c59c, 0xb9f00, "reimu_shake", shake::start as *const ()),
                 (0x13da3c, 0xb9f00, "marisa_shake", shake::start as *const ()),
+                (0x102e67, 0xb9f00, "script_shake", shake::script as *const ()),
             ] {
                 let mut instruction = [0xe8, 0, 0, 0, 0];
                 instruction[1..]
@@ -364,6 +365,10 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         let releases = [
             (0x10b375, "enemy_free"),
             (0x10ab40, "enemy_child_free"),
+            // ECL at 0x1041de can replace the mesh while the enemy is
+            // alive. Its 0x1230 + 0x55cc link is the same +0x67fc field.
+            // The helper frees the four arrays before the mesh itself.
+            (0xef10, "enemy_mesh_replace"),
             (0x10b47a, "enemy_manager_free"),
             // Secondary ECL contexts are freed directly on completion
             // or when the enemy resets all running scripts.

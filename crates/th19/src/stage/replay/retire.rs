@@ -73,7 +73,14 @@ impl Retirements {
     fn compare(&mut self, before: &Stage, after: &Stage, live: &Allocations) -> Result<usize> {
         let removed = removed(before, after)?;
         if self.observed != removed {
-            return Err("enemy unlink and release disagree");
+            let describe = |address: &usize| {
+                before.regions.get(address).map(|r| format!("{:?}", r.kind))
+            };
+            report(json!({"event":"release_mismatch","frame":after.frame(),
+                "replaying":self.replaying,
+                "missing_release":removed.difference(&self.observed).map(describe).collect::<Vec<_>>(),
+                "still_linked":self.observed.difference(&removed).map(describe).collect::<Vec<_>>()}));
+            return Err("stage unlink and release disagree");
         }
         for &address in &removed {
             if self.watched.get(&address).is_none_or(|&identity| {

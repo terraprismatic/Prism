@@ -1,14 +1,15 @@
-//! Steam v1.10c bomb shake. Native task insertion and deletion cannot
-//! be rewound by restoring a pointer into the dispatcher. Keep the two
+//! v1.10c bomb and scripted shake. Native task insertion and deletion cannot
+//! be rewound by restoring a pointer into the dispatcher. Keep the
 //! effect records in the checkpoint instead. Forward reference runs
 //! still use the original allocator and priority 24 scheduler.
 use super::*;
 use std::cell::UnsafeCell;
 
 type Slot = [u32; 0x48 / 4];
-type Slots = [Slot; 2];
+const CAPACITY: usize = 8;
+type Slots = [Slot; CAPACITY];
 thread_local! {
-    static ACTIVE: UnsafeCell<Slots> = const { UnsafeCell::new([[0;18];2]) };
+    static ACTIVE: UnsafeCell<Slots> = const { UnsafeCell::new([[0;18];CAPACITY]) };
 }
 
 pub(crate) fn enabled() -> bool {
@@ -49,16 +50,40 @@ pub(crate) extern "C" fn start(from: u32, to: u32, _unused: u32, layer: u32, sid
     if (from, to, layer) != (6, 6, 0x67) || side > 1 {
         end(Err("unsupported bomb shake"));
     }
+    enqueue(from, to, 15, side);
+}
+
+// At 0x102e67 the script interpreter passes type 1 in ECX, duration
+// in EDX, and five caller-popped words. Forward EDX via the otherwise
+// unused third argument. The caller discards EAX and pops all five.
+#[unsafe(naked)]
+pub(crate) unsafe extern "C" fn script() {
+    core::arch::naked_asm!(
+        "mov [esp + 12], edx",
+        "jmp {}",
+        sym scripted,
+    )
+}
+
+extern "C" fn scripted(from: u32, to: u32, duration: u32, layer: u32, side: u32) {
+    if layer != 0x67 || side != 2 || !(1..=36000).contains(&duration) {
+        end(Err("unsupported scripted shake"));
+    }
+    report(json!({"event":"script_shake","from":from,"to":to,"duration":duration}));
+    enqueue(from, to, duration, side);
+}
+
+fn enqueue(from: u32, to: u32, duration: u32, side: u32) {
     ACTIVE.with(|data| {
         // SAFETY: Only the dispatcher thread owns these records. Neither
         // a capture nor a restore can run during this callback.
         let slots = unsafe { &mut *data.get() };
         let Some(s) = slots.iter_mut().find(|s| s[7] == 0) else {
-            end(Err("too many overlapping bomb shakes"))
+            end(Err("too many overlapping screen shakes"))
         };
         // 0xb9e77 initializes the timer at +0x30. The original callback
         // reads only that timer, duration, amplitudes and side.
-        s[7] = 15;
+        s[7] = duration;
         s[8] = from;
         s[9] = to;
         s[12] = u32::MAX;
@@ -93,10 +118,40 @@ pub(crate) unsafe extern "C" fn background(owner: usize) -> i32 {
                     _ => end(Err("unexpected bomb shake result")),
                 }
             }
-            if slots[0][7] == 0 {
-                slots.swap(0, 1);
-            }
+            // Preserve insertion order. New shakes must come after every
+            // surviving task since they share RNG and camera offsets.
+            compact(slots);
         }
     });
     result
+}
+
+fn compact(slots: &mut Slots) {
+    let mut next = 0;
+    for index in 0..slots.len() {
+        if slots[index][7] != 0 {
+            slots.swap(index, next);
+            next += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surviving_script_and_bomb_effects_keep_dispatch_order() {
+        let mut slots = [[0; 18]; CAPACITY];
+        slots[1][7] = 30;
+        slots[1][17] = 2;
+        slots[4][7] = 15;
+        slots[4][17] = 0;
+        slots[7][7] = 15;
+        slots[7][17] = 1;
+        let survivors = [slots[1], slots[4], slots[7]];
+        compact(&mut slots);
+        assert_eq!(&slots[..3], &survivors);
+        assert!(slots[3..].iter().all(|s| s[7] == 0));
+    }
 }
