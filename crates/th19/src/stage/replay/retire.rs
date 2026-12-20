@@ -717,7 +717,7 @@ mod tests {
                 } else {
                     live.register(ptr, len);
                 }
-                spawns::record(ptr, len, live.sequence());
+                spawns::record(ptr, len, live.sequence(), kind.uses_array());
             }
             data.fill(23);
             history[1].insert(None, ptr.addr(), kind, &data).unwrap();
@@ -734,8 +734,8 @@ mod tests {
             for _ in 0..2 {
                 begin(&history[0], &registry.lock().unwrap()).unwrap();
                 spawns::begin(&births).unwrap();
-                assert!(spawns::take(ENEMY_LEN, &registry).is_none());
-                assert_eq!(spawns::take(len, &registry), Some(ptr));
+                assert!(spawns::take(ENEMY_LEN, &registry, false).is_none());
+                assert_eq!(spawns::take(len, &registry, kind.uses_array()), Some(ptr));
                 assert_eq!(data, vec![7; len]);
                 data.fill(23);
                 spawns::finish().unwrap();
@@ -769,7 +769,7 @@ mod tests {
         // SAFETY: This vector owns the same allocation through all replays.
         unsafe {
             live.register(ptr, ENEMY_LEN);
-            spawns::record(ptr, ENEMY_LEN, live.sequence());
+            spawns::record(ptr, ENEMY_LEN, live.sequence(), false);
         }
         bytes.fill(19);
         history[1]
@@ -790,7 +790,7 @@ mod tests {
         for _ in 0..5 {
             begin(&history[0], &registry.lock().unwrap()).unwrap();
             spawns::begin(&births).unwrap();
-            assert_eq!(spawns::take(ENEMY_LEN, &registry), Some(ptr));
+            assert_eq!(spawns::take(ENEMY_LEN, &registry, false), Some(ptr));
             assert!(bytes.iter().all(|&v| v == 7));
             bytes.fill(19);
             spawns::finish().unwrap();

@@ -5,6 +5,99 @@ use super::*;
 
 pub(super) const NODE: usize = 0x128;
 pub(super) const HEAD: usize = 0x64;
+pub(super) const CURVE_CLASS: usize = 0x1a87cc;
+pub(super) const CURVE_SEGMENTS: usize = 0x1970;
+
+// Vtable RVA and allocation length from the v1.10c constructors.
+// Controller insertion starts at 0x172e0. The field constructors set
+// their root link at +0x68 before installing the character's vtable.
+const CONTROLLER_LAYOUTS: &[(usize, usize)] = &[
+    (0x1a8a18, 0xd4),
+    (0x1a8ba8, 0xd8),
+    (0x1a8cc0, 0xe8),
+    (0x1a8d7c, 0x100),
+    (0x1a8de8, 0xdc),
+    (0x1a8ea4, 0xe4),
+    (0x1a8fb0, 0xe4),
+    (0x1a906c, 0x100),
+    (0x1a9128, 0x134),
+    (0x1a9208, 0x134),
+    (0x1a92d0, 0x138),
+    (0x1a938c, 0xec),
+    (0x1a9448, 0x120),
+    (0x1a9504, 0xec),
+    (0x1a95c0, 0xec),
+    (0x1a967c, 0xec),
+    (0x1a9744, 0xec),
+    (0x1a9800, 0xec),
+    (0x1a98e0, 0x130),
+];
+
+const FIELD_LAYOUTS: &[(usize, usize)] = &[
+    (0x1a8af0, 0xa0),
+    (0x1a8bf8, 0xa0),
+    (0x1a8c70, 0xa0),
+    (0x1a8d2c, 0xa0),
+    (0x1a8e38, 0xd4),
+    (0x1a8ef4, 0xa0),
+    (0x1a8f60, 0xa0),
+    (0x1a901c, 0x124),
+    (0x1a90d8, 0xa8),
+    (0x1a91b8, 0xd4),
+    (0x1a92a0, 0xa8),
+    (0x1a935c, 0xdc),
+    (0x1a93f8, 0xa8),
+    (0x1a94b4, 0xc4),
+    (0x1a9590, 0xac),
+    (0x1a964c, 0xc8),
+    (0x1a9714, 0xa0),
+    (0x1a97d0, 0xa8),
+    (0x1a98b0, 0xdc),
+];
+
+// Controller class, child class and allocation size. Additional entries
+// come from live CPU surveys. The common intrusive node offsets below
+// still have to match for each allocation.
+const ATTACK_LAYOUTS: &[(usize, usize, usize)] = &[
+    (0x1a8a18, 0x1a8ad4, 0x77c),
+    (0x1a8a18, 0x1a8ab8, 0x7b8),
+    (0x1a8ba8, 0x1a8b8c, 0x77c),
+    (0x1a8cc0, 0x1a8c54, 0x77c),
+    (0x1a8ea4, 0x1a8e88, 0x77c),
+    (0x1a8fb0, 0x1a8f44, 0x77c),
+    (0x1a9128, 0x1a90bc, 0x780),
+    (0x1a9208, 0x1a919c, 0x784),
+    (0x1a95c0, 0x1a9574, 0x784),
+    (0x1a9800, 0x1a97b4, 0x784),
+];
+
+pub(super) fn attack_size(len: usize) -> bool {
+    ATTACK_LAYOUTS.iter().any(|&(_, _, size)| size == len)
+}
+
+pub(super) fn capture_field(
+    stage: &mut Stage,
+    prior: Option<&Stage>,
+    base: usize,
+    live: &Allocations,
+    field: usize,
+) -> Result<()> {
+    let len = live.size(field).ok_or("unregistered character field")?;
+    let mut bytes = [0; 0x124];
+    let data = bytes
+        .get_mut(..len)
+        .ok_or("unsupported character field size")?;
+    if len < 4
+        || live.is_array(field)
+        || !live.reader(field, len)?.read(field, data)
+        || !u32_at(data, 0)
+            .checked_sub(base)
+            .is_some_and(|class| FIELD_LAYOUTS.contains(&(class, len)))
+    {
+        return Err("unverified character field");
+    }
+    stage.insert(prior, field, Kind::Core("character_field"), data)
+}
 
 pub(super) fn controller(stage: &Stage, root: usize) -> Result<usize> {
     let manager = word(stage, root + 0x38).ok_or("missing attack manager")? as usize;
@@ -33,16 +126,20 @@ fn capture_bomb(
     if child == 0 {
         return Ok(());
     }
-    let (len, table, kind) = match live.size(child) {
-        Some(0x12c) => (0x12c, 0x1a8b50, Kind::Core("reimu_bomb")),
-        Some(0xfc) => (0xfc, 0x1a8c28, Kind::Core("marisa_bomb")),
+    let len = live.size(child).ok_or("unknown bomb size")?;
+    let reader = live.reader(child, len)?;
+    let class = word(&reader, child).and_then(|table| (table as usize).checked_sub(base));
+    let kind = match (len, class) {
+        (0x12c, Some(0x1a8b50)) => Kind::Core("reimu_bomb"),
+        (0xfc, Some(0x1a8c28)) => Kind::Core("marisa_bomb"),
+        (0x12c, Some(0x1a8ca0)) => Kind::Core("sanae_bomb"),
+        (0x12c, Some(0x1a8f90)) => Kind::Core("seiran_bomb"),
         _ => return Err("unknown bomb size"),
     };
     let mut data = [0; 0x12c];
     let bytes = &mut data[..len];
     if live.is_array(child)
-        || !live.reader(child, len)?.read(child, bytes)
-        || u32_at(bytes, 0).checked_sub(base) != Some(table)
+        || !reader.read(child, bytes)
         || u32_at(bytes, 0xc0) != side
         || u32_at(bytes, 0xc4) != root
     {
@@ -62,20 +159,19 @@ pub(super) fn capture(
         capture_bomb(stage, prior, base, side, live)?;
         capture_lasers(stage, prior, base, side, live)?;
         let owner = controller(stage, root)?;
-        // Steam v1.10c, Reimu and Marisa only. Controller constructors
-        // at 0x13ac1c and 0x13cb7c call the common initializer 0x172e0.
+        // These v1.10c controllers use the common initializer at 0x172e0.
+        // The per-character tail is part of the checkpoint.
         let vt = word(
             &live.reader(owner, live.size(owner).ok_or("unknown attack controller")?)?,
             owner,
         )
         .and_then(|v| (v as usize).checked_sub(base))
         .ok_or("missing attack vtable")?;
-        let len = match vt {
-            0x1a8a18 => 0xd4,
-            0x1a8ba8 => 0xd8,
-            _ => return Err("unsupported attack controller"),
-        };
-        let mut data = [0; 0xd8];
+        let len = CONTROLLER_LAYOUTS
+            .iter()
+            .find_map(|&(class, len)| (class == vt).then_some(len))
+            .ok_or("unsupported attack controller")?;
+        let mut data = [0; 0x138];
         if live.is_array(owner)
             || !live.reader(owner, len)?.read(owner, &mut data[..len])
             || u32_at(&data, 0xcc) != side
@@ -93,7 +189,7 @@ pub(super) fn capture(
             let mut bytes = [0; 0x7b8];
             if remaining == 0
                 || live.is_array(addr)
-                || !matches!(size, 0x77c | 0x7b8)
+                || !attack_size(size)
                 || !live.reader(addr, size)?.read(addr, &mut bytes[..size])
                 || u32_at(&bytes, NODE) != addr
                 || u32_at(&bytes, NODE + 8) != previous
@@ -102,12 +198,13 @@ pub(super) fn capture(
             {
                 return Err("invalid attack list or side");
             }
-            let name = match (vt, u32_at(&bytes, 0).checked_sub(base), size) {
-                (0x1a8a18, Some(0x1a8ad4), 0x77c) | (0x1a8ba8, Some(0x1a8b8c), 0x77c) => "attack",
-                (0x1a8a18, Some(0x1a8ab8), 0x7b8) => "attack_large",
-                _ => return Err("unsupported attack class"),
-            };
-            stage.insert(prior, addr, Kind::Core(name), &bytes[..size])?;
+            let class = u32_at(&bytes, 0)
+                .checked_sub(base)
+                .ok_or("invalid attack vtable")?;
+            if !ATTACK_LAYOUTS.contains(&(vt, class, size)) {
+                return Err("unsupported attack class");
+            }
+            stage.insert(prior, addr, Kind::Attack(size), &bytes[..size])?;
             remaining -= 1;
             previous = link;
             link = u32_at(&bytes, NODE + 4);
@@ -152,7 +249,7 @@ fn capture_lasers(
         let laser = link.checked_sub(8).ok_or("invalid laser node")?;
         let len = live.size(laser).ok_or("unregistered laser")?;
         let mut bytes = [0; 0x1f88];
-        if remaining == 0 || live.is_array(laser) || !matches!(len, 0x1978 | 0x1f88) {
+        if remaining == 0 || live.is_array(laser) || !matches!(len, 0x1978 | 0x19b0 | 0x1f88) {
             report(json!({"event":"unsupported_laser","size":len,"count":remaining}));
             return Err("unsupported laser storage");
         }
@@ -167,18 +264,53 @@ fn capture_lasers(
         let kind = match (u32_at(&bytes, 0).checked_sub(base), len) {
             (Some(0x1a873c), 0x1978) => "laser_1978",
             (Some(0x1a885c), 0x1f88) => "laser_1f88",
+            (Some(CURVE_CLASS), 0x19b0) => "laser_curve",
             _ => return Err("invalid laser class"),
         };
-        let child = u32_at(&bytes, 0x868);
-        let mut data = [0; 0x3c];
-        if live.is_array(child)
-            || u32_at(&bytes, 0x86c) != 1
-            || !live.reader(child, data.len())?.read(child, &mut data)
-        {
-            return Err("invalid laser segment");
-        }
         stage.insert(prior, laser, Kind::Core(kind), &bytes[..len])?;
-        stage.insert(prior, child, Kind::Core("laser_segment"), &data)?;
+        if kind == "laser_curve" {
+            let count = u32_at(&bytes, 0x8a8);
+            for (offset, stride) in [(0x1968, 32), (0x196c, 56)] {
+                let ptr = u32_at(&bytes, offset);
+                if ptr == 0 {
+                    continue;
+                }
+                if count == 0 || count > MAX_ENEMIES || !live.is_array(ptr) {
+                    return Err("unsupported curved laser array");
+                }
+                let mut data = vec![0; count * stride];
+                if !live.reader(ptr, data.len())?.read(ptr, &mut data) {
+                    return Err("unreadable curved laser array");
+                }
+                stage.insert(prior, ptr, Kind::CurveArray(data.len()), &data)?;
+            }
+            let mut segment = u32_at(&bytes, CURVE_SEGMENTS);
+            let mut count = 0;
+            while segment != 0 {
+                if count >= MAX_ENEMIES {
+                    return Err("invalid curved laser segment list");
+                }
+                let mut data = [0; 0x3c];
+                if live.is_array(segment)
+                    || !live.reader(segment, data.len())?.read(segment, &mut data)
+                {
+                    return Err("invalid curved laser segment");
+                }
+                stage.insert(prior, segment, Kind::Core("laser_segment"), &data)?;
+                segment = u32_at(&data, 0);
+                count += 1;
+            }
+        } else {
+            let child = u32_at(&bytes, 0x868);
+            let mut data = [0; 0x3c];
+            if live.is_array(child)
+                || u32_at(&bytes, 0x86c) != 1
+                || !live.reader(child, data.len())?.read(child, &mut data)
+            {
+                return Err("invalid laser segment");
+            }
+            stage.insert(prior, child, Kind::Core("laser_segment"), &data)?;
+        }
         remaining -= 1;
         previous = link;
         link = u32_at(&bytes, 0xc);

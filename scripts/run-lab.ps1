@@ -6,6 +6,9 @@ param(
     [switch]$CpuControl,
     [switch]$CpuCompare,
     [switch]$CpuRounds,
+    [switch]$RosterSurvey,
+    [ValidateRange(0,18)][int[]]$RosterCharacters = @(6, 2),
+    [ValidateRange(300,18000)][int]$RosterUpdates = 3600,
     [string]$RoundSeed,
     [string]$Steam = "${env:ProgramFiles(x86)}\Steam",
     [string]$Game = "$Steam\steamapps\common\th19",
@@ -24,6 +27,8 @@ param(
     [switch]$Fire
 )
 $ErrorActionPreference = 'Stop'
+if ($RosterSurvey -and ($Mode -ne 'cpu' -or $CpuLog)) { throw 'Use -RosterSurvey with an unrecorded CPU duel.' }
+if ($RosterSurvey -and $RosterCharacters.Count -ne 2) { throw 'Choose two character IDs for the roster survey.' }
 if ($CpuRounds -and (!$CpuLog -or $CpuControl -or $CpuCompare)) { throw 'Use -CpuRounds with -CpuLog alone' }
 if ($CpuCompare -and (!$CpuLog -or $CpuControl)) { throw 'Use -CpuCompare with -CpuLog only' }
 if ($CpuControl -and !$CpuLog) { throw '-CpuControl requires a CPU recording' }
@@ -138,12 +143,17 @@ try {
     [IO.File]::Copy($lab, $plugin)
     $auto = $Navigate -and $Mode -in 'cpu','host','guest','pair','reference'
     $marker = if ($Mode -eq 'pair') { 'offline-host' } else { "offline-$Mode" }
+    if ($RosterSurvey) { $marker = 'offline-roster' }
     if ($CpuLog) {
         $marker = if ($CpuRounds) { 'offline-rounds' } elseif ($CpuControl) { 'offline-control' } elseif ($CpuCompare) { 'offline-compare' } else { 'offline-playback' }
         [IO.File]::Copy($CpuLog, "$mods\cpu-source.jsonl")
     }
     if ($SinglePass) { $marker += '-single' }
     if ($auto) { $marker += '-auto' }
+    if ($RosterSurvey) {
+        $survey = @{ picks = $RosterCharacters; updates = $RosterUpdates } | ConvertTo-Json -Compress
+        $marker += "`n$survey"
+    }
     if ($LivePair) { $marker += "`nlive=$DuelTicks" }
     elseif ($DuelTicks) { $marker += "`nduel=$DuelTicks" }
     if ($manualDelay) { $marker += "`ndelay=$Delay" }
@@ -217,6 +227,13 @@ $logPath = Join-Path $archive 'modules\prism-lab.jsonl'
 Get-Content -LiteralPath $logPath -Tail 2
 if ($null -ne $process.ExitCode -and $process.ExitCode -ne 0) { throw "Lab failed with exit code $($process.ExitCode)" }
 if ($Mode -eq 'cpu') {
+    if ($RosterSurvey) {
+        Select-String -LiteralPath $logPath -Pattern '"event":"(roster_object|roster_survey_complete|cpu_end)"' |
+            ForEach-Object { $_.Line }
+        $end = Get-Content -LiteralPath $logPath -Tail 1 | ConvertFrom-Json
+        if ($end.event -notin 'roster_survey_complete', 'cpu_end') { throw 'Incomplete roster survey' }
+        return
+    }
     if ($CpuLog) {
         $end = Get-Content -LiteralPath $logPath -Tail 1 | ConvertFrom-Json
         if ($CpuRounds) {

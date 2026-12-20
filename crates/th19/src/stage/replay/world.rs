@@ -201,12 +201,26 @@ fn laser_hash(stage: &Stage, base: usize, root: usize) -> Result<(usize, String)
                 0x18, 0x1c, 0x20, 0x24, 0x28, 0x2c, 0x38, 0x3c, 0x60, 0x64, 0x68, 0x84, 0x94, 0x87c,
             ],
         )?;
-        digest_fields(
-            &mut hash,
-            stage,
-            get(stage, laser + 0x868)?,
-            &[0, 4, 8, 0x18, 0x1c, 0x24, 0x38],
-        )?;
+        if class == attacks::CURVE_CLASS {
+            let mut segment = get(stage, laser + attacks::CURVE_SEGMENTS)?;
+            let mut count = 0;
+            while segment != 0 {
+                if count >= MAX_ENEMIES {
+                    return Err("invalid confirmed curved laser");
+                }
+                digest_fields(&mut hash, stage, segment, &[8, 0xc, 0x10, 0x14, 0x18, 0x1c])?;
+                segment = get(stage, segment)?;
+                count += 1;
+            }
+            hash.update((count as u32).to_le_bytes());
+        } else {
+            digest_fields(
+                &mut hash,
+                stage,
+                get(stage, laser + 0x868)?,
+                &[0, 4, 8, 0x18, 0x1c, 0x24, 0x38],
+            )?;
+        }
         link = get(stage, link + 4)?;
     }
     if link != 0 {

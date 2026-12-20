@@ -92,6 +92,10 @@ enum Kind {
     Manager(usize, u32),
     Enemy(usize, usize),
     #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    CurveArray(usize),
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    Attack(usize),
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
     SpriteEffect(usize, usize),
 }
 
@@ -117,7 +121,7 @@ impl Kind {
     fn uses_array(self) -> bool {
         matches!(
             self,
-            Self::SpriteEffect(..) | Self::Core("mesh_links" | "mesh_vertices" | "mesh_positions")
+            Self::SpriteEffect(..) | Self::CurveArray(_) | Self::Core("mesh_links" | "mesh_vertices" | "mesh_positions")
         )
     }
 
@@ -129,12 +133,15 @@ impl Kind {
             Self::Core("world_1") => Some(0x78),
             Self::Core("world_2") => Some(0x6ec),
             Self::Core("world_3") => Some(0xa0),
-            Self::Core("reimu_bomb") => Some(0x12c),
+            Self::Core("reimu_bomb" | "sanae_bomb" | "seiran_bomb") => Some(0x12c),
             Self::Core("marisa_bomb") => Some(0xfc),
-            Self::Core("attack") => Some(0x77c),
-            Self::Core("attack_large") => Some(0x7b8),
+            #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+            Self::Attack(len) => Some(len),
             Self::Core("laser_1978") => Some(0x1978),
             Self::Core("laser_1f88") => Some(0x1f88),
+            Self::Core("laser_curve") => Some(0x19b0),
+            #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+            Self::CurveArray(len) => Some(len),
             Self::Core("laser_segment") => Some(0x3c),
             Self::Core("ecl_context") => Some(0x1208),
             Self::Core("ecl_node") => Some(0x10),

@@ -81,6 +81,13 @@ For a separate stage restoration test, run `prism-check stage (Get-Process th19)
 
 For standalone v1.10c, `prism-check rollback-layout GAME_FOLDER` checks the on-disk calls. Use `prism-check probe GAME_FOLDER PROFILE PRISM_TH19.dll STAGE_PARENT` with a thcrap profile to prepare a separate directory and launch it. The module records input polls, update and draw boundaries, selected allocation calls and up to 120 Versus update samples in `prism-probe.jsonl`. Close the staged game before removing its directory.
 
+To inspect an unverified matchup on clean Steam v1.10c, run
+`./scripts/run-lab.ps1 -Loader PATH -Mode cpu -RosterSurvey -RosterCharacters 6,2`.
+The offline CPU duel reports the native character fields, attack controllers,
+and observed attack, bomb and laser allocations. Use `-RosterUpdates` to
+bound the run. A survey checks object layouts and leaves rollback verification
+to the paired trials.
+
 The experimental `stage-probe` command is for offline development on stock **standalone** v1.10c. It temporarily changes selected player and enemy data inside the staged game. It can terminate that game if it cannot verify restoration. It has been tested with private buffers only. See the [probe details](docs/rollback.md#standalone-restore-probe) before use.
 
 On **Steam v1.10c**, the separate [offline rollback lab](docs/rollback.md#committing-late-inputs-to-a-live-match) can apply simulated late movement and fire to a running local match and check that the game continues from the correction. The standard preview package excludes this experimental module.

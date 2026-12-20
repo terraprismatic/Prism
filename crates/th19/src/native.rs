@@ -463,7 +463,7 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
     if track_births()
         && !crate::stage::replay::spawns::effect_size(size)
         && let Some(registry) = TRACKED.get()
-        && let Some(address) = crate::stage::replay::spawns::take(size, registry)
+        && let Some(address) = crate::stage::replay::spawns::take(size, registry, false)
     {
         return address.cast();
     }
@@ -490,7 +490,7 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
             {
                 // SAFETY: The game's allocator has just returned this buffer.
                 unsafe {
-                    crate::stage::replay::spawns::record(address.cast(), size, registry.sequence());
+                    crate::stage::replay::spawns::record(address.cast(), size, registry.sequence(), false);
                 }
             }
         }

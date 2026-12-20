@@ -547,18 +547,7 @@ fn read_stage(
     // callback at 0x16f10 reads the center and radius at +18/+1c/+9c.
     for task in tasks.iter().filter(|t| t.priority == 30) {
         let field = word(&stage, task.owner + 0x8c).ok_or("missing field link")? as usize;
-        let mut bytes = [0; 0xa0];
-        if live.size(field) != Some(bytes.len())
-            || live.is_array(field)
-            || !memory.read(field, &mut bytes)
-            || !matches!(
-                u32_at(&bytes, 0).checked_sub(base),
-                Some(0x1a8af0 | 0x1a8bf8)
-            )
-        {
-            return Err("unverified character field");
-        }
-        stage.insert(prior, field, Kind::Core("character_field"), &bytes)?;
+        attacks::capture_field(&mut stage, prior, base, live, field)?;
     }
     let scenery = tasks
         .iter()

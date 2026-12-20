@@ -9,6 +9,7 @@ const MAX_PENDING: usize = 64;
 struct Birth {
     serial: u64,
     ptr: *mut u8,
+    array: bool,
     // Only ever copied back into the same allocation before construction.
     // Padding and freshly allocated storage need not be initialized.
     bytes: Box<[MaybeUninit<u8>]>,
@@ -89,9 +90,7 @@ pub(super) fn quarantine(addresses: BTreeSet<usize>, live: &Allocations) -> Resu
                 .position(|b| b.ptr.addr() == addr && Some(b.serial) == live.born(addr))
             {
                 let b = t.entries.remove(index).unwrap();
-                if live.size(addr) != Some(b.bytes.len())
-                    || live.is_array(addr) != effect_size(b.bytes.len())
-                {
+                if live.size(addr) != Some(b.bytes.len()) || live.is_array(addr) != b.array {
                     return Err("wrong discarded allocation kind");
                 }
                 t.rewindable.push(b);
@@ -118,17 +117,20 @@ impl Tape {
     // The previous correction has completed, dropped the rejected suffix
     // and restored all lists. Re-create only an exact-size game allocation
     // in its original slot. Do not touch live play or a diagnostic repeat.
-    fn reconstruct(&mut self, len: usize, live: &mut Allocations) -> Option<*mut u8> {
+    fn reconstruct(&mut self, len: usize, array: bool, live: &mut Allocations) -> Option<*mut u8> {
         if !self.recycle
             || self.fresh != Some(live.sequence())
             || !self.pending.as_ref()?.is_empty()
         {
             return None;
         }
-        let index = self.rewindable.iter().rposition(|b| b.bytes.len() == len)?;
+        let index = self
+            .rewindable
+            .iter()
+            .rposition(|b| b.bytes.len() == len && b.array == array)?;
         let slot = &self.rewindable[index];
         let addr = slot.ptr.addr();
-        if !self.discarded.contains(&addr) || live.is_array(addr) != effect_size(len) {
+        if !self.discarded.contains(&addr) || live.is_array(addr) != array {
             return None;
         }
         let serial = live.reconstruct(addr, len, slot.serial)?;
@@ -226,6 +228,10 @@ pub(crate) fn effect_size(len: usize) -> bool {
     matches!(len, 67 | 8092 | 3468) || EFFECT_LAYOUTS.iter().any(|&(_, size)| len == size)
 }
 
+pub(super) fn laser_array_size(len: usize) -> bool {
+    (32..=56 * MAX_ENEMIES).contains(&len) && (len.is_multiple_of(32) || len.is_multiple_of(56))
+}
+
 fn tracked_size(len: usize) -> bool {
     matches!(
         len,
@@ -233,23 +239,22 @@ fn tracked_size(len: usize) -> bool {
             | 0xfc
             | 0x12c
             | 0x24
+            | 0x19b0
             | 0x1978
             | 0x1f88
             | 0x3c
-            | 0x77c
-            | 0x7b8
             | 0x78
             | 0x6ec
             | 0xa0
             | 0x1208
             | 0x10
-    ) || effect_size(len)
+    ) || effect_size(len) || attacks::attack_size(len)
 }
 
 /// # Safety
 /// This must be a fresh allocation with exactly len bytes of storage.
-pub(crate) unsafe fn record(ptr: *mut u8, len: usize, serial: u64) {
-    if !tracked_size(len) {
+pub(crate) unsafe fn record(ptr: *mut u8, len: usize, serial: u64, array: bool) {
+    if !(tracked_size(len) || array && laser_array_size(len)) {
         return;
     }
     TAPE.with_borrow_mut(|t| {
@@ -270,27 +275,33 @@ pub(crate) unsafe fn record(ptr: *mut u8, len: usize, serial: u64) {
         unsafe {
             std::ptr::copy_nonoverlapping(ptr.cast(), bytes.as_mut_ptr(), len);
         }
-        t.remember(Birth { serial, ptr, bytes });
+        t.remember(Birth {
+            serial,
+            ptr,
+            array,
+            bytes,
+        });
     });
 }
 
 // Only the game thread running the replay can see the pending requests.
 // An unexpected allocation falls through to the regular allocator, advances
 // its sequence and cancels the trial before another task can run.
-pub(crate) fn take(len: usize, registry: &Mutex<Allocations>) -> Option<*mut u8> {
-    if !tracked_size(len) {
+pub(crate) fn take(len: usize, registry: &Mutex<Allocations>, array: bool) -> Option<*mut u8> {
+    if !(tracked_size(len) || array && laser_array_size(len)) {
         return None;
     }
     TAPE.with_borrow_mut(|t| {
         if t.recycle && t.pending.as_ref()?.is_empty() {
             let mut live = registry.lock().ok()?;
-            return t.reconstruct(len, &mut live);
+            return t.reconstruct(len, array, &mut live);
         }
         let serial = *t.pending.as_ref()?.front()?;
         let b = t.entries.iter().find(|b| b.serial == serial)?;
         let live = registry.lock().ok()?;
         if b.bytes.len() != len
-            || live.is_array(b.ptr.addr()) != effect_size(len)
+            || b.array != array
+            || live.is_array(b.ptr.addr()) != array
             || live.born(b.ptr.addr()) != Some(serial)
             || live.size(b.ptr.addr()) != Some(len)
         {
@@ -457,7 +468,7 @@ mod tests {
         // SAFETY: private storage remains valid throughout the test.
         unsafe {
             live.register_array(ptr, bytes.len());
-            record(ptr, bytes.len(), live.sequence());
+            record(ptr, bytes.len(), live.sequence(), live.is_array(ptr.addr()));
         }
         let registry = Mutex::new(live);
         for serial in 1..=100 {
@@ -467,13 +478,14 @@ mod tests {
             assert_eq!(storage_stats(), (serial as usize - 1, 0x108));
             assert!(discarded(ptr.addr()));
             bytes.fill(42);
-            assert!(take(0x108, &registry).is_none());
+            assert!(take(0x108, &registry, true).is_none());
             assert!(begin(&[serial]).is_err());
             start_fresh(serial, true).unwrap();
             begin(&[]).unwrap();
-            assert!(take(0x78, &registry).is_none());
-            assert_eq!(take(0x108, &registry), Some(ptr));
-            assert_eq!(take(0x108, &registry), None);
+            assert!(take(0x78, &registry, false).is_none());
+            assert!(take(0x108, &registry, false).is_none());
+            assert_eq!(take(0x108, &registry, true), Some(ptr));
+            assert_eq!(take(0x108, &registry, true), None);
             assert!(!discarded(ptr.addr()));
             assert_eq!(storage_stats(), (serial as usize, 0));
             finish().unwrap();
@@ -481,7 +493,7 @@ mod tests {
             assert!(bytes.iter().all(|b| *b == 0x5a));
             bytes.fill(99);
             begin(&[serial + 1]).unwrap();
-            assert_eq!(take(0x108, &registry), Some(ptr));
+            assert_eq!(take(0x108, &registry, true), Some(ptr));
             finish().unwrap();
             assert!(bytes.iter().all(|b| *b == 0x5a));
             let live = registry.lock().unwrap();
@@ -498,7 +510,7 @@ mod tests {
         // SAFETY: This private allocation outlives the registry.
         unsafe {
             live.register(ptr, bytes.len());
-            record(ptr, bytes.len(), live.sequence());
+            record(ptr, bytes.len(), live.sequence(), live.is_array(ptr.addr()));
         }
         quarantine(BTreeSet::from([ptr.addr()]), &live).unwrap();
         live.remove(ptr);
@@ -510,7 +522,7 @@ mod tests {
         let registry = Mutex::new(live);
         start_fresh(3, true).unwrap();
         begin(&[]).unwrap();
-        assert_eq!(take(ENEMY_LEN, &registry), None);
+        assert_eq!(take(ENEMY_LEN, &registry, false), None);
         finish().unwrap();
         finish_fresh(3).unwrap();
         assert!(bytes.iter().all(|b| *b == 9));
@@ -535,7 +547,7 @@ mod tests {
         // SAFETY: The fresh allocation remains live through both passes.
         unsafe {
             live.register(ptr, bytes.len());
-            record(ptr, bytes.len(), live.sequence());
+            record(ptr, bytes.len(), live.sequence(), live.is_array(ptr.addr()));
         }
         finish().unwrap();
         assert_eq!(expected(0), 1);
@@ -549,8 +561,8 @@ mod tests {
         let registry = Mutex::new(live);
         bytes.fill(0);
         begin(&serials).unwrap();
-        assert!(take(0x10, &registry).is_none());
-        assert_eq!(take(0x78, &registry), Some(ptr));
+        assert!(take(0x10, &registry, false).is_none());
+        assert_eq!(take(0x78, &registry, false), Some(ptr));
         assert!(bytes.iter().all(|&b| b == 0x9a));
         finish().unwrap();
         assert_eq!(registry.lock().unwrap().sequence(), 1);
@@ -592,7 +604,7 @@ mod tests {
             // SAFETY: These private allocations remain live through both passes.
             unsafe {
                 live.register(ptr, ENEMY_LEN);
-                record(ptr, ENEMY_LEN, live.sequence());
+                record(ptr, ENEMY_LEN, live.sequence(), false);
             }
             data[20] = 0;
             after
@@ -612,12 +624,12 @@ mod tests {
         begin(&serials).unwrap();
         assert!(finish().is_err());
         begin(&serials).unwrap();
-        assert!(take(1, &registry).is_none());
+        assert!(take(1, &registry, false).is_none());
         for data in &mut bytes {
-            assert_eq!(take(ENEMY_LEN, &registry), Some(data.as_mut_ptr()));
+            assert_eq!(take(ENEMY_LEN, &registry, false), Some(data.as_mut_ptr()));
             assert_eq!(data[20], data[0]);
         }
-        assert_eq!(take(ENEMY_LEN, &registry), None);
+        assert_eq!(take(ENEMY_LEN, &registry, false), None);
         finish().unwrap();
         begin(&serials).unwrap();
         let ptr = bytes[0].as_mut_ptr();
@@ -631,7 +643,7 @@ mod tests {
             assert!(transition(&before, &after, 0, &live, Mode::Spawn).is_err());
         }
         bytes[0][20] = 0x99;
-        assert_eq!(take(ENEMY_LEN, &registry), None);
+        assert_eq!(take(ENEMY_LEN, &registry, false), None);
         assert_eq!(bytes[0][20], 0x99);
         assert!(finish().is_err());
     }

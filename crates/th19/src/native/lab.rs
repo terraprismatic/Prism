@@ -14,6 +14,7 @@ const STANDALONE: [u8; 28] = [
 ];
 pub(super) static MODE: OnceLock<crate::stage::replay::Mode> = OnceLock::new();
 mod playback;
+mod roster;
 mod selection;
 pub(super) static CPU: AtomicBool = AtomicBool::new(false);
 static AUTO_MENU: AtomicBool = AtomicBool::new(false);
@@ -62,14 +63,25 @@ unsafe extern "C" fn trial_reset() {
 }
 
 fn trial_selection(base: usize) -> Option<[crate::bridge::Pick; 2]> {
-    if AUTO_MENU.load(Ordering::Relaxed)
-        && crate::observe::word(&LocalMemory, base + layout::MODE) == Some(2)
-        && crate::observe::word(&LocalMemory, base + layout::MATCHUP) == Some(0)
+    if !AUTO_MENU.load(Ordering::Relaxed)
+        || crate::observe::word(&LocalMemory, base + layout::MODE) != Some(2)
     {
-        MODE.get()?.network()?.bridge?;
-        Some(crate::bridge::Pick::DEFAULTS)
-    } else {
-        None
+        return None;
+    }
+    match (
+        crate::observe::word(&LocalMemory, base + layout::MATCHUP),
+        roster::SETTINGS.get(),
+    ) {
+        (Some(2), Some(survey)) => Some(
+            survey
+                .picks
+                .map(|character| crate::bridge::Pick { character, card: 0 }),
+        ),
+        (Some(0), None) => {
+            MODE.get()?.network()?.bridge?;
+            Some(crate::bridge::Pick::DEFAULTS)
+        }
+        _ => None,
     }
 }
 
@@ -192,10 +204,13 @@ const BG_FREE: usize = 0x7a4db;
 unsafe extern "C" fn allocate_background(len: usize) -> *mut c_void {
     let native = CALLS.get().expect("initialized native module");
     let effect = MODE.get().is_some_and(|m| m.is_late())
-        && (len == 0x108 || (network_lab() && crate::stage::replay::spawns::effect_size(len)));
+        && (len == 0x108
+            || network_lab()
+                && (crate::stage::replay::spawns::effect_size(len)
+                    || game_callers().any(|rva| matches!(rva, 0x1288fb | 0x128919))));
     if effect
         && let Some(registry) = TRACKED.get()
-        && let Some(ptr) = crate::stage::replay::spawns::take(len, registry)
+        && let Some(ptr) = crate::stage::replay::spawns::take(len, registry, true)
     {
         return ptr.cast();
     }
@@ -217,7 +232,7 @@ unsafe extern "C" fn allocate_background(len: usize) -> *mut c_void {
         unsafe {
             live.register_array(ptr.cast(), len);
             if effect {
-                crate::stage::replay::spawns::record(ptr.cast(), len, live.sequence());
+                crate::stage::replay::spawns::record(ptr.cast(), len, live.sequence(), true);
             }
         }
     }
@@ -262,7 +277,23 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         return false;
     };
     use crate::stage::replay::Mode;
-    let Some(config) = crate::stage::replay::network::parse_marker(mode.trim()) else {
+    let marker_text = if let Some((marker, payload)) = mode.trim().split_once('\n')
+        && marker.trim_end() == "offline-roster-auto"
+    {
+        let Ok(settings) = serde_json::from_str::<roster::Survey>(payload) else {
+            return false;
+        };
+        if settings.picks.iter().any(|&character| character >= 19)
+            || !(300..=18_000).contains(&settings.updates)
+            || roster::SETTINGS.set(settings).is_err()
+        {
+            return false;
+        }
+        "offline-roster-auto"
+    } else {
+        mode.trim()
+    };
+    let Some(config) = crate::stage::replay::network::parse_marker(marker_text) else {
         return false;
     };
     if let Some(tape) = config.tape
@@ -295,11 +326,12 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
     };
     let selected = match marker {
         "offline-cpu-auto"
+        | "offline-roster-auto"
         | "offline-playback-auto"
         | "offline-control-auto"
         | "offline-rounds-auto"
         | "offline-compare-auto" => {
-            if marker != "offline-cpu-auto"
+            if !matches!(marker, "offline-cpu-auto" | "offline-roster-auto")
                 && !playback::load(
                     &folder.join("modules/cpu-source.jsonl"),
                     marker == "offline-control-auto",
@@ -310,6 +342,9 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
                 return false;
             }
             CPU.store(true, Ordering::Relaxed);
+            if marker == "offline-roster-auto" && roster::SETTINGS.get().is_none() {
+                return false;
+            }
             None
         }
         "offline-versus" => None,
@@ -376,6 +411,10 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         sites.push((TRIAL_CARD, trial_card as *const ()));
         sites.push((TRIAL_RESET, trial_reset as *const ()));
     }
+    if roster::SETTINGS.get().is_some() {
+        sites.push((TRIAL_CHARACTER, trial_character as *const ()));
+        sites.push((TRIAL_GUEST_CHARACTER, trial_guest_character as *const ()));
+    }
     if selected.is_some_and(|m| m.network().is_some()) {
         use crate::stage::replay::shake;
         if shake::enabled() {
@@ -390,6 +429,8 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
                 ),
                 (0x13c59c, 0xb9f00, "reimu_shake", shake::start as *const ()),
                 (0x13da3c, 0xb9f00, "marisa_shake", shake::start as *const ()),
+                (0x1821c, 0xb9f00, "sanae_shake", shake::start as *const ()),
+                (0x141b9c, 0xb9f00, "seiran_shake", shake::start as *const ()),
                 (
                     0x102e67,
                     0xb9f00,
@@ -415,7 +456,12 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         // Managers 37 and 38 also have scalar deleting destructors
         // calling sized delete. Its verified thunk forwards just the
         // first argument to the same cdecl free as the normal wrapper.
-        for (rva, name) in [(0xdcc1, "bullet_delete"), (0x1468b, "laser_delete")] {
+        for (rva, name) in [
+            (0xdcc1, "bullet_delete"),
+            (0x1468b, "laser_delete"),
+            (0x17077, "shared_bomb_delete"),
+            (0x17109, "shared_attack_delete"),
+        ] {
             let target = 0x6338c;
             let mut instruction = [0xe8, 0, 0, 0, 0];
             instruction[1..].copy_from_slice(&((target - rva - 5) as u32).to_le_bytes());
@@ -493,11 +539,14 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
             (0x13c4bd, "reimu_bomb_expire"),
             (0x13d8ed, "marisa_bomb_free"),
             (0x13d95d, "marisa_bomb_expire"),
+            (0x1845d, "sanae_bomb_expire"),
+            (0x1ab6d, "seiran_bomb_expire"),
             (0x13b363, "attack_free"),
             (0x13bbe6, "attack_free"),
             (0x13d0e6, "attack_free"),
             (0x1308c4, "laser_free"),
             (0x162b4, "laser_segment_free"),
+            (0x14d5a, "curve_segment_free"),
         ];
         for (rva, name) in releases.into_iter().chain(
             network_releases
@@ -530,6 +579,12 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
             free(0xed061, "stage_data_free"),
             alloc(0xec135, "background_allocate"),
             free(0xecf93, "background_free"),
+            free(0x14a2e, "curve_array_free"),
+            free(0x14a72, "curve_array_free"),
+            free(0x1284f6, "curve_array_free"),
+            free(0x12853a, "curve_array_free"),
+            free(0x128604, "curve_array_free"),
+            free(0x128648, "curve_array_free"),
         ];
         for (rva, target, name, callback) in effects.into_iter().chain(buffers) {
             let mut instruction = [0xe8, 0, 0, 0, 0];
@@ -562,7 +617,9 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
             return false;
         }
     }
-    if config.bridge.is_some() && !unlock_trial_roster(native.base) {
+    if (config.bridge.is_some() || roster::SETTINGS.get().is_some())
+        && !unlock_trial_roster(native.base)
+    {
         return false;
     }
     TRACKED.get_or_init(|| Mutex::new(Allocations::default()));
@@ -616,7 +673,9 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
     };
     report(json!({"event":"offline_lab_loaded","pid":std::process::id(),"port":port}));
     if config.bridge.is_some() {
-        report(json!({"event":"trial_roster","unlocked":true,"playable":crate::bridge::Pick::CHARACTERS}));
+        report(
+            json!({"event":"trial_roster","unlocked":true,"playable":crate::bridge::Pick::CHARACTERS}),
+        );
     }
     true
 }
@@ -767,10 +826,18 @@ fn menu_input(base: usize) {
                     return;
                 };
                 report(json!({"event":"cpu_selection","ids":[a,b]}));
-                let Some(button) = cpu_button(p1, p2, a, b) else {
+                let survey = roster::SETTINGS.get();
+                let choice = if let Some(settings) = survey {
+                    let [first, second] = settings.picks.map(u32::from);
+                    ((p1 == 0 && a == first) || (p1 == 1 && p2 == 0 && b == second)).then_some(1)
+                } else {
+                    cpu_button(p1, p2, a, b)
+                };
+                let Some(button) = choice else {
                     return;
                 };
-                if p1 == 1 && p2 == 0 && b == 2 {
+                let second = survey.map_or(2, |settings| u32::from(settings.picks[1]));
+                if p1 == 1 && p2 == 0 && b == second {
                     let Some(mut rules) = Rules::read(&LocalMemory, base) else {
                         return;
                     };
@@ -940,6 +1007,7 @@ pub(super) fn cpu_update(base: usize) {
         return;
     }
     let t = playback::UPDATES.fetch_add(1, Ordering::Relaxed);
+    let survey = roster::SETTINGS.get();
     if t == 0 {
         let rules = Rules::read(&LocalMemory, base);
         let chars = [read(s + 12), read(s + 212)];
@@ -948,10 +1016,20 @@ pub(super) fn cpu_update(base: usize) {
         report(json!({"event":"cpu_start","rules":rules,"matchup":matchup,"chars":chars}));
         if matchup != Some(playback::matchup())
             || read(base + layout::MODE) != Some(2)
-            || chars != [Some(6), Some(2)]
+            || chars
+                != survey
+                    .map_or([6, 2], |s| s.picks)
+                    .map(|id| Some(u32::from(id)))
             || !rules.is_some_and(|r| r.minutes == 5 && r.difficulty == 3 && r.lives == [2, 2])
         {
             fail("wrong CPU match");
+        }
+    }
+    if let Some(survey) = survey {
+        roster::sample(base);
+        if t + 1 >= survey.updates {
+            report(json!({"event":"roster_survey_complete","updates":t+1}));
+            std::process::exit(0);
         }
     }
     let sides = [cpu_side(base, 0), cpu_side(base, 1)];
