@@ -511,6 +511,9 @@ impl Connected {
         let d: Decision = self.wire.receive()?;
         self.submitted.push(input.into());
         d.validate(&self.submitted, delay, seat, self.confirmed, self.matched)?;
+        if let Some((index, ref reason)) = d.warning {
+            crate::native::hud::warn(index, reason);
+        }
         self.confirmed = d.confirmed;
         self.matched = d.matched;
         self.wait_us = d.wait_us;

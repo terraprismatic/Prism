@@ -31,6 +31,7 @@ const MAX_LEAD: usize = 180;
 enum Note {
     Setup {
         revision: u32,
+        strict: bool,
         match_id: Option<u64>,
         pick: Pick,
         auto: bool,
@@ -58,7 +59,27 @@ enum Note {
     Finished(Score, Vec<u8>),
 }
 
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub compared: usize,
+    pub mismatches: usize,
+}
+impl std::fmt::Display for Outcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.mismatches == 0 {
+            write!(f, "{} verified updates.", self.compared)
+        } else {
+            write!(
+                f,
+                "DESYNC on {} of {} updates. Check the logs.",
+                self.mismatches, self.compared
+            )
+        }
+    }
+}
+
 pub struct Trial {
+    strict: bool,
     pub host_ping_us: u64,
     pub auto: bool,
     pub picks: [Pick; 2],
@@ -91,10 +112,12 @@ impl Trial {
         let ping_us = room.ping.as_micros().try_into()?;
         let proposal = requested.unwrap_or_else(|| recommended_delay(room.ping));
         let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let strict = !human || ticks != ROUND_LIMIT || std::env::var_os("PRISM_STRICT").is_some();
         let remote = exchange(
             room,
             Note::Setup {
                 revision: VERSION,
+                strict,
                 match_id,
                 pick,
                 auto: requested.is_none(),
@@ -109,6 +132,7 @@ impl Trial {
         .await?;
         let Note::Setup {
             revision,
+            strict: peer_strict,
             match_id: peer_id,
             pick: other_pick,
             auto,
@@ -137,6 +161,7 @@ impl Trial {
         // Host owns the delay, both games verify it again in the initial digest.
         let delay = if role == Role::Host { proposal } else { delay };
         Ok(Self {
+            strict: strict || peer_strict,
             auto: if role == Role::Host {
                 requested.is_none()
             } else {
@@ -182,7 +207,7 @@ impl Trial {
         &self,
         room: &mut ConnectedRoom,
         mut status: impl FnMut(String),
-    ) -> Result<usize> {
+    ) -> Result<Outcome> {
         let _timer = crate::link_test::FrameTimer::request();
         let (mut stream, addr) = timeout(Duration::from_secs(90), self.listener.accept())
             .await
@@ -210,20 +235,21 @@ impl Trial {
             room.take_game_socket()
                 .ok_or("Missing WebRTC input channel")?,
         ));
-        let mut total = 0;
+        let mut total = Outcome::default();
         let mut score = Score::default();
         loop {
             let n = score.round();
-            let (matched, winner) = self
+            let (matched, winner, mismatches) = self
                 .run_round(room, &mut stream, socket.clone(), score, &mut status)
                 .await?;
-            total += matched;
+            total.compared += matched;
+            total.mismatches += mismatches;
             let Some(winner) = winner else {
                 return Ok(total);
             };
             score.award(winner)?;
             status(format!(
-                "Round {n} verified   P{} wins   Score {}-{}",
+                "Round {n}   {mismatches} mismatches   P{} wins   Score {}-{}",
                 winner + 1,
                 score.0[0],
                 score.0[1]
@@ -335,7 +361,7 @@ impl Trial {
         socket: Arc<Mutex<crate::rooms::RoomSocket>>,
         score: Score,
         status: &mut impl FnMut(String),
-    ) -> Result<(usize, Option<u8>)> {
+    ) -> Result<(usize, Option<u8>, usize)> {
         let Request::Seed(seed) = read(stream).await? else {
             return Err("Missing round seed".into());
         };
@@ -401,7 +427,10 @@ impl Trial {
             "GO   {:?}   delay {}   use your P1 controls",
             self.role, self.delay
         ));
-        let mut ledger = Ledger::default();
+        let mut ledger = Ledger {
+            warn: !self.strict,
+            ..Default::default()
+        };
         let mut frame = 0;
         let mut peak = 0;
         let mut stalls = 0;
@@ -442,6 +471,12 @@ impl Trial {
             while let Ok(bytes) = room.trial_messages().try_recv() {
                 ledger.receive(&bytes, self.ticks + 18)?;
             }
+            for message in ledger.changes.drain(..) {
+                status(message);
+            }
+            if ledger.end == Some(true) && ledger.count[0] > ledger.count[1] {
+                return Err("Peer ended the round at a different update".into());
+            }
             if let Some(winner) = end {
                 let knockout = winner.is_some();
                 let count = ledger.count[0];
@@ -459,6 +494,9 @@ impl Trial {
                         sleep(Duration::from_millis(1)).await;
                     }
                 }
+                for message in ledger.changes.drain(..) {
+                    status(message);
+                }
                 let matched = ledger.finish(knockout, self.ticks + usize::from(self.delay))?;
                 let mut result = score;
                 if let Some(side) = winner {
@@ -469,7 +507,7 @@ impl Trial {
                     return Err("Missing final acknowledgment".into());
                 }
                 send(stream, &matched).await?;
-                return Ok((matched, winner));
+                return Ok((matched, winner, ledger.mismatches));
             }
             if !room.connected() {
                 return Err("WebRTC disconnected".into());
@@ -505,21 +543,23 @@ impl Trial {
                     _ => return Err("Unexpected GGRS frame".into()),
                 }
             }
-            let decision =
+            let mut decision =
                 session
                     .game()
                     .decision(frame, usize::from(depth), ledger.matched, wait_us)?;
+            decision.warning = ledger.first.clone();
             send(stream, &decision).await?;
             peak = peak.max(depth);
             stalls += u32::from(wait_us != 0);
             frame += 1;
             if frame % 60 == 0 {
                 status(format!(
-                    "Frame {frame}   {:.1} Hz   RTT {} ms   delay {}   peak rollback {peak}   waits {stalls}   matched {}",
+                    "Frame {frame}   {:.1} Hz   RTT {} ms   delay {}   peak rollback {peak}   waits {stalls}   compared {}   mismatches {}",
                     60. / report_time.elapsed().as_secs_f64(),
                     session.ping_ms().unwrap_or(room.ping.as_millis()),
                     self.delay,
-                    ledger.matched
+                    ledger.matched,
+                    ledger.mismatches
                 ));
                 peak = 0;
                 stalls = 0;
@@ -562,6 +602,11 @@ impl ggrs::NonBlockingSocket<usize> for InputSocket {
 
 #[derive(Default)]
 struct Ledger {
+    warn: bool,
+    first: Option<(usize, String)>,
+    mismatches: usize,
+    changes: Vec<String>,
+    active: Option<String>,
     pending: [VecDeque<WorldCheck>; 2],
     count: [usize; 2],
     matched: usize,
@@ -588,13 +633,27 @@ impl Ledger {
         while !self.pending[0].is_empty() && !self.pending[1].is_empty() {
             let local = self.pending[0].pop_front().unwrap();
             let peer = self.pending[1].pop_front().unwrap();
-            if local != peer {
+            if local != peer && (!self.warn || local.inputs != peer.inputs) {
                 return Err(format!(
                     "Native desync at update {} ({})",
                     self.matched + 1,
                     local.differences(&peer)
                 )
                 .into());
+            }
+            let difference = (local != peer).then(|| local.differences(&peer));
+            if let Some(ref reason) = difference {
+                self.mismatches += 1;
+                self.first
+                    .get_or_insert_with(|| (self.matched + 1, reason.clone()));
+            }
+            if self.active != difference {
+                let message = match &difference {
+                    Some(reason) => format!("DESYNC at update {} ({reason})", self.matched + 1),
+                    None => format!("States agree again at update {}", self.matched + 1),
+                };
+                self.changes.push(message);
+                self.active = difference;
             }
             self.matched += 1;
         }
@@ -695,6 +754,22 @@ mod tests {
                 "update 2 (inputs [0, 0] vs [0, 9], RNG [0, 0, 0, 0] vs [1, 1, 2, 2], P2)"
             )
         );
+    }
+
+    #[test]
+    fn warning_tracks_recovery_and_still_rejects_input_disagreement() {
+        let mut l = Ledger {
+            warn: true,
+            ..Default::default()
+        };
+        l.append(0, 0, &[sample(1); 4], 10).unwrap();
+        l.append(1, 0, &[sample(2), sample(1), sample(3)], 10)
+            .unwrap();
+        assert_eq!((l.matched, l.mismatches, l.changes.len()), (3, 2, 3));
+        assert_eq!(l.first.as_ref().unwrap().0, 1);
+        let mut other = sample(1);
+        other.inputs[0] = 1;
+        assert!(l.append(1, 3, &[other], 10).is_err());
     }
 
     #[test]
@@ -815,6 +890,7 @@ mod integration {
         let mut confirmed = 0;
         let mut matched = 0;
         let mut corrections = 0;
+        let mut warned = false;
         let input = |i: usize, p: usize| {
             if i < 300 {
                 ((i * 37 + p * 17 + 1) % 256) as u32
@@ -836,6 +912,10 @@ mod integration {
             .await?;
             let d: Decision = read(stream).await?;
             d.validate(&inputs, trial.delay.into(), seat, confirmed, matched)?;
+            if let Some((index, _)) = d.warning {
+                assert_eq!(index, 11);
+                warned = true;
+            }
             confirmed = d.confirmed;
             matched = d.matched;
             history.truncate(frame - d.redo.len());
@@ -851,7 +931,11 @@ mod integration {
                 };
                 assert_eq!(history[checked], want);
                 hashes.push(WorldCheck {
-                    digest: [checked as u8; 32],
+                    digest: [if !trial.strict && seat == 1 && checked == 10 {
+                        255
+                    } else {
+                        checked as u8
+                    }; 32],
                     inputs: want,
                     ..Default::default()
                 });
@@ -878,20 +962,25 @@ mod integration {
         } else {
             assert!(count >= 301);
         }
+        assert_eq!(warned, !trial.strict);
         assert!(corrections > 0);
         Ok(())
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn two_webrtc_seats_exchange_game_inputs_and_confirmations() -> Result<()> {
-        simulate_match(TEST_TICKS).await
+        simulate_match(TEST_TICKS, false).await
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn one_room_plays_three_independent_rounds() -> Result<()> {
-        simulate_match(ROUND_LIMIT).await
+        simulate_match(ROUND_LIMIT, false).await
     }
 
-    async fn simulate_match(ticks: usize) -> Result<()> {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn temporary_desync_does_not_interrupt_rounds() -> Result<()> {
+        simulate_match(ROUND_LIMIT, true).await
+    }
+    async fn simulate_match(ticks: usize, inject: bool) -> Result<()> {
         let manifest = Manifest {
             protocol: PROTOCOL_REVISION,
             simulation: SIMULATION_REVISION,
@@ -904,7 +993,7 @@ mod integration {
             patches: vec![],
         };
         let (mut a, mut b) = local_rooms(&manifest).await?;
-        let (host, guest) = tokio::try_join!(
+        let (mut host, mut guest) = tokio::try_join!(
             Trial::prepare(
                 &mut a,
                 Role::Host,
@@ -924,6 +1013,11 @@ mod integration {
                 Pick::DEFAULTS[0]
             )
         )?;
+        assert!(host.strict && guest.strict);
+        if inject {
+            host.strict = false;
+            guest.strict = false;
+        }
         assert_eq!(host.match_id, guest.match_id);
         assert_eq!(host.picks, [Pick::DEFAULTS[1], Pick::DEFAULTS[0]]);
         assert_eq!(host.picks, guest.picks);
@@ -935,7 +1029,8 @@ mod integration {
         )?;
         assert_eq!(left, right);
         if ticks == ROUND_LIMIT {
-            assert_eq!(left, 180);
+            assert_eq!(left.compared, 180);
+            assert_eq!(left.mismatches, if inject { 3 } else { 0 });
         }
         a.close().await;
         b.close().await;

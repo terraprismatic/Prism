@@ -1,12 +1,17 @@
 """Compare archived private WebRTC trial logs, including interrupted rounds."""
 import argparse
+import gzip
 import json
 from itertools import zip_longest
 from pathlib import Path
 
 
+def open_log(path):
+    return gzip.open(path, "rt", encoding="utf8") if path.suffix == ".gz" else path.open(encoding="utf8")
+
+
 def match_id(path, role):
-    with path.open(encoding="utf8") as handle:
+    with open_log(path) as handle:
         header = json.loads(handle.readline())
     if header.get("event") != "trial_log":
         return None  # Legacy log
@@ -21,7 +26,7 @@ def match_id(path, role):
 def rounds(path, seat):
     start = reset = last = None
     selection = []
-    with path.open(encoding="utf8") as handle:
+    with open_log(path) as handle:
         for line in handle:
             if not line.endswith("\n"):
                 break
@@ -124,22 +129,27 @@ def verify_round(host, guest, score):
         matched = one["matched"]
         if one["event"] == "network_complete" and matched < a["ticks"] + a["delay"]:
             raise ValueError("Incomplete input drain")
+    differences = 0
     for i in range(matched):
-        if left[i] != right[i]:
+        if left[i] != right[i] and not differences:
             fields = sorted(left[i].keys() | right[i].keys())
             diff = [f"{key}   host {left[i].get(key)}   guest {right[i].get(key)}"
                     for key in fields if left[i].get(key) != right[i].get(key)]
-            raise ValueError(f"Desync at update {i+1} (frame {left[i]['frame']})\n"
+            print(f"Desync at update {i+1} (frame {left[i]['frame']})\n"
                              + "\n".join(diff))
-        if left[i]["frame"] != a["frame"] + i + 1:
+        differences += left[i] != right[i]
+        if left[i]["frame"] != right[i]["frame"] or left[i]["frame"] != a["frame"] + i + 1:
             raise ValueError(f"Missing world at update {i+1}")
         j = i - a["delay"]
         if j >= min(len(p1), len(p2)):
             raise ValueError(f"Missing submission at update {i+1}")
         expected = [0, 0] if j < 0 else [p1[j], p2[j]]
-        if left[i]["inputs"] != expected:
+        if left[i]["inputs"] != expected or right[i]["inputs"] != expected:
             raise ValueError(f"Incorrect confirmed controls at update {i+1}")
-    print(f"{matched} shared states and delayed input pairs agree")
+    if differences:
+        print(f"{differences} of {matched} compared states disagree")
+    else:
+        print(f"{matched} shared states and delayed input pairs agree")
     count = min(a["ticks"], max(0, matched - a["delay"]))
     trace = dict(frame=a["frame"], seed=a["seed"], rules=a["rules"], delay=a["delay"],
                  inputs=list(zip(p1[:count], p2[:count])))
@@ -157,7 +167,7 @@ def verify_round(host, guest, score):
                 raise ValueError("Incorrect result at knockout")
         print(f"Round {sum(score)}   P{winner+1} wins   {score[0]}-{score[1]}")
         trace.update(winner=winner, score=score.copy())
-    return trace, complete
+    return trace, complete, differences
 
 
 def verify(host, guest, export):
@@ -168,16 +178,20 @@ def verify(host, guest, export):
         print(f"Match {key}")
     score, traces = [0, 0], []
     finished = False
+    mismatches = 0
     for a, b in zip_longest(rounds(host, 0), rounds(guest, 1)):
         if not a or not b or finished:
             raise ValueError("Unexpected or missing round")
-        trace, complete = verify_round(a, b, score)
+        trace, complete, differences = verify_round(a, b, score)
+        mismatches += differences
         traces.append(trace)
         if not complete:
             break
         finished = "winner" not in trace or max(score) == trace["rules"]["wins"]
     if not traces:
         raise ValueError("No playable round")
+    if mismatches:
+        raise ValueError(f"{mismatches} mismatched updates. No verified export.")
     if export:
         with export.open("x", encoding="utf8") as file:
             json.dump(traces[0] if len(traces) == 1 else dict(rounds=traces), file)

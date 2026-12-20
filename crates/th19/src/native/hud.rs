@@ -3,6 +3,7 @@
 use super::{LocalMemory, lab_base};
 use crate::{layout::CallSite, observe::GameMemory, probe::report};
 use serde_json::json;
+use std::cell::RefCell;
 use std::{cell::Cell, ffi::c_void, io::Write};
 
 // v1.10c text ABI identified with the help of Junowen's th19 bindings.
@@ -106,6 +107,17 @@ impl Status {
             "{cue}P{}   DELAY {}   ROLLBACK {rollback}",
             self.player, self.delay
         );
+        if WARNING.with_borrow(|w| {
+            if let Some(msg) = w {
+                let _ = write!(text, "   {msg}");
+                true
+            } else {
+                false
+            }
+        }) {
+            line.argb = 0xffff8866;
+            return line;
+        }
         if self.ticks > 0 {
             // These are the masks adopted for gameplay (including prediction).
             // Show both even when the local seat is P2 or the round is frozen.
@@ -126,6 +138,7 @@ impl Status {
 }
 
 thread_local! {
+    static WARNING: RefCell<Option<String>> = const {RefCell::new(None)};
     static STATUS: Cell<Option<Status>> = const { Cell::new(None) };
 }
 
@@ -137,7 +150,20 @@ pub(super) fn select(seat: usize, state: crate::bridge::Selection, enabled: bool
     }));
 }
 
+pub(crate) fn warn(index: usize, reason: &str) {
+    WARNING.with_borrow_mut(|warning| {
+        if warning.is_none() {
+            report(json!({"event":"desync","update":index,"reason":reason}));
+            *warning = Some(format!(
+                "DESYNC @{index}  {}",
+                reason.split_whitespace().next().unwrap_or("world")
+            ));
+        }
+    })
+}
+
 pub(crate) fn start(seat: usize, delay: u8) {
+    WARNING.set(None);
     STATUS.set(Some(Status {
         player: seat + 1,
         delay,

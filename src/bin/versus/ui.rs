@@ -158,9 +158,9 @@ impl Launcher {
                     self.cancel = None;
                     self.playing = false;
                     self.code = None;
-                    self.error = result.is_err();
+                    self.error = !result.as_ref().is_ok_and(|n| n.mismatches == 0);
                     self.status = match result {
-                        Ok(n) => format!("Match complete. {n} verified updates."),
+                        Ok(n) => format!("Match complete. {n}"),
                         Err(e) => e,
                     };
                 }

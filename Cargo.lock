@@ -3089,6 +3089,7 @@ dependencies = [
  "bincode",
  "data-encoding",
  "eframe",
+ "flate2",
  "futures-util",
  "ggrs",
  "hex",

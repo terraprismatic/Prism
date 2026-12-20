@@ -4,7 +4,7 @@ use crate::simulation::Timeline;
 use prism_rollback::MAX_PREDICTION;
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,6 +122,7 @@ pub enum Request {
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Decision {
+    pub warning: Option<(usize, String)>,
     pub frame: usize,
     pub confirmed: usize,
     pub matched: usize,
@@ -144,6 +145,7 @@ impl Timeline {
             return Err("invalid native correction width");
         }
         Ok(Decision {
+            warning: None,
             frame,
             confirmed: self.confirmed,
             matched,
@@ -214,6 +216,7 @@ mod tests {
     #[test]
     fn launcher_cannot_revise_confirmed_or_local_commands() {
         let mut d = Decision {
+            warning: None,
             frame: 2,
             confirmed: 2,
             matched: 1,

@@ -4,13 +4,13 @@ use prism_netplay::{
     installation::{Installation, Profile},
     pairing::{self, Progress},
     rooms::Role,
-    trial::{Result, Trial, local_rooms},
+    trial::{Outcome, Result, Trial, local_rooms},
 };
 use prism_th19::bridge::Pick;
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
@@ -215,17 +215,24 @@ impl Setup {
         for (name, role) in [(HOST, "host"), (GUEST, "guest")] {
             let source = self.game.join(name);
             if source.try_exists()? {
-                let mut out = fs::File::create_new(match_log(logs, match_id, role))?;
+                let path = match_log(logs, match_id, role);
+                let mut out = gzip(&path)?;
+                let mut replay = gzip(
+                    &path.with_file_name(format!("prism-{match_id:016x}-{role}.inputs.jsonl.gz")),
+                )?;
+                let full = env::var_os("PRISM_FULL_LOG").is_some();
                 // Keep the ID even if somebody renames the download. The
                 // launcher can diagnose failures invisible to the adapter.
                 let header = serde_json::json!({
                     "event":"trial_log", "match_id":format!("{match_id:016x}"),
                     "role":role, "launcher_error":failure, "host_ping_us":setup.host_ping_us,
-                    "auto_delay":setup.auto, "delay":setup.delay
+                    "compact":!full,"auto_delay":setup.auto, "delay":setup.delay
                 });
                 writeln!(out, "{header}")?;
-                std::io::copy(&mut fs::File::open(&source)?, &mut out)?;
-                out.sync_all()?;
+                writeln!(replay, "{header}")?;
+                pack_log(&source, &mut out, &mut replay, full)?;
+                out.finish()?.sync_all()?;
+                replay.finish()?.sync_all()?;
                 fs::remove_file(source)?;
             }
         }
@@ -238,17 +245,123 @@ impl Setup {
 }
 
 fn match_log(folder: &Path, id: u64, role: &str) -> PathBuf {
-    folder.join(format!("prism-{id:016x}-{role}.jsonl"))
+    folder.join(format!("prism-{id:016x}-{role}.jsonl.gz"))
 }
 
-// The adapter logs the reason just before closing its loopback stream.
-// Read only the tail, even for a full three-round recording.
+fn gzip(path: &Path) -> Result<flate2::write::GzEncoder<fs::File>> {
+    Ok(flate2::write::GzEncoder::new(
+        fs::File::create_new(path)?,
+        flate2::Compression::default(),
+    ))
+}
+
+// Run only after the game exits. Fingerprint the complete confirmed world
+// before removing the high-entropy component hashes from the archive.
+fn pack_log(
+    source: &Path,
+    out: &mut impl Write,
+    replay: &mut impl Write,
+    full: bool,
+) -> Result<()> {
+    use serde_json::{Value, json};
+    for line in BufReader::new(fs::File::open(source)?).lines() {
+        let line = line?;
+        let Ok(mut row) = serde_json::from_str::<Value>(&line) else {
+            writeln!(out, "{line}")?;
+            continue;
+        };
+        let event = row["event"].as_str().unwrap_or_default().to_owned();
+        if full {
+            writeln!(out, "{line}")?;
+        }
+        if matches!(
+            event.as_str(),
+            "network_start" | "match_complete" | "replay_end" | "desync" | "victory_input"
+        ) {
+            writeln!(replay, "{row}")?;
+        }
+        if let Some(worlds) = row.get_mut("worlds").and_then(Value::as_array_mut) {
+            for w in worlds {
+                writeln!(replay, "{}", w["inputs"])?;
+                if !full {
+                    let digest = Sha256::digest(serde_json::to_vec(w)?);
+                    let mut compact = json!({"frame":w["frame"],"inputs":w["inputs"],"hash":hex::encode(&digest[..16]),
+                        "players": [ &w["players"][0].as_array().ok_or("missing P1")?[..4],
+                                    &w["players"][1].as_array().ok_or("missing P2")?[..4]]});
+                    if event == "confirmed_knockout" {
+                        compact["combat"] = w["combat"].take();
+                    }
+                    *w = compact;
+                }
+            }
+        }
+        if event == "confirmed_knockout" {
+            writeln!(
+                replay,
+                "{}",
+                json!({"event":event,"winner":row["winner"],"score":row["score"]})
+            )?;
+        }
+        if !full {
+            if event == "network_tick"
+                && let Some(obj) = row.as_object_mut()
+            {
+                obj.retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "event"
+                            | "index"
+                            | "submitted"
+                            | "depths"
+                            | "worlds"
+                            | "total_us"
+                            | "interval_us"
+                    )
+                });
+            }
+            writeln!(out, "{row}")?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a directory of archived trial logs"]
+fn compress_archived_matches() -> Result<()> {
+    let dir = PathBuf::from(env::var("PRISM_LOG_SOURCE")?);
+    let output = PathBuf::from(env::var("PRISM_LOG_OUTPUT")?);
+    fs::create_dir_all(&output)?;
+    for entry in fs::read_dir(dir)? {
+        let source = entry?.path();
+        let name = source.file_stem().unwrap().to_string_lossy();
+        if !name.ends_with("-host") && !name.ends_with("-guest") {
+            continue;
+        }
+        let mut log = gzip(&output.join(format!("{name}.jsonl.gz")))?;
+        let mut replay = gzip(&output.join(format!("{name}.inputs.jsonl.gz")))?;
+        pack_log(&source, &mut log, &mut replay, false)?;
+        println!(
+            "{name} original {} compact {} replay {}",
+            source.metadata()?.len(),
+            log.finish()?.metadata()?.len(),
+            replay.finish()?.metadata()?.len()
+        );
+    }
+    Ok(())
+}
+
 fn game_failure(path: &Path) -> Option<String> {
-    let mut file = fs::File::open(path).ok()?;
-    let offset = file.metadata().ok()?.len().saturating_sub(8192);
-    file.seek(SeekFrom::Start(offset)).ok()?;
+    let file = flate2::read::GzDecoder::new(fs::File::open(path).ok()?);
     let mut tail = Vec::new();
-    file.read_to_end(&mut tail).ok()?;
+    for line in BufReader::new(file).split(b'\n') {
+        let line = line.ok()?;
+        if tail.len() > 16384 {
+            tail.drain(..tail.len() - 8192);
+        }
+        tail.extend(line);
+        tail.push(b'\n');
+    }
     let mut lines = tail
         .rsplit(|b| *b == b'\n')
         .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok());
@@ -315,7 +428,7 @@ enum Event {
     Code(String),
     Status(String),
     Starting,
-    Done(std::result::Result<usize, String>),
+    Done(std::result::Result<Outcome, String>),
 }
 
 type Events = std::sync::mpsc::Sender<Event>;
@@ -376,7 +489,7 @@ impl Session {
         game: PathBuf,
         mode: Mode,
         mut cancel: oneshot::Receiver<()>,
-    ) -> Result<usize> {
+    ) -> Result<Outcome> {
         let test = matches!(mode, Mode::Local { .. } | Mode::RoomTest { .. });
         use prism_th19::bridge::{ROUND_LIMIT, TEST_TICKS};
         let limit = if matches!(mode, Mode::Local { full: true }) {
@@ -476,7 +589,7 @@ impl Session {
         let mut started = false;
         let mut other_started = false;
         let mut log_setup = None;
-        let result: Result<usize> = async {
+        let result: Result<Outcome> = async {
             let (trial, guest) = if let Some(b) = &mut second {
                 let (host, guest) = tokio::try_join!(
                     Trial::prepare(&mut room, Role::Host, setup.digest(), delay, limit, controls, test_picks[0]),
@@ -551,11 +664,11 @@ async fn execute(
     mode: Mode,
     events: Events,
     cancel: oneshot::Receiver<()>,
-) -> Result<usize> {
+) -> Result<Outcome> {
     let session = Session::start(events)?;
     let result = session.play(game, mode, cancel).await;
     match &result {
-        Ok(n) => session.status(format!("Verified {n} updates on both games.")),
+        Ok(n) => session.status(format!("Match complete. {n}")),
         Err(e) => session.status(format!("Stopped. {e}")),
     }
     result

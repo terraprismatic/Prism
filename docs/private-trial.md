@@ -21,13 +21,34 @@ player controls only their own selection. The picks stay fixed for the
 match. First to win two rounds on Lunatic, 300 seconds and two lives per round.
 Your saved rules stay unchanged. TH19 closes after the test. For a rematch, make a new room.
 
-If it stops early, click Open logs. Keep that folder from both PCs.
-Pair the host and guest files by the same 16-character match ID, for
-example prism-1234567890abcdef-host.jsonl and prism-1234567890abcdef-guest.jsonl.
-The ID is also in session.txt and the first line of each log. It is
-independent of the private room code.
-On a desync, Prism closes TH19 and lists the first mismatched update
-and affected parts of the game in session.txt.
+## Desync warnings
+
+Friend matches keep running when confirmed game states differ. DESYNC shows
+the first affected update in the round. The warning stays visible even if
+the states agree again. Check session.txt for changes in the affected
+systems and recoveries. Later differences can be consequences of the first.
+A match with a warning is unverified, even when both games finish.
+
+Prism still stops for inconsistent controls, a different knockout or score,
+unsafe rollback, or a lost connection. Automated tests use strict mode.
+For a strict friend test, either player can set PRISM_STRICT=1 before
+launching Prism. This stops both games at the first mismatch.
+
+## Sharing logs
+
+Click Open logs. Share session.txt and the matching diagnostic files from
+both PCs, for example prism-1234567890abcdef-host.jsonl.gz and
+prism-1234567890abcdef-guest.jsonl.gz. The ID is independent of the room
+code. The logs use gzip and contain JSON lines. Prism compresses them after
+the game closes, so the temporary game log can still be large.
+
+The smaller .inputs.jsonl.gz file records each round's starting data and
+confirmed input pairs in P1, P2 order. This is a replay data file for
+analysis. It cannot verify world states or play directly in TH19.
+The diagnostic log also includes timings, corrections, player positions
+and a fingerprint per update. For detailed component hashes, set
+PRISM_FULL_LOG=1 on both PCs before launching. Use the same log detail
+on both sides when comparing files.
 
 ## More details
 
