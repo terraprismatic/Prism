@@ -6,4 +6,5 @@
 /games/*-match-*.jsonl.gz
 /games/*-inputs-*.jsonl.gz
 /games/*-session.txt
+/games/*-logs-*.zip
 *.pdb

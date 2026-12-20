@@ -36,12 +36,11 @@ launching Prism. This stops both games at the first mismatch.
 
 ## Sharing logs
 
-Click Open logs to select the session log in the logs folder. Files are
-grouped by match ID. For example, share 1234567890abcdef-match-host.jsonl.gz
-and 1234567890abcdef-match-guest.jsonl.gz. The build ID and launcher messages
-are in 1234567890abcdef-session.txt on each PC. If setup fails before the
-match ID is agreed, look for attempt-ID-session.txt. The diagnostic logs use
-gzip and contain JSON lines. Prism compresses them after TH19 closes.
+After the match, click Open logs to select your ZIP in Explorer. Share
+1234567890abcdef-logs-host.zip and 1234567890abcdef-logs-guest.zip. The ZIPs
+contain the compressed match log, input replay, and session log. The
+session log includes the build ID and launcher messages. If setup fails
+before the match ID is agreed, look for attempt-ID-session.txt.
 
 The smaller ID-inputs-ROLE.jsonl.gz file records each round's starting data and
 confirmed input pairs in P1, P2 order. This is a replay data file for

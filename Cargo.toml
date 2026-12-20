@@ -40,6 +40,7 @@ webrtc = "0.14"
 eframe = { version = "0.33", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
 rfd = { version = "0.15", default-features = false }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
+zip = { version = "4", default-features = false }
 
 [profile.dev.package.sha2]
 opt-level = 3

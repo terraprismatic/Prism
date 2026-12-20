@@ -2,16 +2,32 @@
 import argparse
 import gzip
 import json
+import zipfile
+from contextlib import contextmanager
 from itertools import zip_longest
 from pathlib import Path
 
 
-def open_log(path):
-    return gzip.open(path, "rt", encoding="utf8") if path.suffix == ".gz" else path.open(encoding="utf8")
+@contextmanager
+def open_log(path, role):
+    if path.suffix == ".zip":
+        with zipfile.ZipFile(path) as archive:
+            candidates = [entry for entry in archive.infolist()
+                          if entry.filename.endswith(f"-match-{role}.jsonl.gz")]
+            if len(candidates) != 1:
+                raise ValueError(f"Expected one {role} diagnostic log in {path}")
+            with archive.open(candidates[0]) as member, gzip.open(member, "rt", encoding="utf8") as handle:
+                yield handle
+    elif path.suffix == ".gz":
+        with gzip.open(path, "rt", encoding="utf8") as handle:
+            yield handle
+    else:
+        with path.open(encoding="utf8") as handle:
+            yield handle
 
 
 def match_id(path, role):
-    with open_log(path) as handle:
+    with open_log(path, role) as handle:
         header = json.loads(handle.readline())
     if header.get("event") != "trial_log":
         return None  # Legacy log
@@ -26,7 +42,7 @@ def match_id(path, role):
 def rounds(path, seat):
     start = reset = last = None
     selection = []
-    with open_log(path) as handle:
+    with open_log(path, ("host", "guest")[seat]) as handle:
         for line in handle:
             if not line.endswith("\n"):
                 break
@@ -207,5 +223,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         verify(args.host, args.guest, args.export)
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as error:
         parser.exit(1, f"{error}\n")

@@ -217,9 +217,7 @@ impl Setup {
             if source.try_exists()? {
                 let path = match_log(logs, match_id, role);
                 let mut out = gzip(&path)?;
-                let mut replay = gzip(
-                    &path.with_file_name(format!("{match_id:016x}-inputs-{role}.jsonl.gz")),
-                )?;
+                let mut replay = gzip(&input_log(logs, match_id, role))?;
                 let full = env::var_os("PRISM_FULL_LOG").is_some();
                 // Keep the ID even if somebody renames the download. The
                 // launcher can diagnose failures invisible to the adapter.
@@ -248,11 +246,68 @@ fn match_log(folder: &Path, id: u64, role: &str) -> PathBuf {
     folder.join(format!("{id:016x}-match-{role}.jsonl.gz"))
 }
 
+fn input_log(folder: &Path, id: u64, role: &str) -> PathBuf {
+    folder.join(format!("{id:016x}-inputs-{role}.jsonl.gz"))
+}
+
+fn bundle_logs(folder: &Path, id: u64, role: &str, session: PathBuf) -> Result<PathBuf> {
+    let destination = folder.join(format!("{id:016x}-logs-{role}.zip"));
+    let mut files = vec![session];
+    for side in ["host", "guest"] {
+        for path in [match_log(folder, id, side), input_log(folder, id, side)] {
+            if path.try_exists()? {
+                files.push(path);
+            }
+        }
+    }
+    let mut staged = tempfile::NamedTempFile::new_in(folder)?;
+    let mut archive = zip::ZipWriter::new(staged.as_file_mut());
+    for path in &files {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("Invalid log filename")?;
+        // The diagnostics and inputs are already compressed.
+        archive.start_file(name, zip::write::SimpleFileOptions::default())?;
+        std::io::copy(&mut fs::File::open(path)?, &mut archive)?;
+    }
+    archive.finish()?.sync_all()?;
+    staged.persist_noclobber(&destination)?;
+    for path in files {
+        if let Err(error) = fs::remove_file(&path) {
+            eprintln!(
+                "Could not remove the archived copy at {}. {error}",
+                path.display()
+            );
+        }
+    }
+    Ok(destination)
+}
+
 fn gzip(path: &Path) -> Result<flate2::write::GzEncoder<fs::File>> {
     Ok(flate2::write::GzEncoder::new(
         fs::File::create_new(path)?,
         flate2::Compression::default(),
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn bundle_preserves_logs_when_destination_exists() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let id = 1;
+    let session = folder.path().join("0000000000000001-session.txt");
+    let log = match_log(folder.path(), id, "host");
+    let destination = folder.path().join("0000000000000001-logs-host.zip");
+    fs::write(&session, b"setup")?;
+    fs::write(&log, b"diagnostics")?;
+    fs::write(&destination, b"previous archive")?;
+
+    assert!(bundle_logs(folder.path(), id, "host", session.clone()).is_err());
+    assert_eq!(fs::read(session)?, b"setup");
+    assert_eq!(fs::read(log)?, b"diagnostics");
+    assert_eq!(fs::read(destination)?, b"previous archive");
+    Ok(())
 }
 
 // Run only after the game exits. Fingerprint the complete confirmed world
@@ -447,7 +502,10 @@ impl Session {
         let root = directory()?;
         let folder = root.join("logs");
         fs::create_dir_all(&folder)?;
-        let log_path = folder.join(format!("attempt-{:016x}-session.txt", rand::random::<u64>()));
+        let log_path = folder.join(format!(
+            "attempt-{:016x}-session.txt",
+            rand::random::<u64>()
+        ));
         let log = fs::File::create_new(&log_path)?;
         println!("Logs in {}", folder.display());
         let _ = events.send(Event::Logs(log_path.clone()));
@@ -490,14 +548,24 @@ impl Session {
         }
     }
 
-    fn finish(self) {
+    fn finish(self, role: &str) {
         let Some(id) = self.match_id else {
             return;
         };
         let path = self.folder.join(format!("{id:016x}-session.txt"));
         drop(self.log);
         if !path.exists() && fs::rename(&self.log_path, &path).is_ok() {
-            let _ = self.events.send(Event::Logs(path));
+            let selected = match bundle_logs(&self.folder, id, role, path.clone()) {
+                Ok(archive) => archive,
+                Err(error) => {
+                    eprintln!(
+                        "Could not bundle logs. Separate files are in {}. {error}",
+                        self.folder.display()
+                    );
+                    path
+                }
+            };
+            let _ = self.events.send(Event::Logs(selected));
         } else {
             eprintln!("Session log saved as {}", self.log_path.display());
         }
@@ -685,13 +753,18 @@ async fn execute(
     events: Events,
     cancel: oneshot::Receiver<()>,
 ) -> Result<Outcome> {
+    let role = if matches!(mode, Mode::Join(_)) {
+        "guest"
+    } else {
+        "host"
+    };
     let mut session = Session::start(events)?;
     let result = session.play(game, mode, cancel).await;
     match &result {
         Ok(n) => session.status(format!("Match complete. {n}")),
         Err(e) => session.status(format!("Stopped. {e}")),
     }
-    session.finish();
+    session.finish(role);
     result
 }
 
