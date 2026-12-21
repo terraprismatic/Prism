@@ -46,6 +46,16 @@ provisional until checked against TH19.
 
 ## Prism boundary
 
+* `unsupported_attack` identifies a native priority 29 object. Read
+  `side` (0 for P1), `controller_rva`, `class_rva` and `size` against
+  [the attack layouts](../crates/th19/src/stage/replay/attacks.rs).
+  An ECL name such as `ExAttackWolf` does not identify the allocation.
+  For a new class, trace its constructor, list insertion and vtable slot
+  `+0x14` through the final free. Aunn uses a separate free at RVA
+  `0x13f0e6` even though its allocation size matches Seiran's.
+  In full logs, check `worlds[].attacks` for both a rise and a fall on
+  the affected seat. A successful run with zero attacks never exercised
+  this path. Check `enemies` separately for scripted effects.
 * The enemy snapshot includes its embedded context. [Parallel contexts](../crates/th19/src/stage/replay/ecl.rs)
   have separate allocations. Trial checks follow their linked order and
   compare subroutine index and instruction offset. Equal cursors can

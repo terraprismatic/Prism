@@ -547,6 +547,7 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
             (0x13b363, "attack_free"),
             (0x13bbe6, "attack_free"),
             (0x13d0e6, "attack_free"),
+            (0x13f0e6, "aunn_attack_free"),
             (0x1308c4, "laser_free"),
             (0x162b4, "laser_segment_free"),
             (0x14d5a, "curve_segment_free"),

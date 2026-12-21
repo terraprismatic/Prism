@@ -174,11 +174,13 @@ fn attack_hash(stage: &Stage, base: usize, root: usize) -> Result<(usize, String
             address,
             &[0x10, 0x14, 0x18, 0x40, 0x4c, 0x54, 0x58, 0x5c, 0x60, 0x6c],
         )?;
-        // These v1.10c updates multiply X/Y by the display scale at
-        // RVA 0x22eeb0 (identical instructions at 0x13be6c, 0x13d36f,
-        // 0x187ce, 0x1b02f and 0x1bc0f). Keep the pixels in snapshots,
-        // but compare the world coordinates above across resolutions.
-        if !matches!(class, 0x1a8ad4 | 0x1a8b8c | 0x1a8c54 | 0x1a8e88 | 0x1a8f44) {
+        // Primary attacks write display-scaled X/Y to +0x70/+0x74
+        // (e.g. Ran 0x19816, Yachie 0x21b01/0x21b82). Snapshot them
+        // locally, but compare world coordinates across resolutions.
+        if !attacks::PRIMARY_ATTACKS
+            .iter()
+            .any(|&(_, vt, _)| vt == class)
+        {
             digest_fields(&mut hash, stage, address, &[0x70, 0x74])?;
         }
         digest_fields(&mut hash, stage, address, &[0x78, 0x774])?;
@@ -537,7 +539,7 @@ mod tests {
 
     #[test]
     fn attack_checks_ignore_only_verified_display_coordinates() {
-        let check = |class, world, pixel| {
+        let check = |class, len, world, pixel| {
             let mut stage = empty();
             let mut root = [0; 0x40];
             put(&mut root, 0x38, 0x2000);
@@ -546,7 +548,7 @@ mod tests {
             put(&mut manager, 0x18, 0x3000);
             let mut owner = [0; 0xd8];
             put(&mut owner, attacks::HEAD, 0x4000 + attacks::NODE);
-            let mut child = [0; 0x77c];
+            let mut child = vec![0; len];
             put(&mut child, 0, class);
             put(&mut child, 0x10, world);
             put(&mut child, 0x70, pixel);
@@ -565,11 +567,14 @@ mod tests {
                 .unwrap();
             attack_hash(&stage, 0, 0x1000).unwrap()
         };
-        for class in [0x1a8ad4, 0x1a8b8c, 0x1a8c54, 0x1a8e88, 0x1a8f44] {
-            assert_eq!(check(class, 42, 100), check(class, 42, 200));
-            assert_ne!(check(class, 42, 100), check(class, 43, 100));
+        for (_, class, len) in attacks::PRIMARY_ATTACKS {
+            assert_eq!(check(class, len, 42, 100), check(class, len, 42, 200));
+            assert_ne!(check(class, len, 42, 100), check(class, len, 43, 100));
         }
-        assert_ne!(check(0x1a8ab8, 42, 100), check(0x1a8ab8, 42, 200));
+        assert_ne!(
+            check(0x1a8ab8, 0x7b8, 42, 100),
+            check(0x1a8ab8, 0x7b8, 42, 200)
+        );
     }
 
     #[test]

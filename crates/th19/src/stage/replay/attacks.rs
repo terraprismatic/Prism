@@ -55,28 +55,40 @@ const FIELD_LAYOUTS: &[(usize, usize)] = &[
     (0x1a98b0, 0xdc),
 ];
 
-// Controller class, child class and allocation size. Additional entries
-// come from live CPU surveys. The common intrusive node offsets below
-// still have to match for each allocation.
-const ATTACK_LAYOUTS: &[(usize, usize, usize)] = &[
+// One primary child per controller in roster order. The v1.10c
+// constructors link +0x128 at controller +0x64. The shared cleanup at
+// 0x18bd0 handles all except Reimu, Marisa and Aunn (0x13f060).
+// Keep the exact controller, child vtable and allocation size together.
+pub(super) const PRIMARY_ATTACKS: [(usize, usize, usize); crate::bridge::Pick::CHARACTERS.len()] = [
     (0x1a8a18, 0x1a8ad4, 0x77c),
-    (0x1a8a18, 0x1a8ab8, 0x7b8),
     (0x1a8ba8, 0x1a8b8c, 0x77c),
     (0x1a8cc0, 0x1a8c54, 0x77c),
+    (0x1a8d7c, 0x1a8d10, 0x780),
+    (0x1a8de8, 0x1a8dcc, 0x77c),
     (0x1a8ea4, 0x1a8e88, 0x77c),
     (0x1a8fb0, 0x1a8f44, 0x77c),
+    (0x1a906c, 0x1a9000, 0x780),
     (0x1a9128, 0x1a90bc, 0x780),
     (0x1a9208, 0x1a919c, 0x784),
-    // Yuuma and Zanmu initialize the same two trailing words as the
-    // other 0x784 children (constructors at RVA 0x258e2 and 0x2ef22).
+    (0x1a92d0, 0x1a9284, 0x784),
+    (0x1a938c, 0x1a9340, 0x784),
     (0x1a9448, 0x1a93dc, 0x784),
+    (0x1a9504, 0x1a9498, 0x784),
     (0x1a95c0, 0x1a9574, 0x784),
+    (0x1a967c, 0x1a9630, 0x784),
+    (0x1a9744, 0x1a96f8, 0x784),
     (0x1a9800, 0x1a97b4, 0x784),
     (0x1a98e0, 0x1a9894, 0x784),
 ];
 
+const REIMU_SECONDARY: (usize, usize, usize) = (0x1a8a18, 0x1a8ab8, 0x7b8);
+
+fn supported_attack(layout: (usize, usize, usize)) -> bool {
+    layout == REIMU_SECONDARY || PRIMARY_ATTACKS.contains(&layout)
+}
+
 pub(super) fn attack_size(len: usize) -> bool {
-    ATTACK_LAYOUTS.iter().any(|&(_, _, size)| size == len)
+    len == REIMU_SECONDARY.2 || PRIMARY_ATTACKS.iter().any(|&(_, _, size)| size == len)
 }
 
 pub(super) fn capture_field(
@@ -213,7 +225,7 @@ pub(super) fn capture(
             let class = u32_at(&bytes, 0)
                 .checked_sub(base)
                 .ok_or("invalid attack vtable")?;
-            if !ATTACK_LAYOUTS.contains(&(vt, class, size)) {
+            if !supported_attack((vt, class, size)) {
                 report(
                     json!({"event":"unsupported_attack","side":side,"controller_rva":vt,
                     "class_rva":class,"size":size}),
@@ -463,5 +475,19 @@ mod tests {
             assert!(capture_lasers(&mut stage.clone(), None, base, 0, &live).is_err());
             write(&mut laser, offset, expected);
         }
+    }
+
+    #[test]
+    fn every_controller_requires_its_own_attack_layout() {
+        assert_eq!(CONTROLLER_LAYOUTS.len(), PRIMARY_ATTACKS.len());
+        for (i, &(owner, child, len)) in PRIMARY_ATTACKS.iter().enumerate() {
+            assert_eq!(CONTROLLER_LAYOUTS[i].0, owner);
+            assert!(attack_size(len) && supported_attack((owner, child, len)));
+            assert!(!supported_attack((owner, child, len + 4)));
+            let other = PRIMARY_ATTACKS[(i + 1) % PRIMARY_ATTACKS.len()].0;
+            assert!(!supported_attack((other, child, len)));
+        }
+        assert!(supported_attack(REIMU_SECONDARY));
+        assert!(attack_size(REIMU_SECONDARY.2));
     }
 }
