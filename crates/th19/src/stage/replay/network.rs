@@ -351,6 +351,7 @@ pub(crate) fn prepare(base: usize, settings: Settings) {
     if Round::rng(memory, base) != Some(seed) || START.set(seed).is_err() {
         end(Err("failed to initialize round RNG"));
     }
+    LOADING_TRIAL.set(settings.bridge.is_some());
     if settings.bridge.is_some()
         && let Some(delay) = settings.delay
     {
@@ -368,6 +369,7 @@ thread_local! {
     // gives P1 the same one-frame delay as the replay and logs exactly
     // the pair sent through the normal device and gameplay clocks.
     static VICTORY: std::cell::Cell<Option<(usize, u8, crate::bridge::Score)>> = const {std::cell::Cell::new(None)};
+    static LOADING_TRIAL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static BETWEEN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static HUMAN_INPUT: std::cell::Cell<u32> = const {std::cell::Cell::new(0)};
     static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
@@ -380,6 +382,12 @@ pub(crate) fn sample_p1(base: usize) {
         end(Err("missing P1 poll"))
     };
     HUMAN_INPUT.set(buttons & 255);
+}
+
+// A round root can exist before human_versus accepts its flags. Keep
+// local movement out of the baseline even on those transition polls.
+pub(crate) fn loading_trial() -> bool {
+    LOADING_TRIAL.get()
 }
 
 pub(crate) fn between_rounds() -> bool {
@@ -622,6 +630,7 @@ impl Run {
             "seed":self.next_seed,"frame":frame,"transition_ticks":self.searched}),
         );
         self.searched = 0;
+        LOADING_TRIAL.set(true);
         BETWEEN.set(false);
         Ok(())
     }
@@ -684,6 +693,7 @@ impl Run {
             return Err("unsupported game speed");
         }
         if self.network.is_none() {
+            LOADING_TRIAL.set(false);
             let delay = usize::from(settings.delay.unwrap_or_else(|| {
                 prism_rollback::recommended_delay(std::time::Duration::from_millis(BASE_RTT_MS))
             }));

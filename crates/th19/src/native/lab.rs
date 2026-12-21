@@ -541,6 +541,9 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
             (0x13d95d, "marisa_bomb_expire"),
             (0x1845d, "sanae_bomb_expire"),
             (0x1ab6d, "seiran_bomb_expire"),
+            // Shared vtable slot +0x14 unlinks, calls the destructor with
+            // flag zero, then frees directly (Seiran, Yuuma and Zanmu).
+            (0x18c56, "shared_attack_free"),
             (0x13b363, "attack_free"),
             (0x13bbe6, "attack_free"),
             (0x13d0e6, "attack_free"),
@@ -755,6 +758,7 @@ unsafe extern "C" fn poll_devices() -> i32 {
     playback::poll(base);
     if let Some(settings) = MODE.get().and_then(|m| m.network())
         && (crate::stage::replay::network::between_rounds()
+            || crate::stage::replay::network::loading_trial()
             || settings.human
                 && Round::human_versus(&LocalMemory, base)
                     .is_some_and(|r| r.frame < settings.first_frame()))

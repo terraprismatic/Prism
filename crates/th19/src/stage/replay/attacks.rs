@@ -67,8 +67,12 @@ const ATTACK_LAYOUTS: &[(usize, usize, usize)] = &[
     (0x1a8fb0, 0x1a8f44, 0x77c),
     (0x1a9128, 0x1a90bc, 0x780),
     (0x1a9208, 0x1a919c, 0x784),
+    // Yuuma and Zanmu initialize the same two trailing words as the
+    // other 0x784 children (constructors at RVA 0x258e2 and 0x2ef22).
+    (0x1a9448, 0x1a93dc, 0x784),
     (0x1a95c0, 0x1a9574, 0x784),
     (0x1a9800, 0x1a97b4, 0x784),
+    (0x1a98e0, 0x1a9894, 0x784),
 ];
 
 pub(super) fn attack_size(len: usize) -> bool {
