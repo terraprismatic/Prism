@@ -104,6 +104,7 @@ enum Kind {
 #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
 const EFFECT_LAYOUTS: &[(usize, usize)] = &[
     (0, 2 * 56),
+    (0, 7 * 56),
     (0, 9 * 56),
     (0, 17 * 56),
     (0, 32 * 56),
