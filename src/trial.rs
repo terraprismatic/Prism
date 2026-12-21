@@ -892,13 +892,13 @@ mod integration {
         let mut corrections = 0;
         let mut warned = false;
         let input = |i: usize, p: usize| {
-            if i < 300 {
+            if i < TEST_TICKS {
                 ((i * 37 + p * 17 + 1) % 256) as u32
             } else {
                 0
             }
         };
-        for frame in 0..318 {
+        for frame in 0..TEST_TICKS + 18 {
             let word = input(frame, seat);
             inputs.push(word);
             send(

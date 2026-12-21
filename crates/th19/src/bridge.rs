@@ -41,7 +41,8 @@ pub struct Selection {
     pub ready: [bool; 2],
 }
 
-pub const TEST_TICKS: usize = 300;
+// Allow charges to build and expire. A 300-update run can miss both C1s.
+pub const TEST_TICKS: usize = 900;
 pub const VICTORY_TICKS: u8 = 60;
 pub const MOVEMENT: u8 = 0xf8;
 // TH19's countdown stops for cut-ins. This is a watchdog, not the timer.
