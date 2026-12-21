@@ -429,7 +429,7 @@ struct CaptureReader<'a, M> {
 }
 impl<M: GameMemory> GameMemory for CaptureReader<'_, M> {
     fn read(&self, address: usize, bytes: &mut [u8]) -> bool {
-        if bytes.len() >= 0x28
+        if bytes.len() >= ecl::NODE
             && let Ok(reader) = self.live.reader(address, bytes.len())
         {
             return reader.read(address, bytes);
@@ -473,7 +473,7 @@ fn read_stage(
             let mut changed = 0;
             let mut compare = |i: usize| -> Result<()> {
                 let page = &mut region.pages[i];
-                if !live.same_bytes(addr, len, i * PAGE, page)? {
+                if !reader.same_bytes(i * PAGE, page)? {
                     *page = pages::read(&reader, addr + i * PAGE, page.len())?;
                     changed += page.len();
                 }
@@ -1669,10 +1669,8 @@ fn verify_pages(
     for (&addr, r) in &expected.regions {
         let known = verified.and_then(|stage| stage.regions.get(&addr));
         if let PoolCheck::Compare(live, manager) | PoolCheck::Preflight(live, manager) = pools
-            && matches!(
-                r.kind,
-                Kind::Manager(..) | Kind::Enemy(..) | Kind::Core("sprites")
-            )
+            && (r.kind.retained_len().is_some()
+                || matches!(r.kind, Kind::Manager(..) | Kind::Core("sprites")))
         {
             let (key, len) = if r.kind == Kind::Core("sprites") {
                 (manager, animations::LEN)
@@ -1680,7 +1678,10 @@ fn verify_pages(
                 (addr, r.len)
             };
             let offset = addr.wrapping_sub(key);
-            if live.size(key) != Some(len) || offset > len || r.len > len - offset {
+            let Ok(reader) = live.reader(key, len) else {
+                return false;
+            };
+            if offset > len || r.len > len - offset {
                 return false;
             }
             if sprites_clean && r.kind == Kind::Core("sprites") {
@@ -1698,7 +1699,7 @@ fn verify_pages(
                 !known
                     .and_then(|old| old.pages.get(i))
                     .is_some_and(|p| SharedPage::ptr_eq(p, page))
-                    && live.same_bytes(key, len, offset + i * PAGE, page) != Ok(true)
+                    && reader.same_bytes(offset + i * PAGE, page) != Ok(true)
             }) {
                 return false;
             }

@@ -183,16 +183,21 @@ pub struct Stage {
 }
 
 impl GameMemory for Stage {
-    fn read(&self, address: usize, mut output: &mut [u8]) -> bool {
+    fn read(&self, address: usize, output: &mut [u8]) -> bool {
         let Some((&start, region)) = self.regions.range(..=address).next_back() else {
             return false;
         };
-        let mut offset = address - start;
-        if offset > region.len || output.len() > region.len - offset {
+        region.read_at(address - start, output)
+    }
+}
+
+impl Region {
+    fn read_at(&self, mut offset: usize, mut output: &mut [u8]) -> bool {
+        if offset > self.len || output.len() > self.len - offset {
             return false;
         }
         while !output.is_empty() {
-            let source = &region.pages[offset / PAGE][offset % PAGE..];
+            let source = &self.pages[offset / PAGE][offset % PAGE..];
             let count = source.len().min(output.len());
             output[..count].copy_from_slice(&source[..count]);
             output = &mut output[count..];

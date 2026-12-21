@@ -9,7 +9,7 @@ use std::ptr;
 pub(crate) struct Allocations {
     #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
     pub(crate) pools: BTreeMap<usize, watch::Pool>,
-    live: BTreeMap<usize, (usize, usize, u64)>,
+    live: std::collections::HashMap<usize, (usize, usize, u64)>,
     sequence: u64,
     #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
     arrays: std::collections::BTreeSet<usize>,
@@ -19,7 +19,7 @@ pub(crate) struct Allocations {
 
 impl Allocations {
     #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
-    pub(super) fn reader(&self, key: usize, len: usize) -> Result<impl GameMemory + '_> {
+    pub(super) fn reader(&self, key: usize, len: usize) -> Result<Reader<'_>> {
         let entry = self.live.get(&key).ok_or("unregistered local reader")?;
         if entry.1 != len || key.checked_add(len).is_none() {
             return Err("local allocation changed");
@@ -137,6 +137,7 @@ impl Allocations {
     // saved stage. Native comparison handles opaque object padding without
     // building a Rust slice over the game's uninitialized bytes.
     #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    #[cfg(test)]
     pub(super) fn same_bytes(
         &self,
         key: usize,
@@ -144,24 +145,7 @@ impl Allocations {
         offset: usize,
         bytes: &[u8],
     ) -> Result<bool> {
-        #[link(name = "ntdll")]
-        unsafe extern "system" {
-            fn RtlCompareMemory(left: *const u8, right: *const u8, count: usize) -> usize;
-        }
-        let &(ptr, size, _) = self.live.get(&key).ok_or("unregistered pool")?;
-        if size != len || offset.checked_add(bytes.len()).is_none_or(|end| end > len) {
-            return Err("pool comparison out of bounds");
-        }
-        // SAFETY: register/bind guarantees the live allocation extent
-        // until remove. No game tasks run during this capture.
-        unsafe {
-            let address = std::ptr::with_exposed_provenance::<u8>(ptr).add(offset);
-            #[cfg(target_feature = "sse2")]
-            if bytes.len() == PAGE {
-                return Ok(equal_page(address, bytes.as_ptr()));
-            }
-            Ok(RtlCompareMemory(address, bytes.as_ptr(), bytes.len()) == bytes.len())
-        }
+        self.reader(key, len)?.same_bytes(offset, bytes)
     }
 
     #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
@@ -179,9 +163,35 @@ impl Allocations {
 }
 
 #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
-struct Reader<'a> {
+pub(super) struct Reader<'a> {
     key: usize,
     entry: &'a (usize, usize, u64),
+}
+
+#[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+impl Reader<'_> {
+    // Resolve a registered allocation once, then bounds-check each
+    // comparison against that pinned entry for the lifetime of the lock.
+    pub(super) fn same_bytes(&self, offset: usize, bytes: &[u8]) -> Result<bool> {
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn RtlCompareMemory(left: *const u8, right: *const u8, count: usize) -> usize;
+        }
+        let &(ptr, len, _) = self.entry;
+        if offset.checked_add(bytes.len()).is_none_or(|end| end > len) {
+            return Err("pool comparison out of bounds");
+        }
+        // SAFETY: register/bind guarantees the live allocation extent
+        // until remove. No game tasks run during this capture.
+        unsafe {
+            let address = std::ptr::with_exposed_provenance::<u8>(ptr).add(offset);
+            #[cfg(target_feature = "sse2")]
+            if bytes.len() == PAGE {
+                return Ok(equal_page(address, bytes.as_ptr()));
+            }
+            Ok(RtlCompareMemory(address, bytes.as_ptr(), bytes.len()) == bytes.len())
+        }
+    }
 }
 
 #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]

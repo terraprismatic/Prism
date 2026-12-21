@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 #[derive(Default)]
 struct Retirements {
     // Address -> original allocation serial, derived from the last capture.
-    watched: BTreeMap<usize, (u64, usize)>,
+    watched: std::collections::HashMap<usize, (u64, usize)>,
     speculative: BTreeSet<usize>,
     // A free is a notification from the game, not an instruction to replay.
     observed: BTreeSet<usize>,
@@ -128,25 +128,55 @@ impl Retirements {
     }
 }
 
-// The spawn tape independently verifies new addresses and allocation
-// serials. Every surviving region must have the same identity.
-pub(super) fn removed(before: &Stage, after: &Stage) -> Result<BTreeSet<usize>> {
-    if !before.same_roots(after)
-        || after.regions.iter().any(|(addr, now)| {
-            before
-                .regions
-                .get(addr)
-                .is_some_and(|r| r.kind != now.kind || r.len != now.len)
-        })
-    {
-        return Err("removal trial requires stable owners");
+// Check the ordered address maps in one pass. Surviving objects must
+// retain their identity. Only retained objects may appear or disappear.
+pub(super) fn changes(
+    before: &Stage,
+    after: &Stage,
+    mut added: impl FnMut(usize, &Region),
+    mut removed: impl FnMut(usize, &Region),
+) -> Result<()> {
+    let mut old = before.regions.iter().peekable();
+    let mut new = after.regions.iter().peekable();
+    let invalid = "removal trial requires stable owners";
+    if before.round.address != after.round.address {
+        return Err(invalid);
     }
-    Ok(before
-        .regions
-        .keys()
-        .filter(|addr| !after.regions.contains_key(*addr))
-        .copied()
-        .collect())
+    while old.peek().is_some() || new.peek().is_some() {
+        match (old.peek().copied(), new.peek().copied()) {
+            (Some((&a, r)), Some((&b, s))) if a == b => {
+                if r.kind != s.kind || r.len != s.len {
+                    return Err(invalid);
+                }
+                old.next();
+                new.next();
+            }
+            (Some((&a, r)), next) if next.is_none_or(|(&b, _)| a < b) => {
+                if r.kind.retained_len().is_none() {
+                    return Err(invalid);
+                }
+                removed(a, r);
+                old.next();
+            }
+            (_, Some((&b, s))) => {
+                if s.kind.retained_len().is_none() {
+                    return Err(invalid);
+                }
+                added(b, s);
+                new.next();
+            }
+            _ => unreachable!(),
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn removed(before: &Stage, after: &Stage) -> Result<BTreeSet<usize>> {
+    let mut lost = BTreeSet::new();
+    changes(before, after, |_, _| {}, |addr, _| {
+        lost.insert(addr);
+    })?;
+    Ok(lost)
 }
 
 pub(crate) fn defer(address: usize, live: &Allocations) -> Result<bool> {
@@ -482,6 +512,27 @@ mod tests {
             flags: layout::ROUND_ACTIVE,
             inputs: [0; 2],
         })
+    }
+
+    #[test]
+    fn merged_rosters_check_both_tails_and_survivor_identity() {
+        let make = |addresses: &[usize]| {
+            let mut s = stage();
+            for &addr in addresses {
+                s.insert(None, addr, Kind::Core("world_1"), &[0; 0x78]).unwrap();
+            }
+            s
+        };
+        let a = make(&[256, 768, 1024]);
+        let mut b = make(&[512, 768, 1280]);
+        assert_eq!(removed(&a, &b).unwrap(), BTreeSet::from([256, 1024]));
+        assert_eq!(removed(&b, &a).unwrap(), BTreeSet::from([512, 1280]));
+        b.regions.get_mut(&768).unwrap().kind = Kind::Core("world_2");
+        assert!(removed(&a, &b).is_err());
+        b.regions.get_mut(&768).unwrap().kind = Kind::Core("world_1");
+        b.regions.get_mut(&1280).unwrap().kind = Kind::Core("sprites");
+        assert!(removed(&a, &b).is_err());
+        assert!(removed(&b, &a).is_err());
     }
 
     fn linked(lists: [&[usize]; 2]) -> Stage {

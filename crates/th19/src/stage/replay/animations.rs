@@ -102,7 +102,7 @@ pub(super) fn capture(
                 {
                     continue;
                 }
-                if !live.same_bytes(manager, LEN, offset, page)? {
+                if !reader.same_bytes(offset, page)? {
                     *page = pages::read(&reader, address + i * PAGE, page.len())?;
                     stage.fresh_bytes += page.len();
                 }

@@ -101,27 +101,27 @@ fn actor_hash(stage: &Stage, manager: usize, side: usize) -> Result<String> {
 
 fn shot_hash(stage: &Stage, pool: usize, side: usize) -> Result<String> {
     let mut hash = Sha256::new();
+    let region = stage.regions.get(&pool).ok_or("missing bullet pool")?;
     let mut node = get(stage, pool + 0x8156d8)?;
+    // All three reads are within the same checked pool. Feed the same
+    // little-endian field sequence to SHA in one call per bullet.
+    let mut record = [0; 32];
     for _ in 0..stage.bullets[side] {
         let Some(offset) = node.checked_sub(pool + 0x60) else {
             return Err("missing bullet node");
         };
-        // Read adjacent fields together. At full capacity this avoids
-        // 24,000 region lookups per confirmed world across the two pools.
         let mut link = [0; 8];
-        let mut motion = [0; 24];
         if !offset.is_multiple_of(0x1088)
             || offset / 0x1088 >= 2000
-            || !stage.read(node, &mut link)
+            || !region.read_at(offset + 0x60, &mut link)
             || u32_at(&link, 0) != node
-            || !stage.read(node + 0x650, &mut motion)
+            || !region.read_at(offset + 0x60 + 0x650, &mut record[4..28])
+            || !region.read_at(offset + 0x60 + 0x1044, &mut record[28..])
         {
             return Err("invalid confirmed bullet");
         }
-        hash.update((offset as u32).to_le_bytes());
-        // Position, velocity and state used at 0xf189b..0xf18fd.
-        hash.update(motion);
-        hash.update((get(stage, node + 0x1044)? as u32).to_le_bytes());
+        record[..4].copy_from_slice(&(offset as u32).to_le_bytes());
+        hash.update(record);
         node = u32_at(&link, 4);
     }
     if node != 0 {
@@ -711,22 +711,30 @@ mod tests {
             let mut stage = empty();
             stage.bullets[1] = 1;
             let address = pool + 0x60 + slot * 0x1088;
-            let mut bullet = vec![0; 0x1088];
-            put(&mut bullet, 0, address);
-            put(&mut bullet, 0x65c, velocity);
+            let mut data = vec![0; 0x815728];
+            put(&mut data, 0x8156d8, address);
+            if slot < 2000 {
+                let bullet = &mut data[address - pool..];
+                put(bullet, 0, address);
+                put(bullet, 0x65c, velocity);
+                put(bullet, 0x1044, 7);
+            }
             stage
-                .insert(None, address, Kind::Manager(1, 37), &bullet)
-                .unwrap();
-            stage
-                .insert(
-                    None,
-                    pool + 0x8156d8,
-                    Kind::Manager(1, 37),
-                    &(address as u32).to_le_bytes(),
-                )
+                .insert(None, pool, Kind::Manager(1, 37), &data)
                 .unwrap();
             shot_hash(&stage, pool, 1)
         };
+        // Slot 168's motion fields straddle two checkpoint pages.
+        let mut expected = Sha256::new();
+        expected.update((168u32 * 0x1088).to_le_bytes());
+        let mut motion = [0; 24];
+        put(&mut motion, 12, 60);
+        expected.update(motion);
+        expected.update(7u32.to_le_bytes());
+        assert_eq!(
+            shot(0x10000, 168, 60).unwrap(),
+            format!("{:x}", expected.finalize())
+        );
         let a = shot(0x10000, 10, 60).unwrap();
         assert_eq!(a, shot(0x30000, 10, 60).unwrap());
         assert_ne!(a, shot(0x10000, 11, 60).unwrap());

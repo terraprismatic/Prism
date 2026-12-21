@@ -426,32 +426,29 @@ pub(super) fn transition(
     let allowed = |kind: Kind| {
         matches!(kind, Kind::Enemy(..)) || mode.is_late() && kind.retained_len().is_some()
     };
-    if !before.same_roots(after) {
+    let mut births = Vec::new();
+    let mut invalid_release = false;
+    if retire::changes(
+        before,
+        after,
+        |address, r| births.push((address, r.kind, r.len)),
+        |_, r| invalid_release |= !mode.holds_enemies() || !allowed(r.kind),
+    )
+    .is_err()
+        || invalid_release
+    {
         if animations::block_count(after) > animations::block_count(before) {
             return Err("animation pool grew beyond the rollback reserve");
         }
         return Err("removed or replaced stage object");
     }
-    if before.regions.iter().any(|(addr, r)| {
-        after
-            .regions
-            .get(addr)
-            .map_or(!mode.holds_enemies() || !allowed(r.kind), |now| {
-                r.kind != now.kind || r.len != now.len
-            })
-    }) {
-        return Err("removed or replaced stage object");
-    }
-    let mut serials = Vec::new();
-    for (&address, r) in &after.regions {
-        if before.regions.contains_key(&address) {
-            continue;
-        }
+    let mut serials = Vec::with_capacity(births.len());
+    for (address, kind, len) in births {
         let serial = live.born(address).ok_or("missing birth")?;
-        if !allowed(r.kind)
-            || r.kind.retained_len() != Some(r.len)
-            || live.is_array(address) != r.kind.uses_array()
-            || live.size(address) != Some(r.len)
+        if !allowed(kind)
+            || kind.retained_len() != Some(len)
+            || live.is_array(address) != kind.uses_array()
+            || live.size(address) != Some(len)
             || !TAPE.with_borrow(|t| {
                 t.entries
                     .iter()

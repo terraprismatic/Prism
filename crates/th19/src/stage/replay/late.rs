@@ -411,14 +411,13 @@ impl Run {
         // Audit by repeating the correction from scratch. The first pass
         // supplies fresh allocation slots and comparisons, never simulated state.
         let live = registry.lock().map_err(|_| "registry unavailable")?;
+        // The network path already owns the final checkpoint. Only the
+        // independent repeat needs an image across a mutable branch borrow.
+        use std::borrow::Cow;
         let audit = if branch.retain {
-            branch
-                .frames
-                .back()
-                .ok_or("missing corrected stage")?
-                .clone()
+            Cow::Borrowed(branch.frames.back().ok_or("missing corrected stage")?)
         } else {
-            read_stage(
+            Cow::Owned(read_stage(
                 memory,
                 base,
                 corrected,
@@ -426,8 +425,9 @@ impl Run {
                 &self.tasks,
                 &live,
                 &mut buffer,
-            )?
+            )?)
         };
+        let (audit_update, audit_bytes) = (audit.update, audit.bytes);
         if !present.same_roots(&audit) || live.sequence() != branch.generation {
             let lost = |a: &Stage, b: &Stage| {
                 a.regions
@@ -453,6 +453,7 @@ impl Run {
         // Only the explicit single-pass network benchmark can omit
         // the independent repeat. All adoption guards still run.
         if repeat {
+            let audit = audit.into_owned();
             let (repeated, _, _) =
                 self.late_pass(memory, base, registry, inputs, &mut buffer, &mut branch)?;
             let (diff, draw, visibility) = differences(memory, &audit, &mut buffer)?;
@@ -491,10 +492,10 @@ impl Run {
             drop(live);
             let (recycled, reserved_bytes) = spawns::storage_stats();
             report(
-                json!({"event":"network_corrected","recycled":recycled,"reserved_bytes":reserved_bytes,"frame":audit.update,"native_frame":corrected.frame,
+                json!({"event":"network_corrected","recycled":recycled,"reserved_bytes":reserved_bytes,"frame":audit_update,"native_frame":corrected.frame,
                 "predicted":predicted,"applied":inputs,"discarded":discarded,
-                "combat":branch.combat,"checkpoint_bytes":audit.bytes,
-                "matched_bytes":if repeat { audit.bytes } else { 0 },
+                "combat":branch.combat,"checkpoint_bytes":audit_bytes,
+                "matched_bytes":if repeat { audit_bytes } else { 0 },
                 "tick_us":tick_us,"stage_us":branch.stage_us,"validated_us":validated_us,
                 "restore_us":restore_us,"update_us":update_us,"capture_through_replay_us":first_pass_us,
                 "predicted_x":predicted_x,"x":corrected_x}),
@@ -537,7 +538,7 @@ impl Run {
             "inputs":corrected.inputs,"x":corrected_x,"restore_us":restore_us,"update_us":update_us,
             "effect_births":births[3],"effect_releases":releases[3],
             "world_births":births[1],"world_releases":releases[1],"ecl_births":births[2],"ecl_releases":releases[2],
-            "matched_bytes":audit.bytes,"spawns":births[0],"removals":releases[0]}),
+            "matched_bytes":audit_bytes,"spawns":births[0],"removals":releases[0]}),
         );
         // All inputs through the corrected frame are confirmed. Do not let
         // a subsequent correction select an obsolete prediction checkpoint.
