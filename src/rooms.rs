@@ -14,6 +14,7 @@ use tokio_tungstenite::tungstenite::{
     Message as WsMessage, client::IntoClientRequest, protocol::WebSocketConfig,
 };
 use webrtc::api::APIBuilder;
+use webrtc::data_channel::RTCDataChannel;
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::ice::candidate::CandidateType;
 use webrtc::ice_transport::ice_server::RTCIceServer;
@@ -177,6 +178,14 @@ impl ConnectedRoom {
     }
 
     pub async fn close(&self) {
+        // send_text queues the final victory agreement. A peer can finish
+        // reading first and tear down SCTP while its own reply is in flight.
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            while self.control.buffered_amount().await != 0 && self.connected() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
         let _ = self.connection.close().await;
     }
 
@@ -410,70 +419,87 @@ async fn connect_peer(
     manifest: &Manifest,
 ) -> Result<ConnectedRoom, RoomError> {
     let role = plan.role;
-    let control = connection
-        .create_data_channel(
-            "prism-control",
-            Some(RTCDataChannelInit {
-                ordered: Some(true),
-                negotiated: Some(0),
-                ..Default::default()
-            }),
-        )
-        .await?;
-    let game = connection
-        .create_data_channel(
-            "prism-input",
-            Some(RTCDataChannelInit {
-                ordered: Some(false),
-                max_retransmits: Some(0),
-                negotiated: Some(1),
-                ..Default::default()
-            }),
-        )
-        .await?;
-
-    let (opened, open) = oneshot::channel();
-    control.on_open(Box::new(move || {
-        Box::pin(async move {
-            let _ = opened.send(());
-        })
-    }));
-    let (game_opened, game_open) = oneshot::channel();
-    game.on_open(Box::new(move || {
-        Box::pin(async move {
-            let _ = game_opened.send(());
-        })
-    }));
+    // A negotiated channel can report local open before the far end has
+    // even bound the SCTP stream. Use WebRTC's in-band channel open so the
+    // first packet on each stream is DCEP, never the peer's manifest.
     let (control_send, mut messages) = mpsc::channel(128);
-    control.on_message(Box::new(move |message| {
-        let queue = control_send.clone();
-        Box::pin(async move {
-            if message.data.len() <= MAX_SIGNAL {
-                let _ = queue.try_send(message.data.to_vec());
-            }
-        })
-    }));
-
     let (send_game, mut game_outgoing) = mpsc::channel::<Vec<u8>>(32);
     let (game_incoming, receive_game) = mpsc::channel(32);
     let active = Arc::new(AtomicBool::new(false));
     let input_active = Arc::clone(&active);
-    game.on_message(Box::new(move |message| {
-        let queue = game_incoming.clone();
-        let accept_input = input_active.load(Ordering::Acquire);
-        Box::pin(async move {
-            if accept_input && message.data.len() <= MAX_INPUT_PACKET + 1 {
-                let _ = queue.try_send(message.data.to_vec());
+    let (opened, mut channels) = mpsc::channel(2);
+    let attach = move |channel: Arc<RTCDataChannel>| {
+        let opened = opened.clone();
+        match channel.label() {
+            "prism-control"
+                if channel.ordered()
+                    && channel.max_retransmits().is_none()
+                    && channel.max_packet_lifetime().is_none() =>
+            {
+                let sender = control_send.clone();
+                channel.on_message(Box::new(move |message| {
+                    let queue = sender.clone();
+                    Box::pin(async move {
+                        if message.data.len() <= MAX_SIGNAL {
+                            let _ = queue.try_send(message.data.to_vec());
+                        }
+                    })
+                }));
             }
-        })
-    }));
-    tokio::spawn(async move {
-        while let Some(packet) = game_outgoing.recv().await {
-            if game.send(&packet.into()).await.is_err() {
-                break;
+            "prism-input"
+                if !channel.ordered()
+                    && channel.max_retransmits() == Some(0)
+                    && channel.max_packet_lifetime().is_none() =>
+            {
+                let sender = game_incoming.clone();
+                let active = input_active.clone();
+                channel.on_message(Box::new(move |message| {
+                    let queue = sender.clone();
+                    let accept_input = active.load(Ordering::Acquire);
+                    Box::pin(async move {
+                        if accept_input && message.data.len() <= MAX_INPUT_PACKET + 1 {
+                            let _ = queue.try_send(message.data.to_vec());
+                        }
+                    })
+                }));
+            }
+            _ => {
+                let _ = opened.try_send(None);
+                return;
             }
         }
-    });
+        let weak = Arc::downgrade(&channel);
+        channel.on_open(Box::new(move || {
+            Box::pin(async move {
+                let _ = opened.try_send(weak.upgrade());
+            })
+        }));
+    };
+    match role {
+        Role::Host => {
+            attach(
+                connection
+                    .create_data_channel("prism-control", None)
+                    .await?,
+            );
+            attach(
+                connection
+                    .create_data_channel(
+                        "prism-input",
+                        Some(RTCDataChannelInit {
+                            ordered: Some(false),
+                            max_retransmits: Some(0),
+                            ..Default::default()
+                        }),
+                    )
+                    .await?,
+            );
+        }
+        Role::Guest => connection.on_data_channel(Box::new(move |channel| {
+            attach(channel);
+            Box::pin(async {})
+        })),
+    }
 
     match role {
         Role::Host => {
@@ -490,17 +516,42 @@ async fn connect_peer(
         }
     }
 
-    timed(
+    let (control, game) = timed(
         if matches!(signal, Exchange::Manual(..)) && role == Role::Guest {
             ROOM_WAIT
         } else {
             CONNECT_WAIT
         },
-        "Could not establish a direct or relayed peer connection.",
-        open,
+        "WebRTC channels did not open. Check both Prism build IDs and your connection.",
+        async {
+            let mut control = None;
+            let mut game = None;
+            for _ in 0..2 {
+                let channel = channels
+                    .recv()
+                    .await
+                    .flatten()
+                    .ok_or_else(|| RoomError::Protocol("Invalid WebRTC channel.".into()))?;
+                if channel.label() == "prism-control" {
+                    control = Some(channel);
+                } else {
+                    game = Some(channel);
+                }
+            }
+            control
+                .zip(game)
+                .ok_or_else(|| RoomError::Protocol("Duplicate WebRTC channel.".into()))
+        },
     )
-    .await?
-    .map_err(|_| RoomError::Protocol("The peer closed the control channel.".to_owned()))?;
+    .await??;
+    tokio::spawn(async move {
+        while let Some(packet) = game_outgoing.recv().await {
+            if game.send(&packet.into()).await.is_err() {
+                break;
+            }
+        }
+    });
+
     let json = serde_json::to_string(&Hello {
         manifest: manifest.clone(),
         name: plan.name.clone(),
@@ -512,7 +563,11 @@ async fn connect_peer(
             "The local installation manifest is too large.".to_owned(),
         ));
     }
-    control.send_text(json).await?;
+    // Only the receiver of both channel-open messages starts the exchange.
+    // Its hello proves its handlers are installed before the host replies.
+    if role == Role::Guest {
+        control.send_text(json.clone()).await?;
+    }
     let peer_manifest = timed(
         CONNECT_WAIT,
         "The peer did not send an installation manifest.",
@@ -533,6 +588,9 @@ async fn connect_peer(
         return Err(RoomError::Protocol(
             "Invalid player, roster or host proposal.".into(),
         ));
+    }
+    if role == Role::Host {
+        control.send_text(json).await?;
     }
     let rules = proposed.unwrap_or(plan.rules);
     if rules.encode().is_none()
@@ -586,14 +644,6 @@ async fn connect_peer(
         Ok(samples[3])
     })
     .await??;
-    timed(
-        CONNECT_WAIT,
-        "The game input channel did not open.",
-        game_open,
-    )
-    .await?
-    .map_err(|_| RoomError::Protocol("The peer closed the input channel.".to_owned()))?;
-
     let route = selected_route(connection).await;
     let remote = match role {
         Role::Host => 1,

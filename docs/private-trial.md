@@ -7,6 +7,8 @@
 2. Host clicks Host room, then Copy code. Send the code privately.
 3. Guest pastes the code and clicks Join room. Both games start
    automatically. Focus TH19 and wait for character select.
+   If the direct connection stalls, leave both launchers open. Prism
+   retries twice with the same code before asking you to reconnect.
 4. Use your usual P1 controls in TH19. The host controls P1 and the
    guest controls P2. Tap the arrow keys to move around the character grid.
    Hold focus and tap left or right to change cards, or tap focus on its

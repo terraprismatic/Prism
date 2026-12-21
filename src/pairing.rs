@@ -1,6 +1,6 @@
 //! Short-lived private rooms. Use the Magic Wormhole mailbox protocol
 //! (https://magic-wormhole.readthedocs.io/en/latest/server-protocol.html)
-//! for the two encrypted WebRTC descriptions only. No gameplay or manifests
+//! for encrypted WebRTC descriptions and retry coordination. No gameplay or manifests
 //! go to the mailbox. This app uses a random 128-bit invitation, not a PIN.
 use crate::{
     compatibility::Manifest,
@@ -103,6 +103,20 @@ struct Mailbox {
     side: String,
     key: Key,
 }
+// Cancellation during the ready exchange must release the WebRTC tasks
+// even if the local connection attempt has already succeeded.
+struct PendingRoom(Option<ConnectedRoom>);
+
+impl Drop for PendingRoom {
+    fn drop(&mut self) {
+        if let Some(room) = self.0.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move { room.close().await });
+        }
+    }
+}
+
 impl Mailbox {
     async fn connect(key: Key) -> Result<Self> {
         let config = WebSocketConfig::default()
@@ -167,6 +181,88 @@ impl Mailbox {
             return self.key.open(phase, v["body"].as_str().ok_or(ENDED)?);
         }
     }
+    // Both peers must abandon the same attempt. One can reach the
+    // manifest exchange while the other is still waiting for SCTP.
+    async fn link(
+        &mut self,
+        role: Role,
+        manifest: &Manifest,
+        challenge: [u8; 16],
+        progress: &impl Fn(Progress),
+        deadlines: &[Duration],
+    ) -> Result<ConnectedRoom> {
+        let stun = std::env::var("PRISM_STUN_URL")
+            .unwrap_or_else(|_| "stun:stun.l.google.com:19302".into());
+        for (index, &deadline) in deadlines.iter().enumerate() {
+            progress(Progress::Stage(match index {
+                0 => "Connecting to the other player",
+                1 => "Connection stalled. Retrying with the same code (2/3)",
+                _ => "Connection stalled. Retrying with the same code (3/3)",
+            }));
+            let id = format!("{}-{index}", hex::encode(challenge));
+            let offer = format!("offer-{id}");
+            let answer = format!("answer-{id}");
+            let (outgoing, receive) = oneshot::channel::<String>();
+            let (reply, incoming) = oneshot::channel::<String>();
+            let direct = rooms::direct(
+                RoomPlan::private(role, Invite::generate()),
+                manifest,
+                Invitation { outgoing, incoming },
+                (!stun.is_empty()).then(|| stun.clone()),
+            );
+            tokio::pin!(direct);
+            // Do not retry a bad invitation or a failed mailbox exchange.
+            let exchange = async {
+                if role == Role::Host {
+                    self.add(&offer, receive.await?.as_bytes()).await?;
+                    reply
+                        .send(String::from_utf8(self.receive(&answer).await?)?)
+                        .map_err(|_| ENDED)?;
+                } else {
+                    reply
+                        .send(String::from_utf8(self.receive(&offer).await?)?)
+                        .map_err(|_| ENDED)?;
+                    self.add(&answer, receive.await?.as_bytes()).await?;
+                }
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+            };
+            let outcome = tokio::select! {
+                biased;
+                result = timeout(Duration::from_secs(25), exchange) => {
+                    result.map_err(|_| OFFLINE)??;
+                    progress(Progress::Stage("Checking the connection and game versions"));
+                    timeout(deadline, &mut direct).await
+                },
+                early = &mut direct => Ok(Ok(early?)),
+            };
+            let mut pending = PendingRoom(match outcome {
+                Ok(Ok(room)) => Some(room),
+                Err(_) | Ok(Err(rooms::RoomError::Timeout(_) | rooms::RoomError::WebRtc(_))) => {
+                    None
+                }
+                Ok(Err(error)) => return Err(error.into()),
+            });
+            // Even on one-sided failure, never start TH19 on the old
+            // connection. A new attempt always gathers fresh candidates.
+            let phase = format!("ready-{id}");
+            let ready = pending.0.is_some();
+            let agreed = timeout(Duration::from_secs(22), async {
+                self.add(&phase, &[u8::from(ready)]).await?;
+                match self.receive(&phase).await?.as_slice() {
+                    [0] => Ok(false),
+                    [1] => Ok(true),
+                    _ => Err::<_, Box<dyn std::error::Error + Send + Sync>>(ENDED.into()),
+                }
+            })
+            .await
+            .map_err(|_| OFFLINE)??;
+            if agreed && let Some(room) = pending.0.take() {
+                return Ok(room);
+            }
+        }
+        Err("Could not establish a direct WebRTC connection after three attempts. Check both Prism build IDs and whether either network blocks UDP.".into())
+    }
+
     async fn close(&mut self) -> Result<()> {
         self.send(json!({"type":"release"})).await?;
         self.send(json!({"type":"close"})).await?;
@@ -221,47 +317,14 @@ pub async fn connect(
             m.add("join", &challenge).await?;
             challenge
         };
-        progress(Progress::Stage("Connecting to the other player"));
-        let (outgoing, receive) = oneshot::channel::<String>();
-        let (reply, incoming) = oneshot::channel::<String>();
-        let exchange = async {
-            let offer = format!("offer-{}", hex::encode(challenge));
-            if role == Role::Host {
-                m.add(&offer, receive.await?.as_bytes()).await?;
-                reply
-                    .send(String::from_utf8(m.receive("answer").await?)?)
-                    .map_err(|_| ENDED)?;
-            } else {
-                let msg = timeout(Duration::from_secs(18), m.receive(&offer))
-                    .await
-                    .map_err(|_| ENDED)??;
-                reply.send(String::from_utf8(msg)?).map_err(|_| ENDED)?;
-                m.add("answer", receive.await?.as_bytes()).await?;
-            }
-            progress(Progress::Stage("Checking the connection and game versions"));
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-        };
-        let stun = std::env::var("PRISM_STUN_URL")
-            .unwrap_or_else(|_| "stun:stun.l.google.com:19302".into());
-        let direct = async {
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                rooms::direct(
-                    RoomPlan::private(role, Invite::generate()),
-                    manifest,
-                    Invitation { outgoing, incoming },
-                    (!stun.is_empty()).then_some(stun),
-                )
-                .await?,
-            )
-        };
-        let (room, ()) = timeout(Duration::from_secs(50), async {
-            tokio::try_join!(direct, exchange)
-        })
+        m.link(
+            role,
+            manifest,
+            challenge,
+            &progress,
+            &[Duration::from_secs(14); 3],
+        )
         .await
-        .map_err(
-            |_| "The direct connection timed out. A router or firewall may be blocking WebRTC.",
-        )??;
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(room)
     };
     let result = tokio::select! {
         _ = &mut cancel => Err(rooms::RoomError::Cancelled.into()),
@@ -274,6 +337,50 @@ pub async fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "uses the public pairing service and STUN"]
+    async fn same_code_recovers_after_one_sided_connection_timeout() -> Result<()> {
+        use crate::compatibility::{Fingerprint, PROTOCOL_REVISION, SIMULATION_REVISION};
+        let key = rand::random::<[u8; 16]>();
+        let manifest = Manifest {
+            protocol: PROTOCOL_REVISION,
+            simulation: SIMULATION_REVISION,
+            executable: Fingerprint([1; 32]),
+            game_data: Fingerprint([2; 32]),
+            patch_engine: None,
+            patch_settings: Fingerprint([3; 32]),
+            patches: vec![],
+        };
+        let (mut host, mut guest) =
+            tokio::try_join!(Mailbox::connect(Key(key)), Mailbox::connect(Key(key)))?;
+        let challenge = rand::random();
+        let limit = Duration::from_secs(14);
+        let retries = std::sync::atomic::AtomicUsize::new(0);
+        let progress = |event| {
+            if matches!(event, Progress::Stage(s) if s.contains("Retrying")) {
+                retries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let host_timeouts = [Duration::ZERO, limit];
+        let guest_timeouts = [Duration::from_secs(2), limit];
+        let (a, b) = tokio::try_join!(
+            host.link(Role::Host, &manifest, challenge, &progress, &host_timeouts),
+            guest.link(
+                Role::Guest,
+                &manifest,
+                challenge,
+                &progress,
+                &guest_timeouts
+            )
+        )?;
+        assert_eq!(retries.into_inner(), 2);
+        assert_eq!(a.peer_manifest, manifest);
+        assert_eq!(b.peer_manifest, manifest);
+        tokio::join!(a.close(), b.close());
+        tokio::try_join!(host.close(), guest.close())?;
+        Ok(())
+    }
+
     #[test]
     fn invitation_checks_typos_and_authenticates_sender_and_payload() {
         let key = Key([9; 16]);

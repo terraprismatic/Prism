@@ -107,6 +107,57 @@ async fn private_code_connects_stock_editions() -> prism_netplay::trial::Result<
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rematches_with_delayed_answers_deliver_first_and_last_messages() {
+    use prism_netplay::lobby::RoomPlan;
+    use prism_netplay::rooms::{Invitation, direct};
+    use prism_th19::versus::MatchCheck;
+    use tokio::sync::oneshot;
+    use tokio::time::{sleep, timeout};
+
+    let install = manifest();
+    for delay in [0, 60, 130, 0, 200, 10] {
+        let (offer, read_offer) = oneshot::channel();
+        let (answer, read_answer) = oneshot::channel();
+        let (forward, delayed) = oneshot::channel();
+        let invite = Invite::generate();
+        let host = direct(
+            RoomPlan::private(Role::Host, invite.clone()),
+            &install,
+            Invitation {
+                outgoing: offer,
+                incoming: delayed,
+            },
+            None,
+        );
+        let guest = direct(
+            RoomPlan::private(Role::Guest, invite),
+            &install,
+            Invitation {
+                outgoing: answer,
+                incoming: read_offer,
+            },
+            None,
+        );
+        let relay = async {
+            let answer = read_answer.await.unwrap();
+            sleep(Duration::from_millis(delay)).await;
+            forward.send(answer).unwrap();
+        };
+        timeout(Duration::from_secs(8), async {
+            let (host, guest, ()) = tokio::join!(host, guest, relay);
+            let (mut host, guest) = (host.unwrap(), guest.unwrap());
+            assert!(host.compatibility.is_ok() && guest.compatibility.is_ok());
+            guest.share_check(MatchCheck::Verified).await.unwrap();
+            guest.close().await;
+            assert_eq!(host.peer_check().await.unwrap(), MatchCheck::Verified);
+            host.close().await;
+        })
+        .await
+        .expect("rematch stalled");
+    }
+}
+
 async fn pair(url: &str, host: Manifest, guest: Manifest) -> (ConnectedRoom, ConnectedRoom) {
     let invite = Invite::generate();
     let host_code = invite.clone();
