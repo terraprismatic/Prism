@@ -4,8 +4,9 @@
 use super::*;
 
 const HEAD: usize = 0x121c;
-const CONTEXT: usize = 0x1208;
-const NODE: usize = 0x10;
+pub(super) const FIRST: usize = HEAD + 4;
+pub(super) const CONTEXT: usize = 0x1208;
+pub(super) const NODE: usize = 0x10;
 const OWNER: usize = 0x1018;
 
 pub(super) fn count(stage: &Stage) -> usize {
@@ -14,6 +15,32 @@ pub(super) fn count(stage: &Stage) -> usize {
         .values()
         .filter(|r| r.kind == Kind::Core("ecl_context"))
         .count()
+}
+
+// RVA 0x16b14a resolves a script location from subroutine index (+4)
+// and byte offset (+8). Follow dispatch order, never hash heap pointers.
+pub(super) fn cursors(stage: &Stage, enemy: usize, mut visit: impl FnMut([u8; 8])) -> Result<()> {
+    let mut node = word(stage, enemy + FIRST).ok_or("missing ECL head")? as usize;
+    let mut remaining = 2 * MAX_ENEMIES;
+    while node != 0 {
+        if remaining == 0
+            || stage.regions.get(&node).map(|r| r.kind) != Some(Kind::Core("ecl_node"))
+        {
+            return Err("invalid confirmed ECL chain");
+        }
+        remaining -= 1;
+        let context = word(stage, node).ok_or("missing ECL pointer")? as usize;
+        let mut cursor = [0; 8];
+        if stage.regions.get(&context).map(|r| r.kind) != Some(Kind::Core("ecl_context"))
+            || word(stage, context + OWNER) != Some(enemy as u32)
+            || !stage.read(context + 4, &mut cursor)
+        {
+            return Err("invalid confirmed ECL context");
+        }
+        visit(cursor);
+        node = word(stage, node + 4).ok_or("missing ECL next")? as usize;
+    }
+    Ok(())
 }
 
 pub(super) fn capture(
@@ -32,7 +59,7 @@ pub(super) fn capture(
         let mut previous = enemy + HEAD;
         let mut node = word(stage, previous + 4).ok_or("missing ECL head")? as usize;
         while node != 0 {
-            if remaining == 0 || live.size(node) != Some(NODE) {
+            if remaining == 0 || live.is_array(node) || live.size(node) != Some(NODE) {
                 return Err("unknown ECL node");
             }
             remaining -= 1;
@@ -42,7 +69,8 @@ pub(super) fn capture(
             }
             let address = u32_at(&link, 0);
             let mut context = [0u8; CONTEXT];
-            if live.size(address) != Some(CONTEXT)
+            if live.is_array(address)
+                || live.size(address) != Some(CONTEXT)
                 || !memory.read(address, &mut context)
                 || u32_at(&context, OWNER) != enemy
             {
@@ -128,6 +156,16 @@ mod tests {
         assert_eq!(count(&first), 1);
         validate(&first, &first).unwrap();
         assert_eq!(word(&first, ptr.addr() + 8), Some(123));
+        let mut locations = Vec::new();
+        cursors(&first, enemy, |location| locations.push(location)).unwrap();
+        assert_eq!(locations, [[0, 0, 0, 0, 123, 0, 0, 0]]);
+        let mut changed = context.clone();
+        put(&mut changed, 4, 42);
+        let branch = snapshot(&link, &changed, &live).unwrap();
+        cursors(&branch, enemy, |location| {
+            assert_ne!(location, locations[0])
+        })
+        .unwrap();
         let mut detached = first.clone();
         let pages = &mut detached.regions.get_mut(&enemy).unwrap().pages;
         put(

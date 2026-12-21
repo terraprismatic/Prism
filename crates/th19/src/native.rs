@@ -60,6 +60,14 @@ pub(crate) fn network_lab() -> bool {
 }
 
 #[cfg(feature = "offline-lab")]
+pub(crate) fn trial_bridge() -> bool {
+    lab::MODE
+        .get()
+        .and_then(|mode| mode.network())
+        .is_some_and(|s| s.bridge.is_some())
+}
+
+#[cfg(feature = "offline-lab")]
 pub(crate) fn duel_recording() -> bool {
     lab::MODE
         .get()

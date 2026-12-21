@@ -1434,6 +1434,7 @@ fn check_links(
         }
         let links: &[usize] = match region.kind {
             Kind::Enemy(..) => &[
+                ecl::FIRST,
                 ENEMY_NODE,
                 ENEMY_NODE + 4,
                 ENEMY_NODE + 8,

@@ -62,6 +62,9 @@ fn wave_table(stage: &Stage, base: usize) -> Result<String> {
 
 fn actor_hash(stage: &Stage, manager: usize, side: usize) -> Result<String> {
     let mut hash = Sha256::new();
+    // Offline CPU tapes omit parallel contexts. Keep their references
+    // comparable to offline replay, and check cursors on both trial seats.
+    let compare_scripts = crate::native::trial_bridge();
     let mut node = get(stage, manager + 0x4b50)?;
     // Follow the native dispatch order, never the sorted heap addresses.
     for _ in 0..stage.enemies[side] {
@@ -81,6 +84,13 @@ fn actor_hash(stage: &Stage, manager: usize, side: usize) -> Result<String> {
                 0x6238,
             ],
         )?;
+        if compare_scripts {
+            ecl::cursors(stage, actor, |cursor| {
+                hash.update([1]);
+                hash.update(cursor);
+            })?;
+            hash.update([0]);
+        }
         node = get(stage, node + 4)?;
     }
     if node != 0 {

@@ -1,6 +1,6 @@
 //! Reuse storage only when every intervening allocator event is
 //! accounted for. Only newly linked, still-live objects can supply slots.
-//! Same-update laser releases are evidence only, never replay storage.
+//! Same-update laser and ECL releases are evidence only, never replay storage.
 use super::*;
 use std::collections::BTreeSet;
 use std::mem::MaybeUninit;
@@ -288,19 +288,20 @@ pub(crate) unsafe fn record(ptr: *mut u8, len: usize, serial: u64, array: bool) 
 }
 
 // Called just before the ordinary object allocator removes an unwatched
-// allocation. A laser and its segment may disappear before the first
+// allocation. A laser or parallel script may disappear before the first
 // checkpoint that would have armed retirement for them.
 pub(crate) fn releasing(addr: usize, live: &Allocations) {
-    let Some(len @ (0x1f88 | 0x3c)) = live.size(addr) else {
+    let Some(len @ (0x1f88 | 0x3c | ecl::CONTEXT | ecl::NODE)) = live.size(addr) else {
         return;
     };
     if live.is_array(addr) {
         return;
     }
     TAPE.with_borrow_mut(|t| {
-        let Some(b) = t.entries.iter_mut().rev().find(|b| b.ptr.addr() == addr) else {
+        let Some(index) = t.entries.iter().rposition(|b| b.ptr.addr() == addr) else {
             return;
         };
+        let b = &t.entries[index];
         if b.array
             || b.bytes.len() != len
             || b.released.is_some()
@@ -308,8 +309,32 @@ pub(crate) fn releasing(addr: usize, live: &Allocations) {
         {
             return;
         }
+        // A 16-byte object alone is ambiguous. Both ECL destruction
+        // paths leave node[0] pointing to the just-freed context. Read
+        // only the still-live node, never dereference the freed pointer.
+        if len == ecl::NODE {
+            let Some(("free", Some(ecl::CONTEXT), serial)) = live.last_change else {
+                return;
+            };
+            if serial + 1 != b.serial {
+                return;
+            }
+            let Ok(reader) = live.reader(addr, len) else {
+                return;
+            };
+            let Some(context) = word(&reader, addr) else {
+                return;
+            };
+            if !t.entries.iter().any(|entry| {
+                entry.serial == serial
+                    && entry.ptr.addr() == context as usize
+                    && entry.released == Some(live.sequence())
+            }) {
+                return;
+            }
+        }
         let next = live.sequence() + 1;
-        b.released = Some(next);
+        t.entries[index].released = Some(next);
         // As with record(), the per-task check is provisional. transition()
         // must still prove the complete constructor/destructor sequence.
         if t.recycle
@@ -321,7 +346,7 @@ pub(crate) fn releasing(addr: usize, live: &Allocations) {
     });
 }
 
-fn transient_lasers(prior: u64, live: &Allocations, serials: &[u64]) -> bool {
+fn transient_pairs(prior: u64, live: &Allocations, serials: &[u64]) -> bool {
     let Some(extra) = live.sequence().checked_sub(prior + serials.len() as u64) else {
         return false;
     };
@@ -330,20 +355,25 @@ fn transient_lasers(prior: u64, live: &Allocations, serials: &[u64]) -> bool {
     }
     TAPE.with_borrow(|t| {
         let mut events = serials.to_vec();
-        for (laser, segment) in t.entries.iter().zip(t.entries.iter().skip(1)) {
-            let (Some(parent_free), Some(child_free)) = (laser.released, segment.released) else {
+        for (first, second) in t.entries.iter().zip(t.entries.iter().skip(1)) {
+            let (Some(a), Some(b)) = (first.released, second.released) else {
                 continue;
             };
-            if laser.serial > prior
-                && laser.bytes.len() == 0x1f88
-                && segment.bytes.len() == 0x3c
-                && segment.serial == laser.serial + 1
-                && child_free > segment.serial
-                && parent_free == child_free + 1
-                && live.born(laser.ptr.addr()).is_none()
-                && live.born(segment.ptr.addr()).is_none()
+            // Laser destructor releases its segment first. ECL releases
+            // context then list node (0x16b571/0x16b5e7 or 0xf327/0xf357).
+            let ordered = match (first.bytes.len(), second.bytes.len()) {
+                (0x1f88, 0x3c) => a == b + 1,
+                (ecl::CONTEXT, ecl::NODE) => b == a + 1,
+                _ => false,
+            };
+            if ordered
+                && first.serial > prior
+                && second.serial == first.serial + 1
+                && a.min(b) > second.serial
+                && live.born(first.ptr.addr()).is_none()
+                && live.born(second.ptr.addr()).is_none()
             {
-                events.extend([laser.serial, segment.serial, child_free, parent_free]);
+                events.extend([first.serial, second.serial, a, b]);
             }
         }
         events.sort_unstable();
@@ -441,8 +471,8 @@ pub(super) fn transition(
             .enumerate()
             .any(|(i, &s)| s != prior + i as u64 + 1)
     {
-        if mode.is_late() && transient_lasers(prior, live, &serials) {
-            report(json!({"event":"transient_lasers","frame":after.frame(),
+        if mode.is_late() && transient_pairs(prior, live, &serials) {
+            report(json!({"event":"transient_pairs","frame":after.frame(),
                 "pairs":(live.sequence()-prior-serials.len() as u64)/4}));
             return Ok(serials);
         }
@@ -535,6 +565,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transient_parallel_script_requires_the_matching_node() {
+        let mut live = Allocations::default();
+        let mut context = vec![0u8; ecl::CONTEXT];
+        let mut node = [0u8; ecl::NODE];
+        for valid in [true, false] {
+            let prior = live.sequence();
+            let link = context.as_ptr().addr() + usize::from(!valid);
+            node[..4].copy_from_slice(&link.to_le_bytes());
+            for data in [&mut context[..], &mut node[..]] {
+                let ptr = data.as_mut_ptr();
+                // SAFETY: Both buffers outlive registration and removal.
+                unsafe {
+                    live.register(ptr, data.len());
+                    record(ptr, data.len(), live.sequence(), false);
+                }
+            }
+            for ptr in [context.as_mut_ptr(), node.as_mut_ptr()] {
+                releasing(ptr.addr(), &live);
+                live.remove(ptr);
+            }
+            assert_eq!(transient_pairs(prior, &live, &[]), valid);
+        }
+    }
+
+    #[test]
     fn same_tick_laser_release_only_keeps_surviving_slots() {
         // Match 37b6de873affe350, round 2 frame 5087. Two pairs created,
         // only the second linked, first segment and owner freed in order.
@@ -568,7 +623,7 @@ mod tests {
             live.remove(ptr);
             assert_eq!(expected(0), live.sequence());
             if i == 1 {
-                assert!(!transient_lasers(0, &live, &[3, 4]));
+                assert!(!transient_pairs(0, &live, &[3, 4]));
             }
         }
         finish().unwrap();
@@ -576,12 +631,12 @@ mod tests {
             transition(&before, &after, 0, &live, Mode::Late),
             Ok(vec![3, 4])
         );
-        assert!(!transient_lasers(0, &live, &[3]));
-        assert!(!transient_lasers(1, &live, &[3, 4]));
+        assert!(!transient_pairs(0, &live, &[3]));
+        assert!(!transient_pairs(1, &live, &[3, 4]));
         finish_fresh(6).unwrap();
         // Any additional unexplained event must still fail the whole check.
         live.remove(slots[3].as_mut_ptr());
-        assert!(!transient_lasers(0, &live, &[3, 4]));
+        assert!(!transient_pairs(0, &live, &[3, 4]));
     }
     #[test]
     fn detached_slots_rewind_only_in_later_corrections_and_keep_allocator_kind() {
