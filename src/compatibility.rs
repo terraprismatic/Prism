@@ -165,7 +165,7 @@ pub enum Mismatch {
 }
 
 impl Manifest {
-    /// The two stock v1.10c images have different packaging and identical
+    /// The verified v1.10c images have different packaging and identical
     /// simulation code at our verified sites. Preserve the real hash on wire.
     pub(crate) fn supports_executable(&self, other: Fingerprint) -> bool {
         let stock = |hash| {
@@ -173,7 +173,7 @@ impl Manifest {
                 identify(hash),
                 Some(GameBuild {
                     version: "v1.10c",
-                    edition: "Steam" | "Standalone",
+                    edition: "Steam" | "Standalone" | "Large Address Aware",
                     ..
                 })
             )

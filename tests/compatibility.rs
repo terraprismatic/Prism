@@ -40,6 +40,20 @@ fn stock_v110c_cross_play_checks_archives_and_excludes_other_editions() {
         assert_eq!(local.compare(&changed), Err(Mismatch::GameData));
         assert!(!listing.compatible(&changed));
     }
+    let mut large = standalone.clone();
+    large.executable =
+        executable("4d626a087a253ec65e4058d50b693b1fe4cd7c33a659bcf9d53324747f170f16");
+    for stock in [&steam, &standalone] {
+        assert_eq!(stock.compare(&large), Ok(()));
+        assert_eq!(large.compare(stock), Ok(()));
+        let mut altered = large.clone();
+        altered.game_data = Fingerprint([2; 32]);
+        assert_eq!(stock.compare(&altered), Err(Mismatch::GameData));
+        altered = large.clone();
+        altered.patch_engine = Some(Fingerprint([1; 32]));
+        assert!(stock.compare(&altered).is_err());
+        assert!(altered.compare(stock).is_err());
+    }
     let mut unpacked = steam.clone();
     unpacked.executable =
         executable("804107d9033601f69c251a5e6e449bd88d9add36591129db394765295893bac6");

@@ -45,6 +45,7 @@ fn style(ctx: &egui::Context) {
 struct Launcher {
     game: PathBuf,
     edition: String,
+    can_copy: bool,
     display: std::result::Result<String, String>,
     delay: Option<u8>,
     paste: String,
@@ -77,6 +78,7 @@ impl Launcher {
         let mut app = Self {
             game: game_folder(),
             edition: String::new(),
+            can_copy: false,
             display: Ok(String::new()),
             delay: None,
             paste: String::new(),
@@ -94,9 +96,13 @@ impl Launcher {
     }
 
     fn refresh(&mut self) {
-        self.edition = fs::read(self.game.join(GAME))
+        let build = fs::read(self.game.join(GAME))
             .ok()
-            .and_then(|bytes| identify(Fingerprint(Sha256::digest(bytes).into())))
+            .and_then(|bytes| identify(Fingerprint(Sha256::digest(bytes).into())));
+        self.can_copy = build
+            .as_ref()
+            .is_some_and(|b| b.edition == "Standalone" && b.version == "v1.10c");
+        self.edition = build
             .map(|build| format!("{} {}", build.edition, build.version))
             .unwrap_or_else(|| "Select TH19 v1.10c".into());
         self.display = display::Display::read(false)
@@ -104,6 +110,29 @@ impl Launcher {
             .map_err(|e| e.to_string());
         self.status.clear();
         self.error = false;
+    }
+
+    fn select_game(&mut self, dir: PathBuf) {
+        self.game = dir;
+        self.refresh();
+        if let Ok(root) = directory() {
+            let _ = fs::write(
+                root.join("game-folder.txt"),
+                self.game.to_string_lossy().as_bytes(),
+            );
+        }
+    }
+
+    fn copy_game(&mut self, parent: PathBuf) {
+        let (tx, rx) = mpsc::channel();
+        self.updates = Some(rx);
+        self.status = "Creating a separate 4 GB game copy...".into();
+        self.error = false;
+        let game = self.game.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = memory::create_copy(&game, &parent).map_err(|e| e.to_string());
+            let _ = tx.send(Event::GameCopy(result));
+        });
     }
 
     fn start(&mut self, mode: Mode) {
@@ -143,6 +172,20 @@ impl Launcher {
                 Err(_) => Event::Done(Err("The trial stopped unexpectedly.".into())),
             };
             match event {
+                Event::GameCopy(result) => {
+                    self.updates = None;
+                    match result {
+                        Ok(path) => {
+                            self.select_game(path);
+                            self.status =
+                                "4 GB copy selected. Your original game is unchanged.".into();
+                        }
+                        Err(e) => {
+                            self.error = true;
+                            self.status = format!("Could not create 4 GB copy. {e}");
+                        }
+                    }
+                }
                 Event::Logs(path) => self.logs = Some(path),
                 Event::Code(code) => self.code = Some(code),
                 Event::Status(text) => {
@@ -175,15 +218,20 @@ impl Launcher {
                 if ui.button("Game folder").clicked()
                     && let Some(dir)=rfd::FileDialog::new().set_title("Select the folder containing th19.exe").pick_folder() {
                     if dir.join(GAME).is_file() {
-                        self.game=dir;
-                        self.refresh();
-                        if let Ok(root)=directory() {
-                            let _=fs::write(root.join("game-folder.txt"),self.game.to_string_lossy().as_bytes());
-                        }
+                        self.select_game(dir);
                     } else {
                         self.error=true;
                         self.status="That folder doesn't contain th19.exe.".into();
                     }
+                }
+                if self.can_copy && ui.button("4 GB copy")
+                    .on_hover_text("Create a separate standalone game with more address space. Uses about 675 MB of disk space.")
+                    .clicked()
+                    && let Some(parent) = rfd::FileDialog::new()
+                        .set_title("Choose where to create a new TH19-4GB folder (675 MB)")
+                        .pick_folder()
+                {
+                    self.copy_game(parent);
                 }
                 if ui.button("Display").on_hover_text("Open TH19 settings. Turn off Ask each startup time and set frame skip to 0.").clicked() {
                     match display::configure(&self.game) {

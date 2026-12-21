@@ -27,6 +27,20 @@ The trial uses Lunatic, two lives, 300 seconds per round and first to
 two wins. The roster unlock and rules apply to this session. For a
 rematch, create a new room.
 
+## Optional 4 GB copy
+
+With stock standalone v1.10c selected, choose **4 GB copy** and pick a
+destination with about 675 MB free. Prism selects a new TH19-4GB folder
+and leaves the original installation alone. Use Game folder to switch
+back. The copy allows more virtual address space on 64-bit Windows.
+It may help with memory exhaustion. It does not raise the frame rate
+or remove Prism's object limits.
+
+Your opponent can use Steam, standalone or the same 4 GB edition.
+Steam installs cannot be converted by this option. An existing standalone
+4 GB install also works if its executable matches and its folder is clean.
+Keep Junowen and other modules out of the selected folder.
+
 ## If something goes wrong
 
 - A DESYNC warning marks the first differing update in a round. You

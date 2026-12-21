@@ -1,5 +1,5 @@
 //! Local Human vs Human test module for the th19loader ABI.
-//! Included in the opt-in private trial DLL. Only the two verified v1.10c
+//! Included in the opt-in private trial DLL. Only the verified v1.10c
 //! builds and the specific original call instructions below are supported.
 use super::*;
 use std::sync::atomic::AtomicBool;
@@ -7,6 +7,11 @@ use std::sync::atomic::AtomicBool;
 const STEAM: [u8; 28] = [
     0xa2, 0xbb, 0xb4, 0xff, 0x6c, 0x7e, 0xe5, 0xbd, 0x11, 0x26, 0xb5, 0x36, 0x41, 0x67, 0x62, 0xf2,
     0xbe, 0xa3, 0xb8, 0x3e, 0xbf, 0x35, 0x1f, 0x24, 0xcb, 0x66, 0xaf, 0x64,
+];
+// Standalone with only IMAGE_FILE_LARGE_ADDRESS_AWARE enabled.
+const LARGE_ADDRESS: [u8; 28] = [
+    0x1c, 0x63, 0x0, 0xdc, 0x63, 0xf3, 0xf5, 0xfd, 0xb7, 0x77, 0xf8, 0x55, 0xdb, 0x11, 0x2e, 0x35,
+    0x1b, 0x7e, 0x27, 0x57, 0xc9, 0x6a, 0x31, 0xc0, 0xdd, 0x39, 0xc1, 0xd4,
 ];
 const STANDALONE: [u8; 28] = [
     0xf7, 0xcf, 0xd5, 0xdc, 0x38, 0xa4, 0xca, 0xb6, 0xef, 0xd9, 0x16, 0x46, 0x26, 0x4b, 0x09, 0xf2,
@@ -154,7 +159,7 @@ unsafe extern "C" fn CheckVersion(hash: *const u8, len: usize) -> bool {
     let ok = len == STEAM.len() && !hash.is_null() && {
         // SAFETY: th19loader passes the executable's SHA3-224 digest.
         let digest = unsafe { std::slice::from_raw_parts(hash, len) };
-        digest == STEAM || digest == STANDALONE
+        digest == STEAM || digest == STANDALONE || digest == LARGE_ADDRESS
     };
     VERIFIED.store(ok, Ordering::Release);
     ok

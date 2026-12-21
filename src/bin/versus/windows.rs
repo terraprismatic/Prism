@@ -18,6 +18,7 @@ use std::{
 use tokio::{sync::oneshot, time::sleep};
 
 mod display;
+mod memory;
 mod ui;
 
 const LOADER: &str = "d374d4b9fee99052d74b2f1899bb9dff540e891f205b9434dbb4a04320a39a3c";
@@ -91,7 +92,7 @@ impl Setup {
             .filter(|b| b.version == "v1.10c")
             .map(|b| b.edition)
         {
-            Some("Standalone") => {
+            Some("Standalone" | "Large Address Aware") => {
                 prism_th19::layout::verify_image(&fs::read(game.join(GAME))?)?;
                 None
             }
@@ -99,7 +100,7 @@ impl Setup {
             Some("Steam") => {
                 return Err("Set PRISM_STEAM to the directory containing steam.exe".into());
             }
-            _ => return Err("Use stock standalone or Steam v1.10c.".into()),
+            _ => return Err("Use standalone, standalone 4 GB or Steam v1.10c.".into()),
         };
         let display = display::Display::read(local)?;
         Ok(Self {
@@ -479,6 +480,7 @@ enum Mode {
 }
 
 enum Event {
+    GameCopy(std::result::Result<PathBuf, String>),
     Logs(PathBuf),
     Code(String),
     Status(String),
