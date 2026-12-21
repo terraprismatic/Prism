@@ -115,15 +115,11 @@ fn buttons(pick: Pick, ready: bool, input: u8, previous: u8) -> u8 {
             .find(|(button, _)| pressed & button != 0)
             .map_or(0, |(button, _)| button);
     }
-    card_step(pick, pressed & 0x50 != 0)
+    card_step(pressed & 0x50 != 0)
 }
 
-fn card_step(pick: Pick, left: bool) -> u8 {
-    if pick.card + 1 == Pick::CARD_COUNT || (left && pick.card > 0) {
-        72
-    } else {
-        136
-    }
+fn card_step(left: bool) -> u8 {
+    if left { 72 } else { 136 }
 }
 
 fn scripted(tick: usize, state: Selection, settings: Settings) -> u8 {
@@ -144,7 +140,8 @@ fn scripted(tick: usize, state: Selection, settings: Settings) -> u8 {
     if pick.character != target.character {
         scripted_direction(pick.character, target.character)
     } else if pick.card != target.card {
-        if target.card > pick.card { 136 } else { 72 }
+        let distance = (target.card + Pick::CARD_COUNT - pick.card) % Pick::CARD_COUNT;
+        card_step(distance > Pick::CARD_COUNT / 2)
     } else {
         1
     }
@@ -251,7 +248,7 @@ pub(super) fn poll(base: usize, settings: Settings) -> Result<bool> {
                 let tap = menu.focus_tap[i] && input == 0;
                 menu.focus_tap[i] = !state.ready[i] && input == 8 && (prior & 8 == 0 || menu.focus_tap[i]);
                 if tap && !state.ready[i] {
-                    card_step(state.picks[i], false)
+                    card_step(false)
                 } else {
                     buttons(state.picks[i], state.ready[i], input, prior)
                 }
@@ -310,19 +307,22 @@ mod tests {
         let first = Pick::DEFAULTS[0];
         let last = Pick {
             character: 1,
-            card: 2,
+            card: Pick::CARD_COUNT - 1,
         };
         for input in 0..=255 {
             if input & 8 != 0 {
-                assert!(matches!(buttons(first, false, input, 0), 0 | 1 | 136));
-                assert!(matches!(buttons(last, false, input, 0), 0 | 1 | 72));
+                assert_eq!(
+                    buttons(first, false, input, 0),
+                    buttons(last, false, input, 0)
+                );
             }
             assert_eq!(buttons(first, false, input, input), 0);
         }
         assert_eq!(buttons(first, false, 128, 136), 0);
         assert_eq!(buttons(last, true, 4, 0), 4);
         assert_eq!(buttons(last, false, 4, 0), 0);
-        assert_eq!(buttons(first, false, 136, 0), 136);
+        assert_eq!(buttons(first, false, 72, 0), 72);
+        assert_eq!(buttons(last, false, 136, 0), 136);
         for key in [16, 32, 64, 128] {
             assert_eq!(buttons(first, false, key, 0), key);
             assert_eq!(buttons(last, false, key, 0), key);

@@ -538,6 +538,9 @@ fn read_stage(
         let side = usize::from(index > 0 && ORDER[index - 1] == t.priority);
         stage.insert(prior, t.owner, Kind::Manager(side, t.priority), data)?;
     }
+    if crate::native::trial_bridge() {
+        world::capture_cards(&mut stage, prior, base, live)?;
+    }
     if recording {
         attacks::capture(&mut stage, prior, base, live)?;
         return Ok(stage);
@@ -1445,6 +1448,8 @@ fn check_links(
             ],
             Kind::Manager(_, 22) => &[0x35e8, 0x35ec, 0x35f0],
             Kind::Manager(_, 35) => &[0x4b50],
+            Kind::Manager(_, 26) => &[0x20],
+            Kind::Core("ability_card") => &[0, 4, 0xc, 0x10, 0x14, 0x5c],
             Kind::Manager(_, 29) => &[0x18],
             Kind::Manager(_, 30) => &[0x8c],
             Kind::Core("enemy_mesh") => &[0, 4, 0xc, 0x10, 0x14, 0x18, 0x1c, 0x20],

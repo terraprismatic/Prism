@@ -238,6 +238,90 @@ fn laser_hash(stage: &Stage, base: usize, root: usize) -> Result<(usize, String)
     Ok((count, format!("{:x}", hash.finalize())))
 }
 
+// Vanilla v1.10c All selector, indexed by card ID. Class RVA and
+// allocation size from the constructor switch at RVA 0xdf87c.
+const CARDS: [(usize, usize); crate::bridge::Pick::CARD_COUNT as usize] = [
+    (0x1a823c, 0x60),
+    (0x1a81dc, 0x64),
+    (0x1a817c, 0x60),
+    (0x1a811c, 0x64),
+    (0x1a80bc, 0x60),
+    (0x1a7e1c, 0x64),
+    (0x1a7dbc, 0x64),
+    (0x1a7d5c, 0x64),
+    (0x1a7cfc, 0x64),
+    (0x1a805c, 0x60),
+    (0x1a7ffc, 0x60),
+    (0x1a7f9c, 0x60),
+    (0x1a7f3c, 0x60),
+    (0x1a7edc, 0x64),
+    (0x1a7e7c, 0x64),
+    (0x1a7c9c, 0x64),
+    (0x1a7c3c, 0x60),
+    (0x1a7bdc, 0x64),
+    (0x1a7b7c, 0x64),
+    (0x1a7b1c, 0x64),
+    (0x1a7abc, 0x60),
+    (0x1a7a5c, 0x60),
+    (0x1a79fc, 0x60),
+    (0x1a799c, 0x60),
+    (0x1a793c, 0x60),
+    (0x1a78dc, 0x60),
+    (0x1a787c, 0x60),
+    (0x1a781c, 0x64),
+    (0x1a77bc, 0x60),
+    (0x1a775c, 0x64),
+    (0x1a76fc, 0x60),
+    (0x1a769c, 0x64),
+    (0x1a763c, 0x60),
+    (0x1a75dc, 0x64),
+    (0x1a757c, 0x60),
+    (0x1a751c, 0x64),
+    (0x1a74bc, 0x60),
+    (0x1a745c, 0x64),
+    (0x1a73fc, 0x60),
+];
+
+// Priority 26 owns an intrusive list. Its manager snapshot only
+// contains the head, not the mutable state in the equipped card.
+pub(super) fn capture_cards(
+    stage: &mut Stage,
+    prior: Option<&Stage>,
+    base: usize,
+    live: &Allocations,
+) -> Result<()> {
+    for side in 0..2 {
+        let root = base + ROOT + side * STRIDE;
+        let manager = get(stage, root + 0x20)?;
+        let node = get(stage, manager + 0x20)?;
+        let addr = node.checked_sub(0xc).ok_or("missing trial card")?;
+        let len = live.size(addr).ok_or("untracked trial card")?;
+        let mut buf = [0u8; 0x64];
+        if !matches!(len, 0x60 | 0x64)
+            || live.is_array(addr)
+            || !live.reader(addr, len)?.read(addr, &mut buf[..len])
+        {
+            return Err("invalid trial card storage");
+        }
+        let id = u32_at(&buf, 4);
+        let class = u32_at(&buf, 0)
+            .checked_sub(base)
+            .ok_or("invalid trial card class")?;
+        if CARDS.get(id) != Some(&(class, len))
+            || u32_at(&buf, 0xc) != addr
+            || u32_at(&buf, 0x10) != 0
+            || u32_at(&buf, 0x5c) != root
+        {
+            report(
+                json!({"event":"invalid_card","side":side,"id":id,"class_rva":class,"size":len}),
+            );
+            return Err("invalid trial card identity");
+        }
+        stage.insert(prior, addr, Kind::Core("ability_card"), &buf[..len])?;
+    }
+    Ok(())
+}
+
 impl World {
     // On v1.10c the firing loop at 0x14e808 walks a separate list, even
     // when both player selection words at +0x94 are zero. Compare the
@@ -258,14 +342,10 @@ impl World {
             return Err("unexpected starting character or card");
         }
         let actual = Self::equipped_cards(memory, base)?;
-        // First three entries of the vanilla v1.10c All list. The
-        // selector index alone does not guarantee the firing class.
-        const CLASSES: [u32; crate::bridge::Pick::CARD_COUNT as usize] =
-            [0x1a823c, 0x1a81dc, 0x1a817c];
         if picks
             .iter()
             .zip(actual)
-            .any(|(p, c)| CLASSES.get(usize::from(p.card)) != Some(&c))
+            .any(|(p, c)| CARDS[usize::from(p.card)].0 != c as usize)
         {
             report(json!({"event":"card_mismatch","picks":picks,"equipped":actual}));
             return Err("equipped card differs from the agreed choice");
@@ -490,6 +570,53 @@ mod tests {
             assert_ne!(check(class, 42, 100), check(class, 43, 100));
         }
         assert_ne!(check(0x1a8ab8, 42, 100), check(0x1a8ab8, 42, 200));
+    }
+
+    #[test]
+    fn every_card_captures_its_full_object_on_both_seats() {
+        let base = 0x400000;
+        for (id, &(class, len)) in CARDS.iter().enumerate() {
+            let mut cards = [vec![0u8; len], vec![0u8; len]];
+            let mut live = Allocations::default();
+            let mut stage = empty();
+            for (side, card) in cards.iter_mut().enumerate() {
+                let root = base + ROOT + side * STRIDE;
+                let manager = 0x20000 + side * 0x2000;
+                let addr = card.as_mut_ptr();
+                put(card, 0, base + class);
+                put(card, 4, id);
+                put(card, 0xc, addr.addr());
+                put(card, 0x5c, root);
+                if len > 0x60 {
+                    put(card, 0x60, 123 + side);
+                }
+                // SAFETY: Both vectors stay allocated through capture.
+                unsafe { live.register(addr, len) };
+                let mut image = [0; 0x24];
+                put(&mut image, 0x20, addr.addr() + 0xc);
+                stage
+                    .insert(None, manager, Kind::Manager(side, 26), &image)
+                    .unwrap();
+                stage
+                    .insert(
+                        None,
+                        root + 0x20,
+                        Kind::Core("root"),
+                        &(manager as u32).to_le_bytes(),
+                    )
+                    .unwrap();
+            }
+            capture_cards(&mut stage, None, base, &live).unwrap();
+            assert_eq!(
+                World::equipped_cards(&stage, base).unwrap(),
+                [class as u32; 2]
+            );
+            for card in &cards {
+                let mut actual = vec![0; len];
+                assert!(stage.read(card.as_ptr().addr(), &mut actual));
+                assert_eq!(&actual, card);
+            }
+        }
     }
 
     #[test]

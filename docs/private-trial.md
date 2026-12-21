@@ -21,8 +21,7 @@
 Prism unlocks the roster for the session and uses the All ability cards
 rule. All 19 characters are selectable. Reimu and Marisa have the most
 rollback testing. Other characters are experimental and an unfamiliar
-attack or bomb may stop the match. Starting cards are limited to the
-first three. Card 1 is the original trial default. Each
+attack or bomb may stop the match. All starting cards are selectable. New combinations are experimental. Card 1 is the original trial default. Each
 player controls only their own selection. The picks stay fixed for the
 match. First to win two rounds on Lunatic, 300 seconds and two lives per round.
 Your saved rules stay unchanged. TH19 closes after the test. For a rematch, make a new room.

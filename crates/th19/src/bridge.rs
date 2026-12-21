@@ -4,7 +4,7 @@ use crate::simulation::Timeline;
 use prism_rollback::MAX_PREDICTION;
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,7 +29,7 @@ impl Pick {
         "Mamizou", "Yachie", "Saki", "Yuuma", "Suika", "Biten", "Enoko", "Chiyari", "Hisami",
         "Zanmu",
     ];
-    pub const CARD_COUNT: u8 = 3;
+    pub const CARD_COUNT: u8 = 39;
 
     pub fn valid(self) -> bool {
         usize::from(self.character) < Self::CHARACTERS.len() && self.card < Self::CARD_COUNT

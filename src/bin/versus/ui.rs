@@ -284,7 +284,7 @@ impl Launcher {
                 if self.playing {
                     ui.colored_label(
                         MINT,
-                        "In TH19, use arrows for any character and focus + left/right for cards 1-3.",
+                        "In TH19, use arrows for any character and focus + left/right for any card.",
                     );
                     ui.colored_label(
                         SUB,
@@ -344,7 +344,7 @@ impl Launcher {
                 if !active && !self.status.is_empty() {
                     ui.colored_label(if self.error {ERROR} else {MINT},&self.status);
                 } else if !active {
-                    ui.colored_label(SUB,"All 19 characters (experimental) and cards 1-3. Both players use P1 controls.");
+                    ui.colored_label(SUB,"All characters and cards (experimental). Both players use P1 controls.");
                 }
                 if let Some(path)=&self.logs {
                     if ui.button("Open logs").clicked() {

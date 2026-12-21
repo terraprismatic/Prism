@@ -1161,7 +1161,8 @@ mod tests {
         assert!(parse_marker(&format!("{good}\npicks={encoded}")).is_none());
         assert!(parse_marker(&good.replace("\"character\":1", "\"character\":18")).is_some());
         assert!(parse_marker(&good.replace("\"character\":1", "\"character\":19")).is_none());
-        assert!(parse_marker(&good.replace("\"card\":2", "\"card\":3")).is_none());
+        assert!(parse_marker(&good.replace("\"card\":2", "\"card\":38")).is_some());
+        assert!(parse_marker(&good.replace("\"card\":2", "\"card\":39")).is_none());
         for bad in [
             marker.replace("9123,", "0,"),
             marker.replace("delay=2\n", ""),
