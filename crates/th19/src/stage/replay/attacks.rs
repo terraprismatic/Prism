@@ -134,7 +134,10 @@ fn capture_bomb(
         (0xfc, Some(0x1a8c28)) => Kind::Core("marisa_bomb"),
         (0x12c, Some(0x1a8ca0)) => Kind::Core("sanae_bomb"),
         (0x12c, Some(0x1a8f90)) => Kind::Core("seiran_bomb"),
-        _ => return Err("unknown bomb size"),
+        _ => {
+            report(json!({"event":"unsupported_bomb","side":side,"class_rva":class,"size":len}));
+            return Err("unsupported bomb class or size");
+        }
     };
     let mut data = [0; 0x12c];
     let bytes = &mut data[..len];
@@ -186,10 +189,15 @@ pub(super) fn capture(
         while link != 0 {
             let addr = link.checked_sub(NODE).ok_or("invalid attack link")?;
             let size = live.size(addr).ok_or("unregistered attack")?;
+            if !attack_size(size) {
+                report(
+                    json!({"event":"unsupported_attack","side":side,"controller_rva":vt,"size":size}),
+                );
+                return Err("unsupported attack size");
+            }
             let mut bytes = [0; 0x7b8];
             if remaining == 0
                 || live.is_array(addr)
-                || !attack_size(size)
                 || !live.reader(addr, size)?.read(addr, &mut bytes[..size])
                 || u32_at(&bytes, NODE) != addr
                 || u32_at(&bytes, NODE + 8) != previous
@@ -202,6 +210,10 @@ pub(super) fn capture(
                 .checked_sub(base)
                 .ok_or("invalid attack vtable")?;
             if !ATTACK_LAYOUTS.contains(&(vt, class, size)) {
+                report(
+                    json!({"event":"unsupported_attack","side":side,"controller_rva":vt,
+                    "class_rva":class,"size":size}),
+                );
                 return Err("unsupported attack class");
             }
             stage.insert(prior, addr, Kind::Attack(size), &bytes[..size])?;

@@ -1159,7 +1159,8 @@ mod tests {
         let good = format!("{marker}\npicks={encoded}");
         assert_eq!(parse_marker(&good).unwrap().picks, Some(picks));
         assert!(parse_marker(&format!("{good}\npicks={encoded}")).is_none());
-        assert!(parse_marker(&good.replace("\"character\":1", "\"character\":2")).is_none());
+        assert!(parse_marker(&good.replace("\"character\":1", "\"character\":18")).is_some());
+        assert!(parse_marker(&good.replace("\"character\":1", "\"character\":19")).is_none());
         assert!(parse_marker(&good.replace("\"card\":2", "\"card\":3")).is_none());
         for bad in [
             marker.replace("9123,", "0,"),

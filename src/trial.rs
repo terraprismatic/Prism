@@ -221,7 +221,7 @@ impl Trial {
             return Err("Wrong game token".into());
         }
         send(&mut stream, &hello).await?;
-        status("Choose in TH19. Left/right for character, focus + left/right for card, shot to confirm.".into());
+        status("Choose in TH19. Arrows for character, focus + left/right for card, shot to confirm.".into());
         let picks = self.select(room, &mut stream).await?;
         let [a, b] = picks.map(|p| {
             format!(

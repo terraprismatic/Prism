@@ -8,7 +8,7 @@
 3. Guest pastes the code and clicks Join room. Both games start
    automatically. Focus TH19 and wait for character select.
 4. Use your usual P1 controls in TH19. The host controls P1 and the
-   guest controls P2. Tap either arrow left or right to switch characters.
+   guest controls P2. Tap the arrow keys to move around the character grid.
    Hold focus and tap left or right to change cards, or tap focus on its
    own to step through them. Shift also works as focus on this screen.
    Press shot to confirm. You can
@@ -17,8 +17,10 @@
    direction during WAIT. Play begins at GO!
 
 Prism unlocks the roster for the session and uses the All ability cards
-rule. The trial currently supports Reimu, Marisa, and the first three
-cards. Card 1 is the original trial default. Each
+rule. All 19 characters are selectable. Reimu and Marisa have the most
+rollback testing. Other characters are experimental and an unfamiliar
+attack or bomb may stop the match. Starting cards are limited to the
+first three. Card 1 is the original trial default. Each
 player controls only their own selection. The picks stay fixed for the
 match. First to win two rounds on Lunatic, 300 seconds and two lives per round.
 Your saved rules stay unchanged. TH19 closes after the test. For a rematch, make a new room.

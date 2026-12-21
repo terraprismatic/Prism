@@ -50,9 +50,58 @@ fn read_state(base: usize, ready: [u32; 2]) -> Result<Selection> {
     })
 }
 
-// Do not let either cursor enter a character or card whose native
-// allocations cannot yet be restored. Focus alone cycles cards on release,
-// so only forward it together with an allowed direction.
+// v1.10c Versus navigation at RVA 0x1a9ad8, ordered up, down, left, right.
+// Slot 19 is not a fighter. Keep both cursors on explicit picks and
+// route automated tests through the same native button presses as players.
+const GRID: [[u8; 4]; Pick::CHARACTERS.len()] = [
+    [17, 2, 1, 1],
+    [18, 4, 0, 0],
+    [0, 5, 4, 3],
+    [1, 6, 2, 4],
+    [1, 7, 3, 2],
+    [2, 8, 7, 6],
+    [3, 9, 5, 7],
+    [4, 10, 6, 5],
+    [5, 11, 10, 9],
+    [6, 12, 8, 10],
+    [7, 13, 9, 8],
+    [8, 14, 13, 12],
+    [9, 15, 11, 13],
+    [10, 16, 12, 11],
+    [11, 17, 16, 15],
+    [12, 18, 14, 16],
+    [13, 19, 15, 14],
+    [14, 0, 19, 18],
+    [15, 1, 17, 19],
+];
+
+fn directions(character: u8) -> impl Iterator<Item = (u8, u8)> {
+    [16, 32, 64, 128]
+        .into_iter()
+        .zip(GRID[character as usize])
+        .filter(|&(_, next)| (next as usize) < GRID.len())
+}
+
+fn scripted_direction(from: u8, to: u8) -> u8 {
+    let mut queue = std::collections::VecDeque::from([(from, 0)]);
+    let mut seen = [false; GRID.len()];
+    seen[from as usize] = true;
+    while let Some((current, first)) = queue.pop_front() {
+        if current == to {
+            return first;
+        }
+        for (button, next) in directions(current) {
+            if !seen[next as usize] {
+                seen[next as usize] = true;
+                queue.push_back((next, if first == 0 { button } else { first }));
+            }
+        }
+    }
+    0
+}
+
+// Focus alone cycles cards on release, so only forward it together
+// with an allowed direction.
 fn buttons(pick: Pick, ready: bool, input: u8, previous: u8) -> u8 {
     let pressed = input & !previous;
     if ready {
@@ -61,10 +110,10 @@ fn buttons(pick: Pick, ready: bool, input: u8, previous: u8) -> u8 {
     if pressed & 0xf0 == 0 {
         return pressed & 1;
     }
-    // Both directions cycle the two supported characters. At either
-    // end of the three-card list step inward instead of dropping a press.
     if input & 8 == 0 {
-        return if pick.character == 0 { 128 } else { 64 };
+        return directions(pick.character)
+            .find(|(button, _)| pressed & button != 0)
+            .map_or(0, |(button, _)| button);
     }
     card_step(pick, pressed & 0x50 != 0)
 }
@@ -93,11 +142,7 @@ fn scripted(tick: usize, state: Selection, settings: Settings) -> u8 {
     let target = settings.picks[i];
     let pick = state.picks[i];
     if pick.character != target.character {
-        if target.character > pick.character {
-            128
-        } else {
-            64
-        }
+        scripted_direction(pick.character, target.character)
     } else if pick.card != target.card {
         if target.card > pick.card { 136 } else { 72 }
     } else {
@@ -237,6 +282,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn either_player_can_reach_every_fighter_without_entering_slot_19() {
+        for start in Pick::DEFAULTS {
+            for target in 0..GRID.len() as u8 {
+                let mut pick = start;
+                for _ in 0..GRID.len() {
+                    if pick.character == target {
+                        break;
+                    }
+                    let key = scripted_direction(pick.character, target);
+                    assert_ne!(key, 0);
+                    assert_eq!(buttons(pick, false, key, 0), key);
+                    pick.character =
+                        GRID[pick.character as usize][key.trailing_zeros() as usize - 4];
+                    assert!(pick.valid());
+                }
+                assert_eq!(pick.character, target);
+            }
+        }
+        for (character, key) in [(16, 32), (17, 64), (18, 128)] {
+            assert_eq!(buttons(Pick { character, card: 0 }, false, key, 0), 0);
+        }
+    }
+
+    #[test]
     fn character_and_card_edges_stay_in_supported_range() {
         let first = Pick::DEFAULTS[0];
         let last = Pick {
@@ -244,16 +313,19 @@ mod tests {
             card: 2,
         };
         for input in 0..=255 {
-            assert!(matches!(buttons(first, false, input, 0), 0 | 1 | 128 | 136));
-            assert!(matches!(buttons(last, false, input, 0), 0 | 1 | 64 | 72));
+            if input & 8 != 0 {
+                assert!(matches!(buttons(first, false, input, 0), 0 | 1 | 136));
+                assert!(matches!(buttons(last, false, input, 0), 0 | 1 | 72));
+            }
             assert_eq!(buttons(first, false, input, input), 0);
         }
         assert_eq!(buttons(first, false, 128, 136), 0);
         assert_eq!(buttons(last, true, 4, 0), 4);
         assert_eq!(buttons(last, false, 4, 0), 0);
         assert_eq!(buttons(first, false, 136, 0), 136);
-        assert_eq!(buttons(last, false, 64, 0), 64);
-        assert_eq!(buttons(first, false, 64, 0), 128);
-        assert_eq!(buttons(last, false, 128, 0), 64);
+        for key in [16, 32, 64, 128] {
+            assert_eq!(buttons(first, false, key, 0), key);
+            assert_eq!(buttons(last, false, key, 0), key);
+        }
     }
 }
