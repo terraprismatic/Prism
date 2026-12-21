@@ -490,7 +490,12 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
             {
                 // SAFETY: The game's allocator has just returned this buffer.
                 unsafe {
-                    crate::stage::replay::spawns::record(address.cast(), size, registry.sequence(), false);
+                    crate::stage::replay::spawns::record(
+                        address.cast(),
+                        size,
+                        registry.sequence(),
+                        false,
+                    );
                 }
             }
         }
@@ -520,7 +525,17 @@ pub unsafe extern "C" fn prism_free(address: *mut c_void) {
             if lab::MODE.get().is_some_and(|mode| mode.holds_enemies()) {
                 match crate::stage::replay::retire::defer(address.addr(), &registry) {
                     Ok(true) => return,
-                    Ok(false) => {}
+                    Ok(false) => {
+                        // Only single-pass network corrections construct
+                        // fresh objects without replaying their old slots.
+                        if lab::MODE
+                            .get()
+                            .and_then(|m| m.network())
+                            .is_some_and(|s| !s.audit)
+                        {
+                            crate::stage::replay::spawns::releasing(address.addr(), &registry);
+                        }
+                    }
                     Err(reason) => {
                         report(json!({"event":"replay_end","result":{"Err":reason}}));
                         std::process::exit(1);

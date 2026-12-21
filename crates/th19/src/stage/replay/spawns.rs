@@ -1,6 +1,6 @@
 //! Reuse storage only when every intervening allocator event is
-//! accounted for by a newly linked, still-live object. Never repurpose a
-//! released address. This is exclusive to offline replay tests.
+//! accounted for. Only newly linked, still-live objects can supply slots.
+//! Same-update laser releases are evidence only, never replay storage.
 use super::*;
 use std::collections::BTreeSet;
 use std::mem::MaybeUninit;
@@ -8,6 +8,7 @@ use std::mem::MaybeUninit;
 const MAX_PENDING: usize = 64;
 struct Birth {
     serial: u64,
+    released: Option<u64>,
     ptr: *mut u8,
     array: bool,
     // Only ever copied back into the same allocation before construction.
@@ -248,7 +249,8 @@ fn tracked_size(len: usize) -> bool {
             | 0xa0
             | 0x1208
             | 0x10
-    ) || effect_size(len) || attacks::attack_size(len)
+    ) || effect_size(len)
+        || attacks::attack_size(len)
 }
 
 /// # Safety
@@ -277,11 +279,76 @@ pub(crate) unsafe fn record(ptr: *mut u8, len: usize, serial: u64, array: bool) 
         }
         t.remember(Birth {
             serial,
+            released: None,
             ptr,
             array,
             bytes,
         });
     });
+}
+
+// Called just before the ordinary object allocator removes an unwatched
+// allocation. A laser and its segment may disappear before the first
+// checkpoint that would have armed retirement for them.
+pub(crate) fn releasing(addr: usize, live: &Allocations) {
+    let Some(len @ (0x1f88 | 0x3c)) = live.size(addr) else {
+        return;
+    };
+    if live.is_array(addr) {
+        return;
+    }
+    TAPE.with_borrow_mut(|t| {
+        let Some(b) = t.entries.iter_mut().rev().find(|b| b.ptr.addr() == addr) else {
+            return;
+        };
+        if b.array
+            || b.bytes.len() != len
+            || b.released.is_some()
+            || live.born(addr) != Some(b.serial)
+        {
+            return;
+        }
+        let next = live.sequence() + 1;
+        b.released = Some(next);
+        // As with record(), the per-task check is provisional. transition()
+        // must still prove the complete constructor/destructor sequence.
+        if t.recycle
+            && t.fresh == Some(live.sequence())
+            && t.pending.as_ref().is_some_and(VecDeque::is_empty)
+        {
+            t.fresh = Some(next);
+        }
+    });
+}
+
+fn transient_lasers(prior: u64, live: &Allocations, serials: &[u64]) -> bool {
+    let Some(extra) = live.sequence().checked_sub(prior + serials.len() as u64) else {
+        return false;
+    };
+    if extra == 0 || !extra.is_multiple_of(4) {
+        return false;
+    }
+    TAPE.with_borrow(|t| {
+        let mut events = serials.to_vec();
+        for (laser, segment) in t.entries.iter().zip(t.entries.iter().skip(1)) {
+            let (Some(parent_free), Some(child_free)) = (laser.released, segment.released) else {
+                continue;
+            };
+            if laser.serial > prior
+                && laser.bytes.len() == 0x1f88
+                && segment.bytes.len() == 0x3c
+                && segment.serial == laser.serial + 1
+                && child_free > segment.serial
+                && parent_free == child_free + 1
+                && live.born(laser.ptr.addr()).is_none()
+                && live.born(segment.ptr.addr()).is_none()
+            {
+                events.extend([laser.serial, segment.serial, child_free, parent_free]);
+            }
+        }
+        events.sort_unstable();
+        events.into_iter().eq(prior + 1..=live.sequence())
+    })
 }
 
 // Only the game thread running the replay can see the pending requests.
@@ -299,7 +366,8 @@ pub(crate) fn take(len: usize, registry: &Mutex<Allocations>, array: bool) -> Op
         let serial = *t.pending.as_ref()?.front()?;
         let b = t.entries.iter().find(|b| b.serial == serial)?;
         let live = registry.lock().ok()?;
-        if b.bytes.len() != len
+        if b.released.is_some()
+            || b.bytes.len() != len
             || b.array != array
             || live.is_array(b.ptr.addr()) != array
             || live.born(b.ptr.addr()) != Some(serial)
@@ -373,6 +441,11 @@ pub(super) fn transition(
             .enumerate()
             .any(|(i, &s)| s != prior + i as u64 + 1)
     {
+        if mode.is_late() && transient_lasers(prior, live, &serials) {
+            report(json!({"event":"transient_lasers","frame":after.frame(),
+                "pairs":(live.sequence()-prior-serials.len() as u64)/4}));
+            return Ok(serials);
+        }
         let events = TAPE.with_borrow(|t| {
             t.entries
                 .iter()
@@ -460,6 +533,56 @@ pub(super) fn finish() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_tick_laser_release_only_keeps_surviving_slots() {
+        // Match 37b6de873affe350, round 2 frame 5087. Two pairs created,
+        // only the second linked, first segment and owner freed in order.
+        let before = Stage::empty(Round {
+            address: 1,
+            frame: 5086,
+            flags: layout::ROUND_ACTIVE,
+            inputs: [0; 2],
+        });
+        let mut after = before.clone();
+        let mut live = Allocations::default();
+        let mut slots = [0x1f88, 0x3c, 0x1f88, 0x3c].map(|len| vec![7u8; len]);
+        start_fresh(0, true).unwrap();
+        begin(&[]).unwrap();
+        for bytes in &mut slots {
+            let ptr = bytes.as_mut_ptr();
+            // SAFETY: All four vectors outlive the synthetic transition.
+            unsafe {
+                live.register(ptr, bytes.len());
+                record(ptr, bytes.len(), live.sequence(), false);
+            }
+        }
+        for (i, name) in [(2, "laser_1f88"), (3, "laser_segment")] {
+            after
+                .insert(None, slots[i].as_ptr().addr(), Kind::Core(name), &slots[i])
+                .unwrap();
+        }
+        for i in [1, 0] {
+            let ptr = slots[i].as_mut_ptr();
+            releasing(ptr.addr(), &live);
+            live.remove(ptr);
+            assert_eq!(expected(0), live.sequence());
+            if i == 1 {
+                assert!(!transient_lasers(0, &live, &[3, 4]));
+            }
+        }
+        finish().unwrap();
+        assert_eq!(
+            transition(&before, &after, 0, &live, Mode::Late),
+            Ok(vec![3, 4])
+        );
+        assert!(!transient_lasers(0, &live, &[3]));
+        assert!(!transient_lasers(1, &live, &[3, 4]));
+        finish_fresh(6).unwrap();
+        // Any additional unexplained event must still fail the whole check.
+        live.remove(slots[3].as_mut_ptr());
+        assert!(!transient_lasers(0, &live, &[3, 4]));
+    }
     #[test]
     fn detached_slots_rewind_only_in_later_corrections_and_keep_allocator_kind() {
         let mut bytes = vec![0x5a; 0x108];
