@@ -201,13 +201,31 @@ fn unlock_trial_roster(base: usize) -> bool {
 // calls. Track stage and effect buffers, keeping the original allocator pair.
 const BG_ALLOCATE: usize = 0x7a4d0;
 const BG_FREE: usize = 0x7a4db;
+// The curve split routine uses one byte per point as a temporary mask
+// (0x125034..0x125252). It can create new persistent lasers while the
+// mask is live. Exclude only the mask, including during resimulation.
+thread_local! {
+    static SPLIT_MASK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 unsafe extern "C" fn allocate_background(len: usize) -> *mut c_void {
     let native = CALLS.get().expect("initialized native module");
+    if network_lab()
+        && len <= 256
+        && SPLIT_MASK.get() == 0
+        && game_callers().any(|rva| rva == 0x125039)
+    {
+        // SAFETY: The same array allocator as below. TH19 keeps the
+        // pointer on this call's stack and initializes the entire mask.
+        let ptr = unsafe { std::mem::transmute::<usize, Allocate>(native.base + BG_ALLOCATE)(len) };
+        SPLIT_MASK.set(ptr.addr());
+        return ptr;
+    }
     let effect = MODE.get().is_some_and(|m| m.is_late())
         && (len == 0x108
             || network_lab()
                 && (crate::stage::replay::spawns::effect_size(len)
-                    || game_callers().any(|rva| matches!(rva, 0x1288fb | 0x128919))));
+                    || game_callers().any(|rva| matches!(rva, 0x1288fb | 0x128919 | 0x128f30))));
     if effect
         && let Some(registry) = TRACKED.get()
         && let Some(ptr) = crate::stage::replay::spawns::take(len, registry, true)
@@ -239,6 +257,11 @@ unsafe extern "C" fn allocate_background(len: usize) -> *mut c_void {
     ptr
 }
 unsafe extern "C" fn free_background(ptr: *mut c_void) {
+    if !ptr.is_null() && SPLIT_MASK.get() == ptr.addr() {
+        SPLIT_MASK.set(0);
+        // SAFETY: This exact allocation never entered the registry.
+        return unsafe { release_array(ptr) };
+    }
     if !ptr.is_null()
         && let Some(live) = TRACKED.get()
         && let Ok(mut live) = live.lock()
@@ -427,17 +450,17 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
                     "background_registration",
                     shake::register as *const (),
                 ),
-                (0x13c59c, 0xb9f00, "reimu_shake", shake::start as *const ()),
-                (0x13da3c, 0xb9f00, "marisa_shake", shake::start as *const ()),
-                (0x1821c, 0xb9f00, "sanae_shake", shake::start as *const ()),
-                (0x141b9c, 0xb9f00, "seiran_shake", shake::start as *const ()),
                 (
                     0x102e67,
                     0xb9f00,
                     "script_shake",
                     shake::script as *const (),
                 ),
-            ] {
+            ]
+            .into_iter()
+            .chain(shake::BOMB_CALLS.map(|rva| {
+                (rva, 0xb9f00, "bomb_shake", shake::start as *const ())
+            })) {
                 let mut instruction = [0xe8, 0, 0, 0, 0];
                 instruction[1..]
                     .copy_from_slice(&(target.wrapping_sub(rva + 5) as u32).to_le_bytes());
@@ -459,7 +482,17 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         for (rva, name) in [
             (0xdcc1, "bullet_delete"),
             (0x1468b, "laser_delete"),
-            (0x17077, "shared_bomb_delete"),
+            // Each size has a scalar deleting destructor. They all
+            // call the common bomb destructor at 0xed640 first.
+            (0x17077, "bomb_delete_12c"),
+            (0x17e87, "bomb_delete_fc"),
+            (0x1aa77, "bomb_delete_134"),
+            (0x20bf7, "bomb_delete_128"),
+            (0x22897, "bomb_delete_100"),
+            (0x244d7, "bomb_delete_138"),
+            (0x26fd7, "bomb_delete_120"),
+            (0x28d47, "bomb_delete_104"),
+            (0x2a8f7, "bomb_delete_124"),
             (0x17109, "shared_attack_delete"),
         ] {
             let target = 0x6338c;
@@ -539,8 +572,13 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
             (0x13c4bd, "reimu_bomb_expire"),
             (0x13d8ed, "marisa_bomb_free"),
             (0x13d95d, "marisa_bomb_expire"),
-            (0x1845d, "sanae_bomb_expire"),
-            (0x1ab6d, "seiran_bomb_expire"),
+            (0x1845d, "shared_bomb_expire"),
+            (0x1ab6d, "nazrin_seiran_bomb_free"),
+            (0x13f9fd, "aunn_bomb_free"),
+            (0x13fa6d, "aunn_bomb_expire"),
+            (0x1f437, "mamizou_bomb_expire"),
+            (0x26107, "suika_bomb_expire"),
+            (0x29917, "enoko_bomb_expire"),
             // Shared vtable slot +0x14 unlinks, calls the destructor with
             // flag zero, then frees directly (Seiran, Yuuma and Zanmu).
             (0x18c56, "shared_attack_free"),
@@ -583,6 +621,9 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
             free(0xed061, "stage_data_free"),
             alloc(0xec135, "background_allocate"),
             free(0xecf93, "background_free"),
+            // Curved laser collision array. Its base destructor calls
+            // 0x162b4 through the free thunk which jumps to BG_FREE.
+            alloc(0x128f2b, "curve_collision_allocate"),
             free(0x14a2e, "curve_array_free"),
             free(0x14a72, "curve_array_free"),
             free(0x1284f6, "curve_array_free"),

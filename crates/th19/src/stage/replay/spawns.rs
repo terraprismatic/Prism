@@ -230,27 +230,18 @@ pub(crate) fn effect_size(len: usize) -> bool {
 }
 
 pub(super) fn laser_array_size(len: usize) -> bool {
-    (32..=56 * MAX_ENEMIES).contains(&len) && (len.is_multiple_of(32) || len.is_multiple_of(56))
+    [32, 56, 0x3c]
+        .into_iter()
+        .any(|stride| (stride..=stride * MAX_ENEMIES).contains(&len) && len.is_multiple_of(stride))
 }
 
 fn tracked_size(len: usize) -> bool {
     matches!(
         len,
-        ENEMY_LEN
-            | 0xfc
-            | 0x12c
-            | 0x24
-            | 0x19b0
-            | 0x1978
-            | 0x1f88
-            | 0x3c
-            | 0x78
-            | 0x6ec
-            | 0xa0
-            | 0x1208
-            | 0x10
+        ENEMY_LEN | 0x24 | 0x19b0 | 0x1978 | 0x1f88 | 0x3c | 0x78 | 0x6ec | 0xa0 | 0x1208 | 0x10
     ) || effect_size(len)
         || attacks::attack_size(len)
+        || attacks::BOMBS.iter().any(|&(_, size)| len == size)
 }
 
 /// # Safety

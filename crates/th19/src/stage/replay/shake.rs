@@ -44,7 +44,13 @@ pub(crate) unsafe extern "stdcall" fn register(original: usize) -> usize {
     }
 }
 
-// Both verified sites request type 1 for 15 ticks, ignore the return
+// One call per stock bomb update in character order.
+pub(crate) const BOMB_CALLS: [usize; crate::bridge::Pick::CHARACTERS.len()] = [
+    0x13c59c, 0x13da3c, 0x1821c, 0x1908c, 0x13fb4c, 0x140b3e, 0x141b9c, 0x1c29e, 0x1d963, 0x1f092,
+    0x20fe3, 0x22d5b, 0x24781, 0x25d8b, 0x273e1, 0x291ab, 0x2acdb, 0x2c11b, 0x2d405,
+];
+
+// All verified sites request type 1 for 15 ticks, ignore the return
 // value and pop five stack arguments. The third argument is unused.
 pub(crate) extern "C" fn start(from: u32, to: u32, _unused: u32, layer: u32, side: u32) {
     if (from, to, layer) != (6, 6, 0x67) || side > 1 {

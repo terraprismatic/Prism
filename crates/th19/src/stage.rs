@@ -96,6 +96,8 @@ enum Kind {
     #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
     Attack(usize),
     #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+    Bomb(usize),
+    #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
     SpriteEffect(usize, usize),
 }
 
@@ -134,10 +136,8 @@ impl Kind {
             Self::Core("world_1") => Some(0x78),
             Self::Core("world_2") => Some(0x6ec),
             Self::Core("world_3") => Some(0xa0),
-            Self::Core("reimu_bomb" | "sanae_bomb" | "seiran_bomb") => Some(0x12c),
-            Self::Core("marisa_bomb") => Some(0xfc),
             #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
-            Self::Attack(len) => Some(len),
+            Self::Attack(len) | Self::Bomb(len) => Some(len),
             Self::Core("laser_1978") => Some(0x1978),
             Self::Core("laser_1f88") => Some(0x1f88),
             Self::Core("laser_curve") => Some(0x19b0),

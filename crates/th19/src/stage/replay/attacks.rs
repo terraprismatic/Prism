@@ -126,9 +126,31 @@ pub(super) fn controller(stage: &Stage, root: usize) -> Result<usize> {
     Ok(word(stage, manager + 0x18).ok_or("missing attack controller")? as usize)
 }
 
-// Priority 32 calls the current bomb at 0xedac5. The child is
-// created separately at 0x13c2bc or 0x13d7dc. Its destructor at
-// 0xed67b resolves the owning manager through the side root.
+// Priority 32 calls the active bomb at 0xedac5. Stock v1.10c
+// constructors at 0x13c2bc..0x144a4a use the common base at 0x17520.
+// Vtable and complete scalar allocation in character order.
+pub(super) const BOMBS: [(usize, usize); crate::bridge::Pick::CHARACTERS.len()] = [
+    (0x1a8b50, 0x12c),
+    (0x1a8c28, 0xfc),
+    (0x1a8ca0, 0x12c),
+    (0x1a8d5c, 0xfc),
+    (0x1a8e68, 0x134),
+    (0x1a8f24, 0x12c),
+    (0x1a8f90, 0x12c),
+    (0x1a904c, 0xfc),
+    (0x1a9108, 0xfc),
+    (0x1a91e8, 0x128),
+    (0x1a9264, 0x100),
+    (0x1a9320, 0x138),
+    (0x1a9428, 0x100),
+    (0x1a94e4, 0x120),
+    (0x1a9554, 0x104),
+    (0x1a9610, 0x124),
+    (0x1a96d8, 0x104),
+    (0x1a9794, 0x104),
+    (0x1a9874, 0x138),
+];
+
 fn capture_bomb(
     stage: &mut Stage,
     prior: Option<&Stage>,
@@ -145,17 +167,11 @@ fn capture_bomb(
     let len = live.size(child).ok_or("unknown bomb size")?;
     let reader = live.reader(child, len)?;
     let class = word(&reader, child).and_then(|table| (table as usize).checked_sub(base));
-    let kind = match (len, class) {
-        (0x12c, Some(0x1a8b50)) => Kind::Core("reimu_bomb"),
-        (0xfc, Some(0x1a8c28)) => Kind::Core("marisa_bomb"),
-        (0x12c, Some(0x1a8ca0)) => Kind::Core("sanae_bomb"),
-        (0x12c, Some(0x1a8f90)) => Kind::Core("seiran_bomb"),
-        _ => {
-            report(json!({"event":"unsupported_bomb","side":side,"class_rva":class,"size":len}));
-            return Err("unsupported bomb class or size");
-        }
-    };
-    let mut data = [0; 0x12c];
+    let mut data = [0; 0x138];
+    if len > data.len() || !class.is_some_and(|vt| BOMBS.contains(&(vt, len))) {
+        report(json!({"event":"unsupported_bomb","side":side,"class_rva":class,"size":len}));
+        return Err("unsupported bomb class or size");
+    }
     let bytes = &mut data[..len];
     if live.is_array(child)
         || !reader.read(child, bytes)
@@ -164,7 +180,7 @@ fn capture_bomb(
     {
         return Err("invalid bomb owner");
     }
-    stage.insert(prior, child, kind, bytes)
+    stage.insert(prior, child, Kind::Bomb(len), bytes)
 }
 
 pub(super) fn capture(
@@ -297,20 +313,27 @@ fn capture_lasers(
         };
         stage.insert(prior, laser, Kind::Core(kind), &bytes[..len])?;
         if kind == "laser_curve" {
-            let count = u32_at(&bytes, 0x8a8);
-            for (offset, stride) in [(0x1968, 32), (0x196c, 56)] {
+            // +0x8a8 is the current point count. A clear can shorten
+            // the curve (0x1253fa, 0x1255f8) without resizing storage.
+            // +0x86c keeps the original interval capacity (0x128f04).
+            let capacity = u32_at(&bytes, 0x86c);
+            if !(1..MAX_ENEMIES).contains(&capacity)
+                || u32_at(&bytes, 0x8a8) > capacity + 1
+                || u32_at(&bytes, 0x870) > capacity
+            {
+                return Err("invalid curved laser capacity");
+            }
+            for (offset, len) in [
+                (0x1968, (capacity + 1) * 32),
+                (0x196c, (capacity + 1) * 56),
+                (0x868, capacity * 0x3c),
+            ] {
                 let ptr = u32_at(&bytes, offset);
-                if ptr == 0 {
-                    continue;
+                let mut data = vec![0; len];
+                if !live.is_array(ptr) || !live.reader(ptr, len)?.read(ptr, &mut data) {
+                    return Err("invalid curved laser array");
                 }
-                if count == 0 || count > MAX_ENEMIES || !live.is_array(ptr) {
-                    return Err("unsupported curved laser array");
-                }
-                let mut data = vec![0; count * stride];
-                if !live.reader(ptr, data.len())?.read(ptr, &mut data) {
-                    return Err("unreadable curved laser array");
-                }
-                stage.insert(prior, ptr, Kind::CurveArray(data.len()), &data)?;
+                stage.insert(prior, ptr, Kind::CurveArray(len), &data)?;
             }
             let mut segment = u32_at(&bytes, CURVE_SEGMENTS);
             let mut count = 0;
@@ -381,7 +404,7 @@ mod tests {
                 &(manager as u32).to_le_bytes(),
             )
             .unwrap();
-        for (len, vt) in [(0xfc, 0x1a8c28), (0x12c, 0x1a8b50)] {
+        for (vt, len) in BOMBS {
             let mut live = Allocations::default();
             let mut bytes = vec![0; len];
             // SAFETY: Only this test owns the buffer. The registry is
@@ -474,6 +497,40 @@ mod tests {
             write(&mut laser, offset, wrong);
             assert!(capture_lasers(&mut stage.clone(), None, base, 0, &live).is_err());
             write(&mut laser, offset, expected);
+        }
+
+        // A curved laser owns a separate array with one collision
+        // record per interval, even before any records are active.
+        let mut curve = vec![0; 0x19b0];
+        curve[..laser.len()].copy_from_slice(&laser);
+        let mut points = vec![0u8; 4 * 32];
+        let mut vertices = vec![0u8; 4 * 56];
+        let mut collisions = vec![0u8; 3 * 0x3c];
+        let ptr = collisions.as_mut_ptr();
+        write(&mut curve, 0, base + CURVE_CLASS);
+        write(&mut curve, 0x1968, points.as_ptr().addr());
+        write(&mut curve, 0x196c, vertices.as_ptr().addr());
+        write(&mut curve, 0x8a8, 2); // shortened from four points
+        write(&mut curve, 0x868, ptr.addr());
+        write(&mut curve, 0x86c, 3);
+        // SAFETY: All vectors remain live and keep their original lengths.
+        unsafe {
+            live.bind(address, curve.as_mut_ptr(), curve.len());
+            live.register_array(points.as_mut_ptr(), points.len());
+            live.register_array(vertices.as_mut_ptr(), vertices.len());
+            live.register_array(ptr, collisions.len());
+        }
+        let mut snapshot = stage.clone();
+        capture_lasers(&mut snapshot, None, base, 0, &live).unwrap();
+        assert_eq!(
+            snapshot.regions[&ptr.addr()].kind,
+            Kind::CurveArray(collisions.len())
+        );
+        for (offset, wrong) in [(0x868, child), (0x86c, 2), (0x870, 4), (0x8a8, 5)] {
+            let expected = u32_at(&curve, offset);
+            write(&mut curve, offset, wrong);
+            assert!(capture_lasers(&mut stage.clone(), None, base, 0, &live).is_err());
+            write(&mut curve, offset, expected);
         }
     }
 

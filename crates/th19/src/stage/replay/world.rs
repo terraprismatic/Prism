@@ -213,6 +213,19 @@ fn laser_hash(stage: &Stage, base: usize, root: usize) -> Result<(usize, String)
             ],
         )?;
         if class == attacks::CURVE_CLASS {
+            // Only active records are initialized at 0x127b1e.
+            // +0x38 also contains preserved bits from heap storage.
+            let active = get(stage, laser + 0x870)?;
+            let collisions = get(stage, laser + 0x868)?;
+            digest_fields(&mut hash, stage, laser, &[0x8a8, 0x870])?;
+            for i in 0..active {
+                digest_fields(
+                    &mut hash,
+                    stage,
+                    collisions + i * 0x3c,
+                    &[0, 4, 8, 0x18, 0x1c, 0x24, 0x28, 0x2c],
+                )?;
+            }
             let mut segment = get(stage, laser + attacks::CURVE_SEGMENTS)?;
             let mut count = 0;
             while segment != 0 {
