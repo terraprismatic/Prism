@@ -98,6 +98,19 @@ TH19's update tasks again without intermediate draws and adopts the
 corrected history. A later packet can rewind that same interval again.
 A remote player can visibly jump on the next draw.
 
+During resimulation, Windows keeps a cumulative set of written pages
+for the projectile and sprite pools. Each checkpoint compares that set
+against its immediate predecessor. A page can change and then revert
+before the last tick. Reset the watch at the end of the correction and
+rebase it after every restore. A shared page list keeps all its pages
+alive, even when an individual page has only one reference.
+
+For timing comparisons, group `network_corrected` events by the length
+of `applied`. Divide `stage_us` and `tick_us` by that length for checkpoint
+and simulation cost per replayed tick. `validated_us` is cumulative from
+capture start. Adding it to those timings double counts the replay.
+Check `network_tick.interval_us` separately for player-visible stalls.
+
 The game can unlink an object while an older checkpoint still needs its
 storage. Prism defers verified releases until those checkpoints expire.
 Objects unique to a discarded prediction must stay separate from the

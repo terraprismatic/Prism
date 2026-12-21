@@ -6,9 +6,10 @@ use std::collections::{BTreeMap, VecDeque};
 // thousands of shared projectile pages per frame needs no atomic updates.
 // Normal builds can hand captured windows to other threads for auditing.
 #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
-type SharedPage = std::rc::Rc<[u8]>;
+use std::rc::Rc as Shared;
 #[cfg(not(all(feature = "offline-lab", windows, target_arch = "x86")))]
-type SharedPage = std::sync::Arc<[u8]>;
+use std::sync::Arc as Shared;
+type SharedPage = Shared<[u8]>;
 use std::time::Instant;
 
 #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
@@ -124,7 +125,9 @@ impl Kind {
     fn uses_array(self) -> bool {
         matches!(
             self,
-            Self::SpriteEffect(..) | Self::CurveArray(_) | Self::Core("mesh_links" | "mesh_vertices" | "mesh_positions")
+            Self::SpriteEffect(..)
+                | Self::CurveArray(_)
+                | Self::Core("mesh_links" | "mesh_vertices" | "mesh_positions")
         )
     }
 
@@ -159,11 +162,41 @@ impl Kind {
     }
 }
 
+// Most stage objects fit in one page. Keep that pointer inline. Large
+// unchanged regions (especially reserved sprite blocks) can share the
+// entire page list until a page actually needs replacing.
+#[derive(Clone)]
+enum Pages {
+    One(SharedPage),
+    Many(Shared<Vec<SharedPage>>),
+}
+
+impl std::ops::Deref for Pages {
+    type Target = [SharedPage];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::One(page) => std::slice::from_ref(page),
+            Self::Many(list) => list,
+        }
+    }
+}
+
+#[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+impl std::ops::DerefMut for Pages {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::One(page) => std::slice::from_mut(page),
+            Self::Many(list) => Shared::make_mut(list).as_mut_slice(),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Region {
     kind: Kind,
     len: usize,
-    pages: Vec<SharedPage>,
+    pages: Pages,
 }
 
 #[derive(Clone)]
@@ -253,23 +286,24 @@ impl Stage {
         let previous = prior
             .and_then(|s| s.regions.get(&start))
             .filter(|r| r.kind == kind && r.len == bytes.len());
-        let pages = bytes
-            .chunks(PAGE)
-            .enumerate()
-            .map(|(i, page)| {
-                if let Some(old) = previous
-                    && same_page(&old.pages[i], page)
-                {
-                    return old.pages[i].clone();
-                }
-                self.fresh_bytes += page.len();
-                #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
-                if page.len() == PAGE {
-                    return replay::pages::copy(page);
-                }
-                SharedPage::from(page)
-            })
-            .collect();
+        let mut chunks = bytes.chunks(PAGE).enumerate().map(|(i, page)| {
+            if let Some(old) = previous
+                && same_page(&old.pages[i], page)
+            {
+                return old.pages[i].clone();
+            }
+            self.fresh_bytes += page.len();
+            #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
+            if page.len() == PAGE {
+                return replay::pages::copy(page);
+            }
+            SharedPage::from(page)
+        });
+        let pages = if bytes.len() <= PAGE {
+            Pages::One(chunks.next().expect("nonempty checked region"))
+        } else {
+            Pages::Many(Shared::new(chunks.collect()))
+        };
         self.bytes += bytes.len();
         self.regions.insert(
             start,

@@ -94,7 +94,7 @@ pub(super) fn capture(
             stage.check_region(address, len)?;
             let reader = live.reader(manager, LEN)?;
             let mut region = old.clone();
-            for (i, page) in region.pages.iter_mut().enumerate() {
+            for (i, page) in old.pages.iter().enumerate() {
                 let offset = address - manager + i * PAGE;
                 if dirty
                     .as_ref()
@@ -103,7 +103,7 @@ pub(super) fn capture(
                     continue;
                 }
                 if !reader.same_bytes(offset, page)? {
-                    *page = pages::read(&reader, address + i * PAGE, page.len())?;
+                    region.pages[i] = pages::read(&reader, address + i * PAGE, page.len())?;
                     stage.fresh_bytes += page.len();
                 }
             }

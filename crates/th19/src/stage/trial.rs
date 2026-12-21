@@ -296,7 +296,7 @@ pub(crate) unsafe fn round_trip(
         for (i, (earlier, now)) in old.regions[&address]
             .pages
             .iter()
-            .zip(&region.pages)
+            .zip(region.pages.iter())
             .enumerate()
         {
             if earlier != now {

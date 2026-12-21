@@ -31,7 +31,7 @@ unsafe extern "system" {
 pub(crate) struct Pool {
     address: usize,
     len: usize,
-    baseline: RefCell<Option<Arc<()>>>,
+    baseline: RefCell<Option<(Arc<()>, usize)>>,
 }
 
 pub(crate) fn supported(len: usize) -> bool {
@@ -94,7 +94,7 @@ impl Pool {
 
     // Only after a full capture or a verified restore. A new identity
     // prevents a reset from making a stale branch appear clean.
-    pub(super) fn rebase(&self, stage: &Stage) -> Result<()> {
+    pub(super) fn rebase(&self, stage: &Stage, updates: usize) -> Result<()> {
         self.baseline.take();
         let (offset, len) = self.extent(stage)?;
         // SAFETY: The registry pins this dedicated allocation and no
@@ -102,20 +102,30 @@ impl Pool {
         if unsafe { ResetWriteWatch(self.ptr().add(offset), len) } != 0 {
             return Err("pool write watch reset failed");
         }
-        self.baseline.replace(Some(stage.watch_id.clone()));
+        self.baseline
+            .replace(Some((stage.watch_id.clone(), updates.saturating_sub(1))));
         Ok(())
     }
 
     pub(super) fn changes(&self, prior: &Stage, next: &Stage) -> Result<Vec<usize>> {
-        if !self
-            .baseline
-            .take()
-            .is_some_and(|id| Arc::ptr_eq(&id, &prior.watch_id))
-        {
+        let Some((id, remaining)) = self.baseline.take() else {
+            return Err("pool write watch lost its checkpoint");
+        };
+        if !Arc::ptr_eq(&id, &prior.watch_id) {
             return Err("pool write watch lost its checkpoint");
         }
-        let pages = self.query(WRITE_WATCH_FLAG_RESET, prior)?;
-        self.baseline.replace(Some(next.watch_id.clone()));
+        // During catch-up a page written on an earlier tick is still a
+        // candidate. Compare the union against the immediately preceding
+        // snapshot, even if the page has since reverted. Reset only on the
+        // final capture so the next live preflight sees a clean watch.
+        let flags = if remaining == 0 {
+            WRITE_WATCH_FLAG_RESET
+        } else {
+            0
+        };
+        let pages = self.query(flags, prior)?;
+        self.baseline
+            .replace(Some((next.watch_id.clone(), remaining.saturating_sub(1))));
         Ok(pages)
     }
 
@@ -125,7 +135,7 @@ impl Pool {
         self.baseline
             .borrow()
             .as_ref()
-            .is_some_and(|id| Arc::ptr_eq(id, &checkpoint.watch_id))
+            .is_some_and(|(id, remaining)| *remaining == 0 && Arc::ptr_eq(id, &checkpoint.watch_id))
             && self
                 .query(0, checkpoint)
                 .is_ok_and(|pages| pages.is_empty())
@@ -137,7 +147,7 @@ impl Pool {
         let mut count = pages.len();
         let mut granularity = 0;
         // SAFETY: One output slot per page, including the partial tail.
-        // Reset in the same operation as the query. On any error leave
+        // When requested, reset atomically with the query. On error leave
         // the baseline invalid and fail the trial.
         let status = unsafe {
             GetWriteWatch(
@@ -187,6 +197,25 @@ mod tests {
     }
 
     #[test]
+    fn checkpoints_preserve_addresses_above_two_gib() {
+        let mut stage = checkpoint();
+        let address = 0xf000_0100usize;
+        stage
+            .insert(None, address, Kind::Core("world_1"), &[17; 0x78])
+            .unwrap();
+        let mut bytes = [0; 4];
+        assert!(stage.read(address + 0x74, &mut bytes));
+        assert_eq!(bytes, [17; 4]);
+        assert!(!stage.read(address + 0x75, &mut bytes));
+        assert!(!stage.read(address & 0x7fff_ffff, &mut bytes));
+        assert!(
+            stage
+                .insert(None, usize::MAX - 1, Kind::Core("world_1"), &[0; 0x78])
+                .is_err()
+        );
+    }
+
+    #[test]
     fn registered_reader_stays_in_its_object() {
         let mut live = trial::Allocations::default();
         let mut data = [1, 2, 3, 4u8];
@@ -220,7 +249,7 @@ mod tests {
             .unwrap();
         let mut next = checkpoint();
         next.regions = first.regions.clone();
-        pool.rebase(&first).unwrap();
+        pool.rebase(&first, 1).unwrap();
         for offset in [0, start, end - 1, end + PAGE] {
             // SAFETY: All locations lie in this private mapping.
             unsafe { pool.ptr().add(offset).write_volatile(1) };
@@ -232,12 +261,36 @@ mod tests {
         assert!(pool.untouched(&next));
         // SAFETY: This models the dispatcher restoring the original byte.
         unsafe { pool.ptr().add(start).write_volatile(0) };
-        pool.rebase(&first).unwrap();
+        pool.rebase(&first, 1).unwrap();
         assert!(pool.untouched(&first));
         assert!(!pool.untouched(&next));
         // SAFETY: Simulate a different write on the corrected branch.
         unsafe { pool.ptr().add(start + PAGE).write_volatile(2) };
         assert_eq!(pool.changes(&first, &next).unwrap(), [8]);
+    }
+
+    #[test]
+    fn replay_accumulates_writes_until_the_last_checkpoint() {
+        let pool = Pool::new(0xff908).unwrap();
+        let frames = [checkpoint(), checkpoint(), checkpoint(), checkpoint()];
+        pool.rebase(&frames[0], 3).unwrap();
+        // SAFETY: Both pages belong to this dedicated mapping.
+        unsafe { pool.ptr().write_volatile(1) };
+        assert_eq!(pool.changes(&frames[0], &frames[1]).unwrap(), [0]);
+        assert!(!pool.untouched(&frames[1]));
+        // SAFETY: The second page is inside the same mapping.
+        unsafe { pool.ptr().add(PAGE).write_volatile(2) };
+        let mut dirty = pool.changes(&frames[1], &frames[2]).unwrap();
+        dirty.sort_unstable();
+        assert_eq!(dirty, [0, 1]);
+        // SAFETY: Revert the earlier change before the last checkpoint.
+        unsafe { pool.ptr().write_volatile(0) };
+        let mut dirty = pool.changes(&frames[2], &frames[3]).unwrap();
+        dirty.sort_unstable();
+        assert_eq!(dirty, [0, 1]);
+        assert!(pool.untouched(&frames[3]));
+        assert!(!pool.untouched(&frames[2]));
+        assert!(pool.changes(&frames[3], &checkpoint()).unwrap().is_empty());
     }
 
     #[test]
@@ -250,7 +303,7 @@ mod tests {
             let first = checkpoint();
             let next = checkpoint();
             let other = checkpoint();
-            pool.rebase(&first).unwrap();
+            pool.rebase(&first, 1).unwrap();
             assert!(pool.untouched(&first));
             assert!(!pool.untouched(&next));
             for offset in [0, PAGE - 1, PAGE, len - 1] {
@@ -264,7 +317,7 @@ mod tests {
             assert!(pool.changes(&next, &other).unwrap().is_empty());
             assert!(pool.changes(&first, &next).is_err());
             assert!(pool.changes(&other, &first).is_err());
-            pool.rebase(&other).unwrap();
+            pool.rebase(&other, 1).unwrap();
             assert!(pool.changes(&other, &first).unwrap().is_empty());
             assert!(live.release_pool(ptr));
             assert!(!live.release_pool(ptr));

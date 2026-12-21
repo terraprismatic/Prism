@@ -472,10 +472,11 @@ fn read_stage(
             let reader = live.reader(addr, len)?;
             let mut changed = 0;
             let mut compare = |i: usize| -> Result<()> {
-                let page = &mut region.pages[i];
+                let page = &region.pages[i];
                 if !reader.same_bytes(i * PAGE, page)? {
-                    *page = pages::read(&reader, addr + i * PAGE, page.len())?;
-                    changed += page.len();
+                    let size = page.len();
+                    region.pages[i] = pages::read(&reader, addr + i * PAGE, size)?;
+                    changed += size;
                 }
                 Ok(())
             };
@@ -585,12 +586,17 @@ fn read_stage(
     Ok(stage)
 }
 
-fn rebase_pools(stage: &Stage, live: &Allocations, manager: usize) -> Result<usize> {
+fn rebase_pools(
+    stage: &Stage,
+    live: &Allocations,
+    manager: usize,
+    updates: usize,
+) -> Result<usize> {
     if let Some(pool) = live.pools.get(&manager) {
         if live.size(manager) != Some(animations::LEN) {
             return Err("invalid watched animation manager");
         }
-        pool.rebase(stage)?;
+        pool.rebase(stage, updates)?;
     }
     let mut count = 0;
     for (&addr, region) in &stage.regions {
@@ -600,7 +606,7 @@ fn rebase_pools(stage: &Stage, live: &Allocations, manager: usize) -> Result<usi
             if live.size(addr) != Some(region.len) {
                 return Err("invalid watched allocation");
             }
-            pool.rebase(stage)?;
+            pool.rebase(stage, updates)?;
             count += 1;
         }
     }
@@ -655,7 +661,7 @@ impl Run {
                     &mut self.history.scratch,
                 )?;
             }
-            if rebase_pools(&stage, &live, self.tasks[0].owner)? != 4 {
+            if rebase_pools(&stage, &live, self.tasks[0].owner, 1)? != 4 {
                 return Err("expected four dedicated projectile pools");
             }
         }
@@ -1778,7 +1784,7 @@ fn compare(
         }
         let mut changes = vec![];
         let mut count = 0;
-        for (i, (a, b)) in data.chunks(PAGE).zip(&region.pages).enumerate() {
+        for (i, (a, b)) in data.chunks(PAGE).zip(region.pages.iter()).enumerate() {
             if same_page(a, b) {
                 continue;
             }

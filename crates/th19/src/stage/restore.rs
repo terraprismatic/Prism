@@ -52,7 +52,7 @@ impl Region {
     }
     fn materialize(&self) -> Vec<u8> {
         let mut data = Vec::with_capacity(self.len);
-        for page in &self.pages {
+        for page in self.pages.iter() {
             data.extend_from_slice(page);
         }
         data
@@ -146,8 +146,8 @@ impl StageImage {
                 let previous = &self.source.regions[&address];
                 for ((bytes, old), new) in data
                     .chunks_mut(PAGE)
-                    .zip(&previous.pages)
-                    .zip(&region.pages)
+                    .zip(previous.pages.iter())
+                    .zip(region.pages.iter())
                 {
                     if !SharedPage::ptr_eq(old, new) {
                         bytes.copy_from_slice(new);
