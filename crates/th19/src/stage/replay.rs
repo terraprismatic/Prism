@@ -399,12 +399,16 @@ fn capture_world(
         while link != 0 {
             let address = link.checked_sub(node_offset).ok_or("bad world link")?;
             let data = &mut scratch[..len];
-            if count == MAX_ENEMIES
+            // Priority 34 effects can outnumber enemies during chains.
+            // Keep a separate traversal bound and verify every link.
+            if count == 2048
                 || live.size(address) != Some(len)
                 || !memory.read(address, data)
                 || u32_at(data, node_offset) != address
                 || u32_at(data, node_offset + 8) != previous
             {
+                report(json!({"event":"world_list_error","list":name,"count":count,
+                    "expected":len,"registered":live.size(address)}));
                 return Err(name);
             }
             stage.insert(prior, address, Kind::Core(name), data)?;

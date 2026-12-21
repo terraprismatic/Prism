@@ -6,6 +6,11 @@ use std::collections::BTreeSet;
 use std::mem::MaybeUninit;
 
 const MAX_PENDING: usize = 64;
+// A correction can discard more than 64 objects before either branch
+// is adopted. Keep constructor images for both branches, bounded
+// independently of the offline speculative allocation count.
+const MAX_BIRTHS: usize = 1024;
+const MAX_RESERVED_BYTES: usize = 8 * 1024 * 1024;
 struct Birth {
     serial: u64,
     released: Option<u64>,
@@ -76,9 +81,11 @@ pub(super) fn quarantine(addresses: BTreeSet<usize>, live: &Allocations) -> Resu
             let len = live.size(addr).ok_or("lost rejected allocation")?;
             bytes = bytes.checked_add(len).ok_or("discarded byte overflow")?;
         }
-        // Keep the same memory budget as pressure mode even when the
+        // Bound total detached storage even when the
         // branch allocates many small world objects or effect arrays.
-        if bytes > MAX_PENDING * ENEMY_LEN {
+        if bytes > MAX_RESERVED_BYTES {
+            report(json!({"event":"discard_limit","bytes":bytes,"added":addresses.len(),
+                "held":t.discarded.len(),"reusable":t.rewindable.len()}));
             return Err("discarded allocation limit");
         }
         if !t.discarded.is_disjoint(&addresses) {
@@ -88,7 +95,7 @@ pub(super) fn quarantine(addresses: BTreeSet<usize>, live: &Allocations) -> Resu
             if let Some(index) = t
                 .entries
                 .iter()
-                .position(|b| b.ptr.addr() == addr && Some(b.serial) == live.born(addr))
+                .rposition(|b| b.ptr.addr() == addr && Some(b.serial) == live.born(addr))
             {
                 let b = t.entries.remove(index).unwrap();
                 if live.size(addr) != Some(b.bytes.len()) || live.is_array(addr) != b.array {
@@ -109,7 +116,7 @@ pub(super) fn discarded(address: usize) -> bool {
 
 impl Tape {
     fn remember(&mut self, birth: Birth) {
-        if self.entries.len() >= MAX_PENDING {
+        if self.entries.len() >= MAX_BIRTHS {
             self.entries.pop_front();
         }
         self.entries.push_back(birth);
@@ -448,6 +455,7 @@ pub(super) fn transition(
             || !TAPE.with_borrow(|t| {
                 t.entries
                     .iter()
+                    .rev()
                     .any(|b| b.serial == serial && b.ptr.addr() == address)
             })
         {
@@ -629,6 +637,33 @@ mod tests {
         live.remove(slots[3].as_mut_ptr());
         assert!(!transient_pairs(0, &live, &[3, 4]));
     }
+    #[test]
+    fn a_dense_correction_can_reuse_more_than_64_discarded_slots() {
+        let mut live = Allocations::default();
+        let mut objects = vec![[0u8; 0x6ec]; 128];
+        let mut slots = BTreeSet::new();
+        for object in &mut objects {
+            let ptr = object.as_mut_ptr();
+            slots.insert(ptr.addr());
+            // SAFETY: The backing vector stays allocated and never resizes.
+            unsafe {
+                live.register(ptr, object.len());
+                record(ptr, object.len(), live.sequence(), false);
+            }
+        }
+        quarantine(slots.clone(), &live).unwrap();
+        start_fresh(live.sequence(), true).unwrap();
+        let registry = Mutex::new(live);
+        begin(&[]).unwrap();
+        for _ in &objects {
+            let ptr = take(0x6ec, &registry, false).unwrap();
+            assert!(slots.remove(&ptr.addr()));
+        }
+        finish().unwrap();
+        finish_fresh(registry.lock().unwrap().sequence()).unwrap();
+        assert_eq!(storage_stats(), (objects.len(), 0));
+    }
+
     #[test]
     fn detached_slots_rewind_only_in_later_corrections_and_keep_allocator_kind() {
         let mut bytes = vec![0x5a; 0x108];
