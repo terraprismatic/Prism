@@ -11,11 +11,22 @@ struct Retirements {
     speculative: BTreeSet<usize>,
     // A free is a notification from the game, not an instruction to replay.
     observed: BTreeSet<usize>,
+    held_bytes: usize,
     held: BTreeMap<usize, (u64, usize)>,
     replaying: bool,
 }
 
 thread_local! {static STATE: RefCell<Retirements> = RefCell::default();}
+
+// This includes every deferred stage allocation, not just enemy actors.
+// A laser clear can retire hundreds of small segments in one tick.
+fn check_budget(count: usize, bytes: usize) -> Result<()> {
+    if count > 8192 || bytes > 32 * 1024 * 1024 {
+        report(json!({"event":"retention_limit","objects":count,"bytes":bytes}));
+        return Err("rollback storage retention limit");
+    }
+    Ok(())
+}
 
 impl Retirements {
     fn watch(&mut self, stage: &Stage, live: &Allocations) -> Result<()> {
@@ -61,9 +72,9 @@ impl Retirements {
             return Err("stale enemy release");
         }
         if !self.replaying {
-            if self.held.len() >= 2 * MAX_ENEMIES {
-                return Err("enemy retention limit");
-            }
+            let bytes = self.held_bytes.saturating_add(len);
+            check_budget(self.held.len() + 1, bytes)?;
+            self.held_bytes = bytes;
             self.held.insert(address, (serial, len));
         }
         self.observed.insert(address);
@@ -190,7 +201,8 @@ pub(crate) fn collect(
             }
         }
         for &(Release::Array(addr) | Release::Object(addr)) in &addresses {
-            s.held.remove(&addr);
+            let (_, len) = s.held.remove(&addr).ok_or("missing retained allocation")?;
+            s.held_bytes -= len;
             live.remove(addr as *mut u8);
         }
         if history.is_none() {
@@ -261,6 +273,8 @@ pub(super) fn adopt(
                 held.insert(addr, (serial, len));
             }
         }
+        let bytes = held.values().fold(0usize, |n, &(_, len)| n.saturating_add(len));
+        check_budget(held.len(), bytes)?;
         let mut discarded = BTreeSet::new();
         for (&addr, r) in &last.regions {
             if start.regions.contains_key(&addr) {
@@ -280,6 +294,7 @@ pub(super) fn adopt(
         let count = discarded.len();
         s.watch(now, live)?;
         spawns::quarantine(discarded, live)?;
+        s.held_bytes = bytes;
         s.held = held;
         s.replaying = false;
         Ok(count)
@@ -681,6 +696,31 @@ mod tests {
             collect(&mut live, None),
             Ok(vec![Release::Object(ptr.addr())])
         );
+    }
+
+    #[test]
+    fn dense_segment_clear_retains_every_slot_until_history_expires() {
+        let mut live = Allocations::default();
+        let mut buffers = vec![[0u8; 0x3c]; 600];
+        let mut before = stage();
+        for data in &mut buffers {
+            let ptr = data.as_mut_ptr();
+            // SAFETY: The backing vector remains allocated through collection.
+            unsafe { live.register(ptr, data.len()) };
+            before.insert(None, ptr.addr(), Kind::Core("laser_segment"), data).unwrap();
+        }
+        capture(None, &before, &live).unwrap();
+        for data in &buffers {
+            assert!(defer(data.as_ptr().addr(), &live).unwrap());
+        }
+        let after = stage();
+        capture(Some(&before), &after, &live).unwrap();
+        let history = VecDeque::from([before, after]);
+        assert!(collect(&mut live, Some(&history)).unwrap().is_empty());
+        assert_eq!(collect(&mut live, None).unwrap().len(), buffers.len());
+        STATE.with_borrow(|s| assert_eq!(s.held_bytes, 0));
+        assert!(check_budget(1, 33 * 1024 * 1024).is_err());
+        assert!(check_budget(8193, 8193).is_err());
     }
 
     #[test]

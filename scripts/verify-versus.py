@@ -186,13 +186,22 @@ def verify_round(host, guest, score):
             raise ValueError("Incomplete input drain")
     differences = 0
     for i in range(matched):
-        if left[i] != right[i] and not differences:
+        # Compact logs add combat to every world in the final batch.
+        # Peers can batch different numbers of updates. The digest covers
+        # combat even when that optional summary is absent.
+        different = left[i] != right[i]
+        if (different and complete and one["event"] == "confirmed_knockout"
+                and i + 1 < matched and left[i].get("hash")
+                and right[i].get("hash") and ("combat" in left[i]) != ("combat" in right[i])):
+            different = ({k: v for k, v in left[i].items() if k != "combat"} !=
+                         {k: v for k, v in right[i].items() if k != "combat"})
+        if different and not differences:
             fields = sorted(left[i].keys() | right[i].keys())
             diff = [f"{key}   host {left[i].get(key)}   guest {right[i].get(key)}"
                     for key in fields if left[i].get(key) != right[i].get(key)]
             print(f"Desync at update {i+1} (frame {left[i]['frame']})\n"
                              + "\n".join(diff))
-        differences += left[i] != right[i]
+        differences += different
         if left[i]["frame"] != right[i]["frame"] or left[i]["frame"] != a["frame"] + i + 1:
             raise ValueError(f"Missing world at update {i+1}")
         j = i - a["delay"]
