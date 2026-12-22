@@ -138,6 +138,37 @@ late corrections. Preserve the seed, picks, rules and starting frame when
 reproducing a failure. The trial starts at native frame 90 and older
 offline tapes at 420. A CPU roster survey identifies layouts only.
 
+For an archived match, use each round's `network_start.seed` and the
+confirmed `worlds[].inputs` in frame order. These pairs already include
+delay. Feed them at zero additional delay, keep the victory masks and
+stop at the last shared confirmation. Reusing `submitted` with different
+delay, generating fresh round seeds or switching to bots can produce a
+different match even when both rerun peers agree.
+
+Run `python scripts/compare-recording.py SOURCE.zip RERUN.zip` to compare
+the host's recorded inputs and hashes against a rerun. Use `--role guest`
+for guest logs. Use the shorter recording when the original crashed
+between confirmations. The script reports extra neutral updates that
+drain the network queue separately from the recorded prefix.
+
+## Laser and scope collisions
+
+For trial matches, [scope.rs](../crates/th19/src/native/lab/scope.rs)
+observes the edges TH19 sends to the segment test at `0xd203a`. The
+polygon may alternate two radii, and a hit may end the loop early.
+Reuse a complete list only for bit-identical geometry and FP control
+settings. Each new segment still goes through TH19's intersection test.
+The cache contains no object pointers or collision answers and can be
+discarded at any point, including across a rewind.
+
+For a local audit, build the i686 adapter with `--features scope-audit`
+in place of `offline-lab` and use it as `th19_prism.dll` in a separate
+test directory. Set `PRISM_FULL_LOG=1` for the launcher. The audit
+compares synthetic cases against the unmodified routine at startup and
+rechecks every cache hit during play. `scope_verified` logs powers of two,
+so the final count is a lower bound. `scope_mismatch` stops the test.
+The extra native calls make this build unsuitable for timing gameplay.
+
 For stutter, compare `--pacing` intervals after 4+ frame rewinds against
 intervals without rewinds. A 60 Hz update has about 16.67 ms. The measured
 interval belongs to the preceding poll and includes waiting. It cannot

@@ -20,6 +20,7 @@ const STANDALONE: [u8; 28] = [
 pub(super) static MODE: OnceLock<crate::stage::replay::Mode> = OnceLock::new();
 mod playback;
 mod roster;
+mod scope;
 mod selection;
 pub(super) static CPU: AtomicBool = AtomicBool::new(false);
 static AUTO_MENU: AtomicBool = AtomicBool::new(false);
@@ -433,6 +434,7 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         (layout::FREE, prism_free as *const ()),
     ];
     if config.bridge.is_some() {
+        scope::register(&mut sites);
         sites.push((hud::TEXT_PASS, hud::draw as *const ()));
         sites.push((TRIAL_CHARACTER, trial_character as *const ()));
         sites.push((TRIAL_GUEST_CHARACTER, trial_guest_character as *const ()));
@@ -673,6 +675,8 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         return false;
     }
     TRACKED.get_or_init(|| Mutex::new(Allocations::default()));
+    #[cfg(feature = "scope-audit")]
+    let scope_test = config.bridge.map(|_| scope::audit::reference());
     // Only change the destination of these existing game calls during
     // single-threaded startup. The original ABI and instruction size stay fixed.
     // Never let the loader unload a partially installed module.
@@ -722,6 +726,10 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         None
     };
     report(json!({"event":"offline_lab_loaded","pid":std::process::id(),"port":port}));
+    #[cfg(feature = "scope-audit")]
+    if let Some(test) = scope_test {
+        test.run();
+    }
     if config.bridge.is_some() {
         report(
             json!({"event":"trial_roster","unlocked":true,"playable":crate::bridge::Pick::CHARACTERS}),
