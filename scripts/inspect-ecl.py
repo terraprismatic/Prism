@@ -2,7 +2,7 @@
 import argparse
 import re
 import struct
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 
@@ -25,10 +25,10 @@ def routines(path):
         while pos < end:
             if end - pos < 16:
                 raise ValueError(f"truncated instruction at {pos:#x}")
-            time, opcode, length = struct.unpack_from("<iHH", data, pos)
+            time, opcode, length, mask = struct.unpack_from("<iHHH", data, pos)
             if length < 16 or pos + length > end:
                 raise ValueError(f"invalid length at {pos:#x}")
-            ops.append((time, opcode, data[pos+16:pos+length]))
+            ops.append((time, opcode, data[pos+16:pos+length], mask))
             pos += length
         yield name.decode("ascii"), ops
 
@@ -44,14 +44,44 @@ def references(payload, known):
                 yield field.rstrip(b"\0").decode("ascii")
 
 
+def audit(files, pattern):
+    """Count static instruction sites, including direct reads of the wave gate."""
+    counts = Counter()
+    owners = defaultdict(set)
+    wave_reads = 0
+    for filename, subs in files.items():
+        for name, ops in subs:
+            if not pattern.search(f"{filename}:{name}"):
+                continue
+            for _, op, raw, mask in ops:
+                counts[op] += 1
+                owners[op].add(filename)
+                # pushi can also push a literal with the same value.
+                if op == 42 and mask & 1 and raw == struct.pack("<i", -9889):
+                    wave_reads += 1
+    print(f"{sum(counts.values())} instructions, {len(counts)} distinct opcodes, "
+          f"{wave_reads} direct -9889 reads via pushi")
+    for opcode, description in [
+        (15, "async"), (16, "async with ID"), (550, "named callback"),
+        (700, "laser setup"), (1037, "opposing attack controller"),
+        (1039, "wave membership"), (1041, "enemy flag 29"),
+        (1042, "enemy flag 23"), (1043, "patch card key"),
+    ]:
+        print(f"{opcode:4} {description:28} {counts[opcode]:4} sites in {len(owners[opcode])} files")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--match", default=".", help="regex for filename:subroutine")
     parser.add_argument("--ops", action="store_true", help="show opcode counts")
+    parser.add_argument("--opcode", type=int, help="only show routines using this opcode")
+    parser.add_argument("--audit", action="store_true", help="summarize static rollback-related sites")
     parser.add_argument("--dump", action="store_true", help="show time, opcode and raw operand bytes")
     parser.add_argument("--cards", action="store_true", help="only show scripts with opcode 1043 card keys")
     args = parser.parse_args()
+    if args.audit and (args.opcode is not None or args.ops or args.dump or args.cards):
+        parser.error("--audit only takes the optional --match filter")
     pattern = re.compile(args.match, re.I)
     files = {}
     for path in sorted(args.directory.glob("*.ecl")):
@@ -65,21 +95,26 @@ def main():
         parser.error("no ECL files found")
     known = {name.encode("ascii") for subs in files.values() for name, _ in subs}
     print(f"{len(files)} files, {sum(map(len, files.values()))} subroutines")
+    if args.audit:
+        audit(files, pattern)
+        return
     for filename, subs in files.items():
         for name, ops in subs:
             label = f"{filename}:{name}"
             if pattern.search(label):
-                cards = sorted({key.decode("ascii") for _, op, raw in ops if op == 1043
+                if args.opcode is not None and not any(op == args.opcode for _, op, _, _ in ops):
+                    continue
+                cards = sorted({key.decode("ascii") for _, op, raw, _ in ops if op == 1043
                                 and re.fullmatch(rb"[A-Z0-9_]+", key := raw[4:].rstrip(b"\0"))})
                 if args.cards and not cards:
                     continue
-                refs = sorted({(op, ref) for _, op, raw in ops for ref in references(raw, known)})
+                refs = sorted({(op, ref) for _, op, raw, _ in ops for ref in references(raw, known)})
                 print(label, *(f"1043[{card}]" for card in cards), *(f"{op}->{ref}" for op, ref in refs))
                 if args.ops:
-                    print(" ", dict(sorted(Counter(op for _, op, _ in ops).items())))
+                    print(" ", dict(sorted(Counter(op for _, op, _, _ in ops).items())))
                 if args.dump:
-                    for time, opcode, payload in ops:
-                        print(f"  {time:6} {opcode:5}  {payload.hex(' ')}")
+                    for time, opcode, payload, mask in ops:
+                        print(f"  {time:6} {opcode:5} mask={mask:04x}  {payload.hex(' ')}")
 
 
 if __name__ == "__main__":

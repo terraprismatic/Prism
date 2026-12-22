@@ -340,10 +340,20 @@ fn pack_log(
             for w in worlds {
                 writeln!(replay, "{}", w["inputs"])?;
                 if !full {
+                    // Keep the original replay hash comparable to pre-v10 recordings.
+                    // Live peers always compare the entire world, including ECL.
+                    let ecl = w.as_object_mut().and_then(|obj| obj.remove("ecl"));
                     let digest = Sha256::digest(serde_json::to_vec(w)?);
                     let mut compact = json!({"frame":w["frame"],"inputs":w["inputs"],"hash":hex::encode(&digest[..16]),
                         "players": [ &w["players"][0].as_array().ok_or("missing P1")?[..4],
                                     &w["players"][1].as_array().ok_or("missing P2")?[..4]]});
+                    if let Some(ecl) = ecl {
+                        compact["ecl"] = ecl
+                            .as_str()
+                            .and_then(|s| s.get(..32))
+                            .ok_or("invalid enemy script digest")?
+                            .into();
+                    }
                     if event == "confirmed_knockout" {
                         compact["combat"] = w["combat"].take();
                     }

@@ -209,8 +209,8 @@ fn detail(base: usize, side: usize) -> Option<Value> {
             read(addr + 0x6858)?,
             read(addr + 0x1278)?,
             read(addr + 0x127c)?,
-            read(addr + 0x516c)?,
-            read(addr + 0x5170)?,
+            read(addr + 0x639c)?,
+            read(addr + 0x63a0)?,
         ]);
         node = read(node + 4)? as usize;
     }

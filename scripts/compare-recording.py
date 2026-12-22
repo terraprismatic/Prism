@@ -12,8 +12,17 @@ def digest(world):
     if "hash" in world:
         return world["hash"]
     # Same sorted integer/string JSON as serde_json::Value in the launcher.
-    data = json.dumps(world, sort_keys=True, separators=(",", ":")).encode()
+    original = {k: v for k, v in world.items() if k != "ecl"}
+    data = json.dumps(original, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(data).hexdigest()[:32]
+
+
+def check_world(expected, got, label):
+    if digest(expected) != digest(got):
+        raise ValueError(f"{label} world differs")
+    width = 32 if "hash" in expected or "hash" in got else 64
+    if "ecl" in expected and expected["ecl"][:width] != got.get("ecl", "")[:width]:
+        raise ValueError(f"{label} enemy script state differs or is missing")
 
 
 def read(path, role):
@@ -43,9 +52,12 @@ def compare(source, replay, role):
         if number > len(rerun):
             raise ValueError(f"Missing round {number}")
         other, actual, masks = rerun[number - 1]
-        for key in ("picks", "rules", "seed", "equipped_cards", "score", "initial"):
+        for key in ("picks", "rules", "seed", "equipped_cards", "score"):
             if start.get(key) != other.get(key):
                 raise ValueError(f"Round {number} differs at setup in {key}")
+        check_world(start.get("initial", {}), other.get("initial", {}), f"Round {number} initial")
+        if "ecl" not in frames[0]:
+            print(f"Round {number}   legacy source lacks the separate enemy script check")
         for index, expected in enumerate(frames):
             label = f"Round {number} update {expected['frame']}"
             if index >= len(actual):
@@ -54,8 +66,7 @@ def compare(source, replay, role):
             if expected["inputs"] != got["inputs"]:
                 raise ValueError(f"{label} inputs {expected['inputs']} vs {got['inputs']}"
                                  f" (delays {start['delay']} vs {other['delay']})")
-            if digest(expected) != digest(got):
-                raise ValueError(f"{label} world differs despite identical inputs")
+            check_world(expected, got, label)
         if victory != masks:
             raise ValueError(f"Round {number} victory inputs differ")
         extra = actual[len(frames):]

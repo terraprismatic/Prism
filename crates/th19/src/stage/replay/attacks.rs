@@ -535,6 +535,33 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "set PRISM_TH19 to a stock standalone v1.10c directory"]
+    fn ecl_1037_factories_match_the_native_roster() {
+        let folder = std::path::PathBuf::from(std::env::var_os("PRISM_TH19").unwrap());
+        let image = std::fs::read(folder.join("th19.exe")).unwrap();
+        crate::layout::verify_image(&image).unwrap();
+        // Standalone v1.10c only. Image base 0x400000, RVA minus file
+        // offset is 0x1a00 for .rdata and 0xc00 for .text.
+        for (i, &(controller, child, size)) in PRIMARY_ATTACKS.iter().enumerate() {
+            // 0x1051c2 -> 0xf090 -> opposing controller's virtual slot +0x28.
+            let factory = u32_at(&image, controller + 0x28 - 0x1a00) - 0x400000;
+            let start = factory - 0xc00;
+            let code = &image[start..start + 128];
+            // push alignment, push size, call allocator, install child vtable.
+            let at = code.windows(3).position(|w| w == [0x6a, 4, 0x68]).unwrap() + 2;
+            assert_eq!(u32_at(code, at + 1), size, "pl{i:02} allocation");
+            assert_eq!(code[at + 15], 0xe8);
+            let rel = u32_at(code, at + 16) as i32;
+            assert_eq!(
+                (factory + at + 20).wrapping_add_signed(rel as isize),
+                0xd6b50
+            );
+            assert!(matches!(&code[at + 45..at + 47], [0xc7, 6 | 7]));
+            assert_eq!(u32_at(code, at + 47), child + 0x400000, "pl{i:02} class");
+        }
+    }
+
+    #[test]
     fn every_controller_requires_its_own_attack_layout() {
         assert_eq!(CONTROLLER_LAYOUTS.len(), PRIMARY_ATTACKS.len());
         for (i, &(owner, child, len)) in PRIMARY_ATTACKS.iter().enumerate() {

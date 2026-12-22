@@ -16,6 +16,7 @@ pub(super) struct World {
     players: [[i32; 8]; 2],
     enemies: [usize; 2],
     actors: [String; 2],
+    ecl: String,
     bullets: [usize; 2],
     shots: [String; 2],
     attacks: [usize; 2],
@@ -60,7 +61,24 @@ fn wave_table(stage: &Stage, base: usize) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn actor_hash(stage: &Stage, manager: usize, side: usize) -> Result<String> {
+// The VM's main context starts at enemy + 0x10 (RVA 0x11183).
+// The instruction dispatcher instead receives enemy + 0x1230 (0x1058b0).
+// Keep this digest separate so older recordings retain their actor hashes.
+fn script_fields(enemy: &Region, scripts: &mut Sha256) -> Result<()> {
+    // Primary clock and cursor, operands set by 1028..1033, then the
+    // two flag words including the bit counted by the -9889 wave gate.
+    let mut data = [0; 44];
+    if !enemy.read_at(0x10, &mut data[..12])
+        || !enemy.read_at(0x6340, &mut data[12..36])
+        || !enemy.read_at(0x639c, &mut data[36..])
+    {
+        return Err("missing enemy script state");
+    }
+    scripts.update(data);
+    Ok(())
+}
+
+fn actor_hash(stage: &Stage, manager: usize, side: usize, scripts: &mut Sha256) -> Result<String> {
     let mut hash = Sha256::new();
     // Offline CPU tapes omit parallel contexts. Keep their references
     // comparable to offline replay, and check cursors on both trial seats.
@@ -70,20 +88,24 @@ fn actor_hash(stage: &Stage, manager: usize, side: usize) -> Result<String> {
     for _ in 0..stage.enemies[side] {
         let actor = node.checked_sub(ENEMY_NODE).ok_or("missing enemy node")?;
         let generation = get(stage, actor + 0x6858)?;
-        if stage.regions.get(&actor).map(|r| r.kind) != Some(Kind::Enemy(side, generation)) {
+        let enemy = stage.regions.get(&actor).ok_or("missing enemy")?;
+        if enemy.kind != Kind::Enemy(side, generation) {
             return Err("enemy identity changed during world check");
         }
-        // Native position and motion operands (0xf9e5d, 0xfd83c), ECL
-        // flags, counters and the allocation-independent generation.
-        digest_fields(
-            &mut hash,
-            stage,
-            actor,
-            &[
-                0x6858, 0x1230, 0x1234, 0x1278, 0x127c, 0x1280, 0x516c, 0x5170, 0x5634, 0x5638,
-                0x6238,
-            ],
-        )?;
+        script_fields(enemy, scripts)?;
+        // Archived matches include these two legacy words at +0x516c
+        // and +0x5170. The actual flags are in script_fields above.
+        let mut record = [0; 44];
+        record[..4].copy_from_slice(&(generation as u32).to_le_bytes());
+        if !enemy.read_at(0x1230, &mut record[4..12])
+            || !enemy.read_at(0x1278, &mut record[12..24])
+            || !enemy.read_at(0x516c, &mut record[24..32])
+            || !enemy.read_at(0x5634, &mut record[32..40])
+            || !enemy.read_at(0x6238, &mut record[40..])
+        {
+            return Err("missing enemy state");
+        }
+        hash.update(record);
         if compare_scripts {
             ecl::cursors(stage, actor, |cursor| {
                 hash.update([1]);
@@ -413,6 +435,7 @@ impl World {
                 tag(&(self.bullets, &self.shots)),
                 tag(&(self.attacks, &self.attack_state)),
                 tag(&(self.lasers, &self.laser_state)),
+                tag(&self.ecl),
             ],
         }
     }
@@ -436,6 +459,7 @@ impl World {
         let mut attacks = [0; 2];
         let mut attack_state: [String; 2] = Default::default();
         let mut actors = [String::new(), String::new()];
+        let mut scripts = Sha256::new();
         let mut shots = [String::new(), String::new()];
         for side in 0..2 {
             let root = base + ROOT + side * STRIDE;
@@ -453,7 +477,11 @@ impl World {
             ];
             (lasers[side], laser_state[side]) = laser_hash(stage, base, root)?;
             (attacks[side], attack_state[side]) = attack_hash(stage, base, root)?;
-            actors[side] = actor_hash(stage, get(stage, root + 8)?, side)?;
+            let manager = get(stage, root + 8)?;
+            scripts.update((stage.enemies[side] as u32).to_le_bytes());
+            // Script reads -9887 and -9886 (RVAs 0xfe0db and 0xfe0ef).
+            digest_fields(&mut scripts, stage, manager, &[0x40, 0x44])?;
+            actors[side] = actor_hash(stage, manager, side, &mut scripts)?;
             shots[side] = shot_hash(stage, get(stage, root)?, side)?;
         }
         Ok(Self {
@@ -467,6 +495,7 @@ impl World {
             players,
             enemies: stage.enemies,
             actors,
+            ecl: format!("{:x}", scripts.finalize()),
             bullets: stage.bullets,
             shots,
             attacks,
@@ -678,6 +707,45 @@ mod tests {
     }
 
     #[test]
+    fn script_check_follows_the_native_enemy_base_without_changing_recording_hashes() {
+        let hashes = |offset, value| {
+            let mut stage = empty();
+            let actor = 0x20000;
+            stage.enemies[0] = 1;
+            let first = ((actor + ENEMY_NODE) as u32).to_le_bytes();
+            stage
+                .insert(None, 0x14b50, Kind::Manager(0, 35), &first)
+                .unwrap();
+            let mut enemy = vec![0; ENEMY_LEN];
+            for (i, at) in [
+                0x6858, 0x1230, 0x1234, 0x1278, 0x127c, 0x1280, 0x516c, 0x5170, 0x5634, 0x5638,
+                0x6238,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                put(&mut enemy, at, i + 1);
+            }
+            put(&mut enemy, offset, value);
+            stage
+                .insert(None, actor, Kind::Enemy(0, 1), &enemy)
+                .unwrap();
+            let mut scripts = Sha256::new();
+            let actors = actor_hash(&stage, 0x10000, 0, &mut scripts).unwrap();
+            (actors, scripts.finalize())
+        };
+        let baseline = hashes(0, 0);
+        let legacy: Vec<_> = (1u32..=11).flat_map(u32::to_le_bytes).collect();
+        assert_eq!(baseline.0, format!("{:x}", Sha256::digest(legacy)));
+        for offset in [0x10, 0x14, 0x18, 0x6340, 0x6354, 0x639c, 0x63a0] {
+            let changed = hashes(offset, 1 << 28);
+            assert_eq!(baseline.0, changed.0);
+            assert_ne!(baseline.1, changed.1, "missed {offset:#x}");
+        }
+        assert_eq!(baseline, hashes(0xc, 0x12345678)); // active context pointer
+    }
+
+    #[test]
     fn enemies_follow_dispatch_order_independent_of_heap_addresses() {
         let actors = |addresses: [usize; 2], generations: [usize; 2], x: usize| {
             let mut stage = empty();
@@ -697,7 +765,7 @@ mod tests {
                     .insert(None, address, Kind::Enemy(0, generations[i]), &enemy)
                     .unwrap();
             }
-            actor_hash(&stage, 0x10000, 0).unwrap()
+            actor_hash(&stage, 0x10000, 0, &mut Sha256::new()).unwrap()
         };
         let original = actors([0x20000, 0x30000], [17, 18], 40);
         assert_eq!(original, actors([0x50000, 0x40000], [17, 18], 40));
@@ -820,7 +888,7 @@ mod tests {
                 }
                 hashes.push((
                     shot_hash(&stage, base, side).unwrap(),
-                    actor_hash(&stage, manager, side).unwrap(),
+                    actor_hash(&stage, manager, side, &mut Sha256::new()).unwrap(),
                 ));
             }
             assert_eq!(stage.bullets, [2000; 2]);

@@ -4,7 +4,7 @@ use crate::simulation::Timeline;
 use prism_rollback::MAX_PREDICTION;
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,7 +78,7 @@ pub struct WorldCheck {
     pub digest: Digest,
     pub inputs: [u32; 2],
     pub rng: [u32; 4],
-    pub tags: [u32; 9],
+    pub tags: [u32; 10],
 }
 
 impl WorldCheck {
@@ -91,7 +91,16 @@ impl WorldCheck {
             fields.push(format!("RNG {:?} vs {:?}", self.rng, peer.rng));
         }
         for (i, label) in [
-            "clock", "P1", "P2", "combat", "waves", "enemies", "bullets", "attacks", "lasers",
+            "clock",
+            "P1",
+            "P2",
+            "combat",
+            "waves",
+            "enemies",
+            "bullets",
+            "attacks",
+            "lasers",
+            "enemy scripts",
         ]
         .into_iter()
         .enumerate()

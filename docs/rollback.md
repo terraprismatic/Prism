@@ -77,7 +77,7 @@ directly in TH19.
 | Channel or manifest timeout | Compare both setup stages. A peer may still be opening WebRTC while the other waits for a manifest. A timeout alone says nothing about installation compatibility. |
 | `selection_mismatch`, `card_mismatch` or `invalid_card` | Compare final ready picks, loaded player IDs and actual equipped classes. An index can agree while the object differs. Card numbers in the HUD start at 1 and log IDs at 0. |
 | `attacks` alone, repeatedly recovering | Compare `trial_display` dimensions. Some attacks store scaled screen coordinates. Reproduce at equal and unequal resolutions and verify the native writes before excluding any field. Recovery alone cannot prove a cosmetic difference. |
-| `enemies` or `waves` after a clear | Compare the same seat across peers. Both seats share the wave sequence but can advance at different rates. Check the first different death, parallel script cursor, reward and subsequent spawn. See [ECL traces](ecl.md). |
+| `enemy scripts`, `enemies` or `waves` after a clear | Compare the same seat across peers. Both seats share the wave sequence but can advance at different rates. Check the primary clock and cursor, flags on survivors and the first differing death or reward. See [ECL traces](ecl.md). |
 | `unsupported_attack`, `unsupported_bomb`, `unsupported_laser` | Save the side, class RVA, allocation size and triggering move when available. Verify ownership, child allocations and destruction before accepting a new layout. |
 | `task_change` at priority 24, callback `0xba250` | A native screen shake entered the scheduler. Trace the call to `0xb9f00`. Bomb shakes can start well after the bomb object appears. Verify the arguments against [shake.rs](../crates/th19/src/stage/replay/shake.rs). |
 | Allocation error during a curved laser clear | Check all three arrays. A split can reduce the point count at `+0x8a8` without shrinking the buffers. Interval capacity at `+0x86c` determines their sizes. The temporary split mask lives only within the clear routine. |
@@ -150,6 +150,10 @@ the host's recorded inputs and hashes against a rerun. Use `--role guest`
 for guest logs. Use the shorter recording when the original crashed
 between confirmations. The script reports extra neutral updates that
 drain the network queue separately from the recorded prefix.
+Trial protocol 10 adds `worlds[].ecl`. Live comparisons include it in
+the full digest. Compact logs keep it separate so a pre-v10 source can
+still be compared on the original fields. A new source requires the
+script check on the rerun too.
 
 ## Laser and scope collisions
 

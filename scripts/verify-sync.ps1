@@ -109,10 +109,13 @@ $lasers = $a.Start.initial.PSObject.Properties.Name -contains 'laser_state'
 $fields = @('frame','inputs','rng','table','wave','players','combat','enemies','actors','bullets','shots')
 if ($a.Start.initial.PSObject.Properties.Name -contains 'native_frame') { $fields += 'native_frame' }
 $attacks = $a.Start.initial.PSObject.Properties.Name -contains 'attack_state'
+$ecl = $a.Start.initial.PSObject.Properties.Name -contains 'ecl'
+if ($ecl) { $fields += 'ecl' }
 if ($attacks) { $fields += @('attacks','attack_state') }
 if ($lasers) { $fields += @('lasers','laser_state') }
 foreach ($run in $runs) {
-    if (($run.Start.initial.PSObject.Properties.Name -contains 'attack_state') -ne $attacks -or
+    if (($run.Start.initial.PSObject.Properties.Name -contains 'ecl') -ne $ecl -or
+        ($run.Start.initial.PSObject.Properties.Name -contains 'attack_state') -ne $attacks -or
         ($run.Start.initial.PSObject.Properties.Name -contains 'laser_state') -ne $lasers) {
         throw 'Different native state formats'
     }
@@ -125,6 +128,7 @@ for ($i=0; $i -le $through; $i++) {
         $state.combat.state.Count -ne 2 -or $state.enemies.Count -ne 2 -or $state.bullets.Count -ne 2 -or
         $state.actors.Count -ne 2 -or $state.shots.Count -ne 2) { throw "Incomplete native state at frame $frame" }
     $hashes = @($state.table) + $state.actors + $state.shots
+    if ($ecl) { $hashes += $state.ecl }
     if ($attacks) {
         if ($state.attacks.Count -ne 2 -or $state.attack_state.Count -ne 2) { throw "Incomplete attacks at frame $frame" }
         $hashes += $state.attack_state
