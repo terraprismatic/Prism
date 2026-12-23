@@ -27,8 +27,11 @@ const PAGE: usize = 4096;
 const ROOT: usize = 0x1d1a60;
 const STRIDE: usize = 0x3c;
 const ENEMY_NODE: usize = 0x152c;
+const ENEMY_IDS: usize = 0x1d1a44;
 pub(crate) const ENEMY_LEN: usize = 0x68e4;
-const MAX_ENEMIES: usize = 256;
+// Scripted projectiles also occupy enemy nodes. Keep attack and laser
+// layout bounds independent from the per-seat enemy traversal budget.
+const MAX_ENEMIES: usize = 1024;
 const MAX_REWIND: usize = 8;
 
 // Offset in a side's root table, task priority, callback RVA, allocation
@@ -369,14 +372,17 @@ fn capture_enemies(
     while node != 0 {
         let enemy = node.checked_sub(ENEMY_NODE).ok_or("invalid enemy node")?;
         let data = &mut buffer[..ENEMY_LEN];
-        if stage.enemies[side] >= MAX_ENEMIES
-            || !memory.read(enemy, data)
-            || u32_at(data, ENEMY_NODE) != enemy
-            || u32_at(data, ENEMY_NODE + 8) != previous
-            || u32_at(data, 0x68dc) != side
-            || u32_at(data, 0x68e0) != root
-        {
-            return Err("inconsistent enemy list");
+        if stage.enemies[side] >= MAX_ENEMIES {
+            return Err("enemy count exceeded per-side rollback limit");
+        }
+        if !memory.read(enemy, data) {
+            return Err("unreadable enemy allocation");
+        }
+        if u32_at(data, ENEMY_NODE) != enemy || u32_at(data, ENEMY_NODE + 8) != previous {
+            return Err("inconsistent enemy list links");
+        }
+        if u32_at(data, 0x68dc) != side || u32_at(data, 0x68e0) != root {
+            return Err("inconsistent enemy side or owner");
         }
         let generation = u32_at(data, 0x6858);
         stage.insert(prior, enemy, Kind::Enemy(side, generation), data)?;
@@ -423,10 +429,10 @@ fn capture_stage(
         }
     }
     let mut ids = [0; 8];
-    if !memory.read(base + 0x1d1a44, &mut ids) {
+    if !memory.read(base + ENEMY_IDS, &mut ids) {
         return Err("unreadable enemy IDs");
     }
-    stage.insert(prior, base + 0x1d1a44, Kind::Core("enemy_ids"), &ids)?;
+    stage.insert(prior, base + ENEMY_IDS, Kind::Core("enemy_ids"), &ids)?;
     let mut roots = [0; 2 * STRIDE];
     if !memory.read(base + ROOT, &mut roots) {
         return Err("unreadable side roots");

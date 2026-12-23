@@ -8,14 +8,14 @@ const POOL: usize = 0x754;
 const FREE: usize = 0x64c076c;
 const COUNT: usize = 65536;
 const BLOCK: usize = 256;
-const MAX_BLOCKS: usize = 32;
+const MAX_BLOCKS: usize = 80;
 // Leave room for prediction to consume free slots while retaining the
 // full 128-node validation horizon at the end of the branch.
 const VALIDATE_FREE: usize = 128;
 const RESERVE: usize = VALIDATE_FREE + 96;
 // Thousands of slots can be live at once, including attack effects that
 // aren't counted as projectiles. Reserve before any predicted allocation.
-const SESSION_FREE: usize = RESERVE + 24 * BLOCK;
+const SESSION_FREE: usize = RESERVE + 64 * BLOCK;
 const ACTIVE: [usize; 4] = [0x714, 0x71c, 0x734, 0x73c];
 
 fn block_address(manager: usize, index: usize) -> usize {
@@ -60,6 +60,10 @@ fn written(dirty: &[bool], offset: usize, len: usize) -> bool {
     dirty[offset / PAGE] || dirty[(offset + len - 1) / PAGE]
 }
 
+fn block_written(dirty: &[bool], offset: usize) -> bool {
+    dirty[offset / PAGE..=(offset + BLOCK * STRIDE - 1) / PAGE].contains(&true)
+}
+
 // Follow the live lists anywhere in the pool. Capture whole aligned groups of
 // slots, including inactive neighbors that can be allocated during prediction.
 // Keep prior groups until a new window starts. If the set grows, same_roots
@@ -92,6 +96,16 @@ pub(super) fn capture(
                 return Err("animation block changed");
             }
             stage.check_region(address, len)?;
+            // Most of the session reserve stays untouched. Reuse its page
+            // lists without iterating over every saved page on every tick.
+            if dirty
+                .as_ref()
+                .is_some_and(|d| !block_written(d, address - manager))
+            {
+                stage.bytes += len;
+                stage.regions.insert(address, old.clone());
+                return Ok(());
+            }
             let reader = live.reader(manager, LEN)?;
             let mut region = old.clone();
             for (i, page) in old.pages.iter().enumerate() {
@@ -605,6 +619,10 @@ mod tests {
             let i = boundary / PAGE;
             dirty[i] = true;
             assert_eq!(
+                block_written(&dirty, boundary - BLOCK * STRIDE),
+                !boundary.is_multiple_of(PAGE)
+            );
+            assert_eq!(
                 written(&dirty, boundary - tail, tail),
                 !boundary.is_multiple_of(PAGE)
             );
@@ -956,7 +974,7 @@ mod tests {
         }
     }
     #[test]
-    fn session_survives_respawn_beyond_eight_spare_groups() {
+    fn session_survives_respawn_beyond_the_old_24_spare_groups() {
         // Model the free list moving beyond the old session reserve.
         struct Contiguous(usize);
         const MANAGER: usize = 0x10000;
@@ -1003,7 +1021,7 @@ mod tests {
         capture(
             &mut next,
             Some(&first),
-            &Contiguous(9 * BLOCK),
+            &Contiguous(32 * BLOCK),
             MANAGER,
             &live,
             &mut scratch,

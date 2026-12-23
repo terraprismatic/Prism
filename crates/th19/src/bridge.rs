@@ -4,7 +4,7 @@ use crate::simulation::Timeline;
 use prism_rollback::MAX_PREDICTION;
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -122,7 +122,7 @@ pub enum Request {
     Selected([Pick; 2]),
     Victory(u8, u8),
     Seed([u32; 4]),
-    Ready(Digest),
+    Ready(WorldCheck),
     Frame {
         frame: usize,
         input: u8,

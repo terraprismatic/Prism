@@ -51,6 +51,53 @@ fn check_clock(previous: u32, current: u32, logical: u32, recording: bool) -> Re
 }
 
 static START: std::sync::OnceLock<[u32; 4]> = std::sync::OnceLock::new();
+
+// Only the developer adapter can substitute an archived trial for both bots.
+#[cfg(feature = "trial-replay")]
+#[derive(serde::Deserialize)]
+struct Recording {
+    seed: [u32; 4],
+    inputs: Vec<[u8; 2]>,
+    victory: Vec<u8>,
+}
+
+#[cfg(feature = "trial-replay")]
+fn archived_round(settings: Settings, round: u8) -> Option<&'static Recording> {
+    if settings.human || settings.bridge.is_none() || settings.delay != Some(0) {
+        return None;
+    }
+    static DATA: std::sync::OnceLock<Vec<Recording>> = std::sync::OnceLock::new();
+    let data = DATA.get_or_init(|| {
+        let Some(path) = std::env::var_os("PRISM_TRIAL_REPLAY") else {
+            return vec![];
+        };
+        let rounds: Vec<Recording> = std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_else(|| end(Err("invalid local trial recording")));
+        if !(1..=3).contains(&rounds.len())
+            || rounds.iter().any(|r| {
+                !valid_seed(r.seed)
+                    || r.inputs.len() > ROUND_LIMIT + 18
+                    || r.victory.iter().any(|v| v & !crate::bridge::MOVEMENT != 0)
+            })
+        {
+            end(Err("invalid local trial rounds"));
+        }
+        rounds
+    });
+    data.get(usize::from(round - 1))
+}
+
+#[cfg(feature = "trial-replay")]
+fn recorded_seed(base: usize, settings: Settings, round: u8) {
+    if let Some(tape) = archived_round(settings, round) {
+        for (rva, value) in layout::RNG_WORDS.into_iter().zip(tape.seed) {
+            // SAFETY: Same verified RNG globals used for guest initialization.
+            unsafe { ((base + rva) as *mut u32).write_volatile(value) };
+        }
+    }
+}
 static SELECTED: std::sync::OnceLock<[Pick; 2]> = std::sync::OnceLock::new();
 
 static LISTENER: Mutex<Option<TcpListener>> = Mutex::new(None);
@@ -332,6 +379,8 @@ pub(crate) fn prepare(base: usize, settings: Settings) {
         rules.lives = [2; 2];
         write_rules(base, rules);
     }
+    #[cfg(feature = "trial-replay")]
+    recorded_seed(base, settings, 1);
     let Some(before) = Round::rng(memory, base) else {
         end(Err("missing initial RNG"))
     };
@@ -420,6 +469,10 @@ pub(crate) fn victory(base: usize, settings: Settings) -> [u32; 2] {
     } else {
         128
     };
+    #[cfg(feature = "trial-replay")]
+    let input = archived_round(settings, score.round() - 1)
+        .and_then(|t| t.victory.get(tick as usize).copied())
+        .unwrap_or(input);
     let transfer = || -> Result<u8> {
         let mut lock = WIRE.lock().map_err(|_| "lost launcher socket")?;
         let wire = lock.as_mut().ok_or("missing victory connection")?;
@@ -493,9 +546,9 @@ struct Connected {
 }
 
 impl Connected {
-    fn start(mut wire: Wire, digest: [u8; 32]) -> Result<Self> {
-        wire.send(&Request::Ready(digest))?;
-        if wire.receive::<[u8; 32]>()? != digest {
+    fn start(mut wire: Wire, check: crate::bridge::WorldCheck) -> Result<Self> {
+        wire.send(&Request::Ready(check))?;
+        if wire.receive::<[u8; 32]>()? != check.digest {
             return Err("launcher rejected initial world");
         }
         Ok(Self {
@@ -644,6 +697,8 @@ impl Run {
         if self.next_seed.is_some() {
             return Err("duplicate round seed");
         }
+        #[cfg(feature = "trial-replay")]
+        recorded_seed(base, settings, self.score.round());
         let before = Round::rng(memory, base).ok_or("missing next round RNG")?;
         let mut lock = WIRE.lock().map_err(|_| "lost launcher socket")?;
         let wire = lock.as_mut().ok_or("missing next round bridge")?;
@@ -661,9 +716,26 @@ impl Run {
         if Round::rng(memory, base) != Some(seed) {
             return Err("next round seed write failed");
         }
+        // The peers may confirm the same KO after different numbers of
+        // speculative ticks. Do not carry those ticks' enemy allocations
+        // into the next stage. The old managers are gone at RVA 0x132f94.
+        let ids = self
+            .knockout_ids
+            .take()
+            .ok_or("missing confirmed enemy IDs")?;
+        let prior_ids = [0, 4].map(|n| word(memory, base + ENEMY_IDS + n));
+        for (i, value) in ids.into_iter().enumerate() {
+            // SAFETY: Local confirmed snapshot of these two aligned globals.
+            // No surviving stage objects exist between teardown and creation.
+            unsafe { ((base + ENEMY_IDS + i * 4) as *mut u32).write_volatile(value) };
+        }
+        if [0, 4].map(|n| word(memory, base + ENEMY_IDS + n)) != ids.map(Some) {
+            return Err("next round enemy ID restore failed");
+        }
         self.next_seed = Some(seed);
         report(
-            json!({"event":"round_seed","round":self.score.round(),"before":before,"seed":seed}),
+            json!({"event":"round_seed","round":self.score.round(),"before":before,"seed":seed,
+                "prior_enemy_ids":prior_ids,"enemy_ids":ids}),
         );
         Ok(())
     }
@@ -692,6 +764,12 @@ impl Run {
         if word(present, base + layout::GAME_SPEED) != Some(1.0f32.to_bits()) {
             return Err("unsupported game speed");
         }
+        #[cfg(feature = "trial-replay")]
+        let archived = archived_round(settings, self.score.round()).map(|t| t.inputs.as_slice());
+        #[cfg(not(feature = "trial-replay"))]
+        let archived: Option<&[[u8; 2]]> = None;
+        // Allow two seconds of neutral play past an interrupted recording.
+        let limit = archived.map_or(script.ticks(), |inputs| inputs.len() + 120);
         if self.network.is_none() {
             LOADING_TRIAL.set(false);
             let delay = usize::from(settings.delay.unwrap_or_else(|| {
@@ -723,7 +801,7 @@ impl Run {
                 "seed":seed,"seed_override":settings.seed.is_some() || ((settings.pair.is_some() || settings.bridge.is_some()) && seat==1),
                 "paired":settings.pair.is_some(),"pipeline":if settings.pair.is_some() {PIPELINE} else {0},"reference":reference,
                 "rules":rules,"picks":picks,"equipped_cards":cards,"initial":initial,"duel":duel,"live_pair":matches!(script,Script::Live(_)),"human_p1":settings.human,"recorded_p1_ticks":P1_RECORDING.get().map(Vec::len),"tape":crate::netlab::TAPE.get(),
-                "delay":delay,"ticks":script.ticks(),"single_pass":!audit}),
+                "delay":delay,"ticks":limit,"single_pass":!audit,"enemy_ids":initial.enemy_ids}),
             );
             let driver = if settings.pair.is_some() || settings.bridge.is_some() {
                 let wire = WIRE
@@ -735,7 +813,7 @@ impl Run {
                 let digest = checksum(&(
                     seed,
                     rules,
-                    script.ticks(),
+                    limit,
                     matches!(script, Script::Live(_)),
                     settings.human,
                     delay,
@@ -744,10 +822,9 @@ impl Run {
                     crate::netlab::TAPE.get(),
                 ));
                 if settings.bridge.is_some() {
-                    Driver::Connected(Connected::start(
-                        wire,
-                        checksum(&(digest, cards, self.score)),
-                    )?)
+                    let mut check = initial.check();
+                    check.digest = checksum(&(digest, cards, self.score, initial.enemy_ids));
+                    Driver::Connected(Connected::start(wire, check)?)
                 } else {
                     Driver::Live(Box::new(Pair::start(
                         wire,
@@ -815,7 +892,7 @@ impl Run {
         {
             return Err("round watchdog expired without a confirmed result");
         }
-        if session.ticks >= script.ticks() + TAIL {
+        if session.ticks >= limit + TAIL {
             let mut tail = Vec::new();
             let (stats, final_counts, matched) = match &mut session.driver {
                 Driver::Local(pair) => (pair.stats(), None, 0),
@@ -842,7 +919,7 @@ impl Run {
                     )?;
                     link.hashes.extend(tail.iter().map(world::World::check));
                     let n = link.end(None)?;
-                    if n < script.ticks() + session.delay || n > session.worlds.through {
+                    if n < limit + session.delay || n > session.worlds.through {
                         return Err("incomplete trial");
                     }
                     (Stats::default(), Some([n, n]), n)
@@ -863,7 +940,7 @@ impl Run {
                     &mut tail,
                 )?;
             }
-            if verified < script.ticks() + session.delay
+            if verified < limit + session.delay
                 || session.worlds.through < verified
                 || now.inputs != [0; 2]
             {
@@ -889,7 +966,12 @@ impl Run {
         }
         // Sample exactly once per live dispatch. Rewinds consume GGRS's
         // corrected history and never poll the device or rerun a bot.
-        let submitted = if let Script::Live(limit) = script {
+        let submitted = if let Some(tape) = archived {
+            Some(
+                tape.get(session.ticks)
+                    .map_or(0, |pair| u32::from(pair[seat])),
+            )
+        } else if let Script::Live(limit) = script {
             Some(if session.ticks >= limit {
                 0
             } else if settings.human && (settings.bridge.is_some() || seat == 0) {
@@ -1068,6 +1150,7 @@ impl Run {
                     // may outlive its native round. Keep the room and score.
                     *self = Self {
                         score: self.score,
+                        knockout_ids: Some(w.enemy_ids),
                         ..Self::default()
                     };
                     crate::native::discard_retired(registry);

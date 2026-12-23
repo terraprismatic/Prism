@@ -9,6 +9,7 @@ license = "MIT"
 simulation = ["dep:prism-rollback", "dep:ggrs", "dep:sha2"]
 offline-lab = ["simulation", "dep:bincode"]
 scope-audit = ["offline-lab"]
+trial-replay = ["offline-lab"]
 
 [dependencies]
 prism-rollback = { path = "../rollback", optional = true }

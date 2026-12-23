@@ -55,6 +55,8 @@ def compare(source, replay, role):
         for key in ("picks", "rules", "seed", "equipped_cards", "score"):
             if start.get(key) != other.get(key):
                 raise ValueError(f"Round {number} differs at setup in {key}")
+        if "enemy_ids" in start and start["enemy_ids"] != other.get("enemy_ids"):
+            raise ValueError(f"Round {number} initial enemy ID counters differ")
         check_world(start.get("initial", {}), other.get("initial", {}), f"Round {number} initial")
         if "ecl" not in frames[0]:
             print(f"Round {number}   legacy source lacks the separate enemy script check")

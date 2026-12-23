@@ -15,6 +15,10 @@ pub(super) struct World {
     combat: Combat,
     players: [[i32; 8]; 2],
     enemies: [usize; 2],
+    // Included explicitly in the live check. Preserve the v10 recording
+    // format and report these separately at round boundaries.
+    #[serde(skip)]
+    pub(super) enemy_ids: [u32; 2],
     actors: [String; 2],
     ecl: String,
     bullets: [usize; 2],
@@ -106,6 +110,14 @@ fn actor_hash(stage: &Stage, manager: usize, side: usize, scripts: &mut Sha256) 
             return Err("missing enemy state");
         }
         hash.update(record);
+        #[cfg(feature = "trial-replay")]
+        if stage.update == 90 && compare_scripts {
+            let mut cursors = Vec::new();
+            ecl::cursors(stage, actor, |cursor| cursors.push(cursor))?;
+            report(
+                json!({"event":"opening_enemy","side":side,"fields":record.as_slice(),"cursors":cursors}),
+            );
+        }
         if compare_scripts {
             ecl::cursors(stage, actor, |cursor| {
                 hash.update([1]);
@@ -207,7 +219,7 @@ fn attack_hash(stage: &Stage, base: usize, root: usize) -> Result<(usize, String
         }
         digest_fields(&mut hash, stage, address, &[0x78, 0x774])?;
         count += 1;
-        if count > MAX_ENEMIES {
+        if count > MAX_ATTACKS {
             return Err("cyclic attack list");
         }
         node = get(stage, node + 4)?;
@@ -251,7 +263,7 @@ fn laser_hash(stage: &Stage, base: usize, root: usize) -> Result<(usize, String)
             let mut segment = get(stage, laser + attacks::CURVE_SEGMENTS)?;
             let mut count = 0;
             while segment != 0 {
-                if count >= MAX_ENEMIES {
+                if count >= MAX_ATTACKS {
                     return Err("invalid confirmed curved laser");
                 }
                 digest_fields(&mut hash, stage, segment, &[8, 0xc, 0x10, 0x14, 0x18, 0x1c])?;
@@ -422,7 +434,7 @@ impl World {
             u32::from_le_bytes(network::checksum(value)[..4].try_into().unwrap())
         }
         crate::bridge::WorldCheck {
-            digest: network::checksum(self),
+            digest: network::checksum(&(self, self.enemy_ids)),
             inputs: self.inputs,
             rng: self.rng,
             tags: [
@@ -431,7 +443,7 @@ impl World {
                 tag(&self.players[1]),
                 tag(&self.combat),
                 tag(&(&self.wave, &self.table)),
-                tag(&(self.enemies, &self.actors)),
+                tag(&(self.enemies, &self.actors, self.enemy_ids)),
                 tag(&(self.bullets, &self.shots)),
                 tag(&(self.attacks, &self.attack_state)),
                 tag(&(self.lasers, &self.laser_state)),
@@ -494,6 +506,10 @@ impl World {
             combat: Combat::read(stage, base)?,
             players,
             enemies: stage.enemies,
+            enemy_ids: [
+                get(stage, base + ENEMY_IDS)? as u32,
+                get(stage, base + ENEMY_IDS + 4)? as u32,
+            ],
             actors,
             ecl: format!("{:x}", scripts.finalize()),
             bullets: stage.bullets,

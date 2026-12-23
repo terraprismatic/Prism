@@ -22,6 +22,8 @@ pub(crate) mod shake;
 pub(crate) mod spawns;
 mod world;
 
+const MAX_ATTACKS: usize = 256;
+
 // The two sides occur in game dispatch order. The existing stage capture
 // already checks sizes, owners and roots for entries in MANAGERS.
 const EXTRA: [(u32, usize, usize); 11] = [
@@ -135,6 +137,7 @@ struct Run {
     network: Option<network::Session>,
     score: crate::bridge::Score,
     next_seed: Option<[u32; 4]>,
+    knockout_ids: Option<[u32; 2]>,
     order: sequence::Observer,
     progress: loop_test::Progress,
     history: History,

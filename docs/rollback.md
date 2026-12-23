@@ -138,6 +138,21 @@ late corrections. Preserve the seed, picks, rules and starting frame when
 reproducing a failure. The trial starts at native frame 90 and older
 offline tapes at 420. A CPU roster survey identifies layouts only.
 
+To rerun both sides of a trial, use a standalone v1.10c folder in
+windowed mode and the same pinned loader as the packaging script.
+
+```powershell
+python scripts/replay-trial.py HOST.zip GUEST.zip --game 'udoalg v1.10c'
+```
+
+Omit `--game` to inspect the pair without launching. The developer
+adapter uses zero additional delay, replays the recorded winner movement
+and adds two neutral seconds after an interrupted input stream. The
+last few submissions can be present on both PCs without having been
+confirmed. The script labels this extension separately. The local ZIP
+contains both roles. Comparing those roles checks agreement between the
+reruns. Compare the original prefix separately to detect shared errors.
+
 For an archived match, use each round's `network_start.seed` and the
 confirmed `worlds[].inputs` in frame order. These pairs already include
 delay. Feed them at zero additional delay, keep the victory masks and
@@ -154,6 +169,15 @@ Trial protocol 10 adds `worlds[].ecl`. Live comparisons include it in
 the full digest. Compact logs keep it separate so a pre-v10 source can
 still be compared on the original fields. A new source requires the
 script check on the rerun too.
+
+Protocol 11 checks both enemy ID counters live. At a confirmed KO,
+the native dispatcher can be several predictions ahead. Enemy spawns
+during the victory sequence can advance the counters differently on
+each PC. Compare `round_seed.prior_enemy_ids` with `round_seed.enemy_ids`.
+Only the latter come from the confirmed KO. Prism restores them after
+teardown and before either new enemy manager allocates IDs. Older
+recordings may therefore differ in their next round's actor hashes.
+Check the IDs, the script digest and positions before blaming the RNG.
 
 ## Laser and scope collisions
 

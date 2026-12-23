@@ -39,7 +39,7 @@ def match_id(path, role):
     return key
 
 
-def rounds(path, seat, pacing=False):
+def rounds(path, seat, pacing=False, *, allow_interrupted=False):
     start = reset = last = None
     selection = []
     with open_log(path, ("host", "guest")[seat]) as handle:
@@ -115,7 +115,8 @@ def rounds(path, seat, pacing=False):
         if pacing:
             report_pacing(seat, start.get("round", 1), intervals)
         yield summary(seat, start, worlds, inputs, depth, None)
-    if reset or not last or last["event"] != "replay_end" or last["result"] != {"Ok": None}:
+    if not allow_interrupted and (reset or not last or last["event"] != "replay_end"
+                                  or last["result"] != {"Ok": None}):
         raise ValueError(f"Game did not finish successfully in {path}")
 
 
@@ -166,6 +167,8 @@ def verify_round(host, guest, score):
     for field in ("rules", "delay", "ticks", "frame", "seed", "initial", "human_p1"):
         if a[field] != b[field]:
             raise ValueError(f"Different {field} at setup")
+    if a.get("enemy_ids") != b.get("enemy_ids"):
+        raise ValueError("Different initial enemy ID counters")
     if a.get("equipped_cards") != b.get("equipped_cards"):
         raise ValueError("Different equipped ability cards at setup")
     if a.get("picks") != b.get("picks"):

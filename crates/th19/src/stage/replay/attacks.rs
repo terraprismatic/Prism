@@ -217,7 +217,7 @@ pub(super) fn capture(
         stage.insert(prior, owner, Kind::Core("attack_controller"), &data[..len])?;
         let mut previous = owner + HEAD - 4;
         let mut link = u32_at(&data, HEAD);
-        let mut remaining = MAX_ENEMIES;
+        let mut remaining = MAX_ATTACKS;
         while link != 0 {
             let addr = link.checked_sub(NODE).ok_or("invalid attack link")?;
             let size = live.size(addr).ok_or("unregistered attack")?;
@@ -283,7 +283,7 @@ fn capture_lasers(
     let mut previous = manager + 0x10;
     let mut link = word(stage, manager + 0x14).ok_or("missing laser list")? as usize;
     let mut remaining = word(stage, manager + 0x38).ok_or("missing laser count")? as usize;
-    if remaining > MAX_ENEMIES
+    if remaining > MAX_ATTACKS
         || word(stage, manager + 0x60) != Some(side as u32)
         || word(stage, manager + 0x64) != Some(root as u32)
     {
@@ -317,7 +317,7 @@ fn capture_lasers(
             // the curve (0x1253fa, 0x1255f8) without resizing storage.
             // +0x86c keeps the original interval capacity (0x128f04).
             let capacity = u32_at(&bytes, 0x86c);
-            if !(1..MAX_ENEMIES).contains(&capacity)
+            if !(1..MAX_ATTACKS).contains(&capacity)
                 || u32_at(&bytes, 0x8a8) > capacity + 1
                 || u32_at(&bytes, 0x870) > capacity
             {
@@ -338,7 +338,7 @@ fn capture_lasers(
             let mut segment = u32_at(&bytes, CURVE_SEGMENTS);
             let mut count = 0;
             while segment != 0 {
-                if count >= MAX_ENEMIES {
+                if count >= MAX_ATTACKS {
                     return Err("invalid curved laser segment list");
                 }
                 let mut data = [0; 0x3c];

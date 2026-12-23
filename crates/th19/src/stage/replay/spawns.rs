@@ -84,8 +84,10 @@ pub(super) fn quarantine(addresses: BTreeSet<usize>, live: &Allocations) -> Resu
         // Bound total detached storage even when the
         // branch allocates many small world objects or effect arrays.
         if bytes > MAX_RESERVED_BYTES {
-            report(json!({"event":"discard_limit","bytes":bytes,"added":addresses.len(),
-                "held":t.discarded.len(),"reusable":t.rewindable.len()}));
+            report(
+                json!({"event":"discard_limit","bytes":bytes,"added":addresses.len(),
+                "held":t.discarded.len(),"reusable":t.rewindable.len()}),
+            );
             return Err("discarded allocation limit");
         }
         if !t.discarded.is_disjoint(&addresses) {
@@ -239,7 +241,7 @@ pub(crate) fn effect_size(len: usize) -> bool {
 pub(super) fn laser_array_size(len: usize) -> bool {
     [32, 56, 0x3c]
         .into_iter()
-        .any(|stride| (stride..=stride * MAX_ENEMIES).contains(&len) && len.is_multiple_of(stride))
+        .any(|stride| (stride..=stride * MAX_ATTACKS).contains(&len) && len.is_multiple_of(stride))
 }
 
 fn tracked_size(len: usize) -> bool {

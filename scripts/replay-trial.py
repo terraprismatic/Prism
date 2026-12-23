@@ -1,0 +1,93 @@
+"""Reproduce a private trial on two local standalone games, including interrupted rounds."""
+import argparse
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import tempfile
+
+verify = runpy.run_path(str(Path(__file__).with_name("verify-versus.py")))
+
+
+def prepare(host, guest):
+    match = verify["match_id"](host, "host")
+    if not match or match != verify["match_id"](guest, "guest"):
+        raise ValueError("Choose host and guest archives from the same match")
+    sides = [list(verify["rounds"](p, i, allow_interrupted=True))
+             for i, p in enumerate((host, guest))]
+    if not sides[0] or len(sides[0]) != len(sides[1]):
+        raise ValueError("Missing round setup")
+    picks = sides[0][0][0]["picks"]
+    tape = []
+    for number, (left, right) in enumerate(zip(*sides), 1):
+        a, first, p1, end = left
+        b, second, p2, other = right
+        for key in ("seed", "picks", "rules", "score", "delay", "frame"):
+            if a[key] != b[key]:
+                raise ValueError(f"Round {number} differs in {key}")
+        if a["picks"] != picks or a["frame"] != 90:
+            raise ValueError("Unexpected starting frame or picks")
+        if a["initial"] != b["initial"]:
+            print(f"Round {number} had a startup mismatch in the source")
+        x, y = ([w["inputs"] for w in worlds] for worlds in (first, second))
+        n = min(len(x), len(y))
+        if x[:n] != y[:n]:
+            raise ValueError("Conflicting confirmed inputs")
+        inputs = max(x, y, key=len)
+        victory = (end or {}).get("motion", [])
+        if victory != (other or {}).get("motion", []):
+            raise ValueError("Conflicting victory movement")
+        # Recover the final unconfirmed inputs only when BOTH players
+        # logged submissions. Never infer a button from a prediction.
+        extra = 0
+        if not end and not other and p1 and p2:
+            submitted = [[0, 0]] * a["delay"] + [list(pair) for pair in zip(p1, p2)]
+            shared = min(len(inputs), len(submitted))
+            if inputs[:shared] != submitted[:shared]:
+                raise ValueError("Submissions differ from the confirmed timeline")
+            extra = max(0, len(submitted) - len(inputs))
+            inputs.extend(submitted[len(inputs):])
+        print(f"Round {number}   {len(inputs)-extra} recorded updates   {extra} recovered submissions")
+        tape.append(dict(seed=a["seed"], inputs=inputs, victory=victory))
+    return picks, tape
+
+
+def run(game, picks, tape):
+    if not (game / "th19.exe").is_file():
+        raise ValueError("Select a standalone v1.10c folder")
+    root = Path(__file__).resolve().parents[1]
+    target = root / "target"
+    for options in (["--target", "x86_64-pc-windows-msvc", "--bin", "prism-versus"],
+                    ["--target", "i686-pc-windows-msvc", "-p", "prism-th19",
+                     "--features", "trial-replay"]):
+        subprocess.run(["cargo", "build", "--locked", "--release", "--target-dir", target,
+                        *options], cwd=root, check=True)
+    out = Path(tempfile.mkdtemp(dir=target, prefix="trial-replay-"))
+    print(f"Replay directory {out}", flush=True)
+    exe = out / "prism-versus.exe"
+    shutil.copyfile(target / "x86_64-pc-windows-msvc/release/prism-versus.exe", exe)
+    shutil.copyfile(target / "i686-pc-windows-msvc/release/prism_th19.dll", out / "th19_prism.dll")
+    shutil.copyfile(target / "juno-ref/target/i686-pc-windows-msvc/release/d3d9.dll", out / "th19loader.dll")
+    recording = out / "rounds.json"
+    recording.write_text(json.dumps(tape))
+    env = dict(os.environ, PRISM_TH19=str(game.resolve()), PRISM_TRIAL_REPLAY=str(recording),
+               PRISM_TEST_PICKS=json.dumps(picks), PRISM_FULL_LOG="1")
+    subprocess.run([exe, "--match-test"], cwd=out, env=env, check=True)
+    archive, = (out / "logs").glob("*-logs-host.zip")
+    verify["verify"](archive, archive, None, True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("host", type=Path)
+    parser.add_argument("guest", type=Path)
+    parser.add_argument("--game", type=Path, help="build and launch against this standalone folder")
+    args = parser.parse_args()
+    try:
+        picks, tape = prepare(args.host, args.guest)
+        if args.game:
+            run(args.game, picks, tape)
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"{error}\n")

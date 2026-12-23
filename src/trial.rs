@@ -45,7 +45,7 @@ enum Note {
     Select(usize, Selection, u8),
     Selected(usize, [Pick; 2]),
     Seed(Option<[u32; 4]>),
-    Ready(Digest),
+    Ready(WorldCheck),
     Hashes {
         first: usize,
         values: Vec<WorldCheck>,
@@ -221,7 +221,10 @@ impl Trial {
             return Err("Wrong game token".into());
         }
         send(&mut stream, &hello).await?;
-        status("Choose in TH19. Arrows for character, focus + left/right for card, shot to confirm.".into());
+        status(
+            "Choose in TH19. Arrows for character, focus + left/right for card, shot to confirm."
+                .into(),
+        );
         let picks = self.select(room, &mut stream).await?;
         let [a, b] = picks.map(|p| {
             format!(
@@ -362,6 +365,10 @@ impl Trial {
         score: Score,
         status: &mut impl FnMut(String),
     ) -> Result<(usize, Option<u8>, usize)> {
+        let playback = !self.human
+            && self.ticks == ROUND_LIMIT
+            && self.delay == 0
+            && std::env::var_os("PRISM_TRIAL_REPLAY").is_some();
         let Request::Seed(seed) = read(stream).await? else {
             return Err("Missing round seed".into());
         };
@@ -395,14 +402,18 @@ impl Trial {
         // Synchronize during the neutral countdown. Keep polling through
         // loading and verification even when the other machine is slower.
         let ready = async {
-            let Request::Ready(digest) = read(stream).await? else {
+            let Request::Ready(check) = read(stream).await? else {
                 return Err("Missing initial state".into());
             };
-            if !matches!(exchange(room, Note::Ready(digest)).await?, Note::Ready(peer) if peer==digest)
-            {
-                return Err("Initial worlds, characters, equipped cards or settings differ".into());
+            let Note::Ready(peer) = exchange(room, Note::Ready(check)).await? else {
+                return Err("Missing peer initial state".into());
+            };
+            if peer != check {
+                let reason = check.differences(&peer);
+                let round = score.round();
+                return Err(format!("Round {round} initial state differs ({reason})").into());
             }
-            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(digest)
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(check.digest)
         };
         let digest = timeout(SETUP, async {
             tokio::pin!(ready);
@@ -448,6 +459,7 @@ impl Trial {
                 }
                 Request::End { winner, hashes }
                     if winner.is_some()
+                        || (playback && frame >= 138)
                         || (self.ticks == TEST_TICKS && frame == self.ticks + 18) =>
                 {
                     (hashes, Some(winner), 0)
@@ -497,7 +509,12 @@ impl Trial {
                 for message in ledger.changes.drain(..) {
                     status(message);
                 }
-                let matched = ledger.finish(knockout, self.ticks + usize::from(self.delay))?;
+                let through = if playback && !knockout {
+                    frame - 18
+                } else {
+                    self.ticks + usize::from(self.delay)
+                };
+                let matched = ledger.finish(knockout, through)?;
                 let mut result = score;
                 if let Some(side) = winner {
                     result.award(side)?;
@@ -881,7 +898,14 @@ mod integration {
     ) -> Result<()> {
         send(stream, &Request::Seed([seed + seat as u32; 4])).await?;
         assert_eq!(read::<[u32; 4]>(stream).await?, [seed; 4]);
-        send(stream, &Request::Ready([7; 32])).await?;
+        send(
+            stream,
+            &Request::Ready(WorldCheck {
+                digest: [7; 32],
+                ..Default::default()
+            }),
+        )
+        .await?;
         assert_eq!(read::<Digest>(stream).await?, [7; 32]);
         let mut hashes = vec![];
         let mut inputs = vec![];

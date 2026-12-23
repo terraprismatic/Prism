@@ -68,6 +68,62 @@ fn fixture(frame: u32) -> Stage {
 }
 
 #[test]
+fn dense_enemy_lists_keep_owner_link_and_count_guards() {
+    const START: usize = 0x1000000;
+    const MANAGER: usize = 0x20000;
+    struct Enemies(usize, bool);
+    impl GameMemory for Enemies {
+        fn read(&self, address: usize, data: &mut [u8]) -> bool {
+            let i = (address - START) / ENEMY_LEN;
+            assert!(i < self.0);
+            data.fill(0);
+            let mut put = |offset, value: usize| {
+                data[offset..offset + 4].copy_from_slice(&(value as u32).to_le_bytes());
+            };
+            put(ENEMY_NODE, address);
+            if i + 1 < self.0 {
+                put(ENEMY_NODE + 4, address + ENEMY_LEN + ENEMY_NODE);
+            }
+            put(
+                ENEMY_NODE + 8,
+                if i == 0 {
+                    MANAGER + 0x4b4c
+                } else {
+                    address - ENEMY_LEN + ENEMY_NODE
+                },
+            );
+            put(0x6858, i + 1);
+            put(0x68e0, ROOT + usize::from(self.1 && i == 256));
+            true
+        }
+    }
+    let run = |memory: Enemies| {
+        let mut stage = fixture(1);
+        let first = ((START + ENEMY_NODE) as u32).to_le_bytes();
+        stage.insert(None, MANAGER + 0x4b50, Kind::Manager(0, 35), &first)?;
+        capture_enemies(
+            &mut stage,
+            None,
+            &memory,
+            0,
+            0,
+            MANAGER,
+            &mut vec![0; ENEMY_LEN],
+        )?;
+        Ok(stage.enemies[0])
+    };
+    assert_eq!(run(Enemies(300, false)), Ok(300));
+    assert_eq!(
+        run(Enemies(300, true)),
+        Err("inconsistent enemy side or owner")
+    );
+    assert_eq!(
+        run(Enemies(MAX_ENEMIES + 1, false)),
+        Err("enemy count exceeded per-side rollback limit")
+    );
+}
+
+#[test]
 fn catch_up_recomputes_from_the_rewound_frame_and_flags_corrupt_history() {
     use crate::input::Poll;
     let mut poll = Poll {
