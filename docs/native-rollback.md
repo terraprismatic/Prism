@@ -797,13 +797,43 @@ candidate and 360 have multiple candidates. Unknown strings and computed
 targets fall outside this count. A reference can schedule a callback or
 spawn a different entity.
 
+The loader gives us a tighter bound under the assumption of one character
+file and its declared dependencies per script object. For vtable 1A84F0,
+10B7A0 registers a file via 16BCB0. After extending the directory,
+16BE9E invokes slot +4 (10B940) on the header at file +24 when the
+section length is nonzero. 10BACB checks for ECLI after the aligned
+ANIM names. 10BAE5 calls slot zero (10B7A0) for each imported name.
+
+`ecl.imports` preserves file order within each ECLI list. All 19 player
+files import default.ecl and common.ecl. Common imports the 11 pairs
+wave01/01f through wave11/11f. The other 23 files import nothing.
+`ecl.scopes` lists the sorted transitive sets including the root, giving
+25 files per character. All declared imports are present. Check
+`missing_imports` when working with a subset.
+
+For each reference, `in_scope` filters candidates to the defining file
+and its imports. 735 references have exactly one such candidate. The
+exception is default.ecl MainBossSpell, instruction index 4 at time 11.
+Opcode 301 names Boss, defined by pl08 through pl18. No recognized
+reference targets MainBossSpell itself. Its use and which character
+supplies Boss depend on the entry point and the loaded directory.
+For this reason `with_imports` keeps the original root's scope throughout
+the walk, including edges from shared routines back into the root file.
+
 For example, `pl12.ecl:BossAttack` uses opcode 300 with `Boss00`, defined
-in 19 files. Following every matching name recursively gives 202 routines.
-Keeping only same-file edges gives 11. Both counts include the root and
-deduplicate cycles. Neither rule models the actual loaded script set.
-Use the two lists to prioritize tracing the native name resolver and
-record which file wins for each side. Do not infer that Yuuma executes
-all 202 routines or that this entry implements C2.
+in 19 files. Each recursive count includes the root and deduplicates cycles.
+
+| Yuuma routine | Same file | With imports | All matching names |
+| --- | ---: | ---: | ---: |
+| BossAttack | 11 | 16 | 202 |
+| ExtraAttack | 6 | 6 | 40 |
+| ExAttack2 | 5 | 5 | 13 |
+
+The five imported BossAttack candidates are BossStartInit, BossEscape,
+BossDead, EffChargePoint2 and Ecl_EtBreak2_ni from default.ecl. The next
+check is which files each manager explicitly loads beyond ECLI and how
+it resolves duplicate names. These counts establish neither execution
+frequency nor the entry point for C2.
 
 For future audits, add a row of evidence per new owner with the creating
 call, pointer field, update priority, nested allocations, release paths

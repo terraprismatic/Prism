@@ -585,13 +585,30 @@ def native(exe, ecl):
                 handlers=handlers, methods=graph)
 
 
+def closure(graph, key, allowed_files=None):
+    pending = [key]
+    seen = set()
+    while pending:
+        node = pending.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        for target in graph.get(node, ()):
+            if allowed_files is None or target.partition(":")[0] in allowed_files:
+                pending.append(target)
+    return sorted(seen)
+
+
 def scripts(directory):
     parser = runpy.run_path(str(ROOT / "scripts/inspect-ecl.py"))
     subs = {}
     by_name = defaultdict(list)
     files = {}
+    imports = {}
     for path in sorted(directory.glob("*.ecl")):
-        files[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        data = path.read_bytes()
+        files[path.name] = hashlib.sha256(data).hexdigest()
+        imports[path.name] = parser["imports"](data)
         for name, ops in parser["routines"](path):
             key = f"{path.name}:{name}"
             if key in subs:
@@ -611,22 +628,23 @@ def scripts(directory):
                 refs.append(dict(index=index, time=time, opcode=opcode, candidates=targets))
                 edges[key].update(targets)
         routines[key] = dict(opcodes=Counter(op for _, op, _, _ in ops), references=refs)
-    def closure(key, local):
-        pending = [key]
-        seen = set()
-        while pending:
-            node = pending.pop()
-            if node not in seen:
-                seen.add(node)
-                for target in edges[node]:
-                    if not local or target.partition(":")[0] == key.partition(":")[0]:
-                        pending.append(target)
-        return sorted(seen)
 
+    scopes = {name: closure(imports, name) for name in files}
+    candidate_counts = Counter()
     for key, record in routines.items():
-        record["closure"] = closure(key, False)
-        record["same_file"] = closure(key, True)
-    return dict(files=files, routines=routines)
+        root = key.partition(":")[0]
+        scope = set(scopes[root])
+        for ref in record["references"]:
+            ref["in_scope"] = [t for t in ref["candidates"] if t.partition(":")[0] in scope]
+            candidate_counts[len(ref["in_scope"])] += 1
+        record["closure"] = closure(edges, key)
+        record["same_file"] = closure(edges, key, {root})
+        # Keep the original root's scope even while traversing imported routines.
+        record["with_imports"] = closure(edges, key, scope)
+    missing = {name for names in imports.values() for name in names} - files.keys()
+    return dict(files=files, imports=imports, scopes=scopes,
+                missing_imports=sorted(missing), candidate_counts=candidate_counts,
+                routines=routines)
 
 
 if __name__ == "__main__":

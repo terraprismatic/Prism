@@ -6,6 +6,32 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 
+def imports(data):
+    """Read the aligned ANIM and ECLI string lists before the SCPT offset table."""
+    magic, _, size, start = struct.unpack_from("<4sHHI", data)
+    end = start + size
+    if magic != b"SCPT" or end > len(data):
+        raise ValueError("invalid SCPT header")
+    pos = start
+    names = []
+    for tag in (b"ANIM", b"ECLI"):
+        if pos + 8 > end or data[pos:pos+4] != tag:
+            raise ValueError(f"missing {tag!r} at {pos:#x}")
+        count, = struct.unpack_from("<I", data, pos + 4)
+        pos += 8
+        for _ in range(count):
+            stop = data.find(b"\0", pos, end)
+            if stop <= pos:
+                raise ValueError(f"invalid {tag!r} name at {pos:#x}")
+            if tag == b"ECLI":
+                names.append(data[pos:stop].decode("ascii"))
+            pos = stop + 1
+        pos = (pos + 3) & ~3
+    if pos != end:
+        raise ValueError("unexpected SCPT import directory size")
+    return names
+
+
 def routines(path):
     data = path.read_bytes()
     magic, _, size, start, count = struct.unpack_from("<4sHHI4xI", data)
