@@ -45,7 +45,7 @@ attachment.
   to `methods["0xc380"]`, then use `direct_calls["0xd6b50"]` to
   check the allocator site. The local handler walk ends at the VM's
   shared continuation. The four nested selector tables are included.
-* `methods` contains 966 task, roster and direct callee entries. The
+* `methods` contains 981 task, roster and direct callee entries. The
   graph follows direct calls to exhaustion, treating the indexed heap
   and RNG primitives, 27A0 and 62F2D as leaves. Deduplicate cycles when
   traversing it. The shorter `tasks` witness lists retain a five-edge
@@ -56,14 +56,22 @@ attachment.
 
 This is a static candidate list. The walker takes both sides of branches
 and follows direct jumps. It records indirect calls as operands. There
-are unresolved stops in 49 method entries including seven where the
-linear listing misses the entry itself. Other indirect jumps need their
-own switch or virtual slot analysis. There
+are unresolved stops in 45 method entries. The only stop at a method
+entry is 62A4A, a jump through import slot 17B094 (GetCurrentThreadId).
+Other indirect jumps need their own switch or virtual slot analysis. There
 is no proof of branch feasibility, thread ordering or runtime frequency.
 Linear disassembly can miss code near embedded data. The tool checks each
 parsed hook against the original E8 displacement as well as the listing.
 Its source readers expect the current Rust table syntax. Review them when
 changing those declarations.
+
+Starting objdump at C19C0, D4DC0, D6760, 10F1D0, 14E490 and 14F020
+recovers six prologues lost to linear decoding. All six rejoin the
+listing at entry +3. The audit checks the bytes before repairing them.
+This extends the paths from tasks 19, 41, 28 and setup. In particular,
+10F1D0 calls 2540 at 10F279 and 10F2C9, and 14E960 calls it at 14EBA5
+and 14EC1E. All four sites load stream A. These calls were already in
+the executable-wide census, but lacked paths from the analysis roots.
 
 ### RNG paths that bypass 2540
 

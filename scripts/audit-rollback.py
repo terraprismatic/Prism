@@ -62,7 +62,20 @@ def disassemble(exe):
         if match:
             addr, op, arg = match.groups()
             code[int(addr, 16) - BASE] = op, arg
-    return data, code
+    # Embedded tables end one byte into objdump's next linear instruction.
+    # Six direct call targets regain alignment after a three-byte prologue.
+    for entry in (0xc19c0, 0xd4dc0, 0xd6760, 0x10f1d0, 0x14e490, 0x14f020):
+        offset = entry - 0xc00
+        prefix = data[offset:offset + 3]
+        if entry in code:
+            continue
+        if prefix not in (b"\x55\x8b\xec", b"\x56\x8b\xf1") or entry + 3 not in code:
+            raise ValueError(f"review prologue at {entry:#x}")
+        code.pop(entry - 1)
+        code.pop(entry + 2)
+        code[entry] = ("push", "ebp" if prefix[0] == 0x55 else "esi")
+        code[entry + 1] = ("mov", "ebp,esp" if prefix[0] == 0x55 else "esi,ecx")
+    return data, dict(sorted(code.items()))
 
 
 def direct(arg):
