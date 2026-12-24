@@ -40,15 +40,115 @@ attachment.
   and seed writes. Stores through registers need separate analysis.
 * `roster` resolves specific virtual slots and lists their call sites.
   `ecl.routines` indexes script instructions by file and subroutine.
+* [Stock opcode and character tables](ecl-dispatch.md) summarize the
+  index. Look up `handlers["621"]`, follow its `calls["0x10425f"]`
+  to `methods["0xc380"]`, then use `direct_calls["0xd6b50"]` to
+  check the allocator site. The local handler walk ends at the VM's
+  shared continuation. The four nested selector tables are included.
+* `methods` contains 966 task, roster and direct callee entries. The
+  graph follows direct calls to exhaustion, treating the indexed heap
+  and RNG primitives, 27A0 and 62F2D as leaves. Deduplicate cycles when
+  traversing it. The shorter `tasks` witness lists retain a five-edge
+  depth limit. `data_refs` records the RVA, mnemonic and operands for
+  constants in the virtual .data span, including zero-initialized space.
+  These are leads for global state. A constant may be a displacement or
+  an immediate, and accesses through pointers can lack any such literal.
 
-This is a static candidate list. The walker takes both sides of branches,
-follows direct jumps and explores up to five direct calls before a site.
-It stops at indirect jumps and leaves indirect calls unresolved. There
+This is a static candidate list. The walker takes both sides of branches
+and follows direct jumps. It records indirect calls as operands. There
+are unresolved stops in 49 method entries including seven where the
+linear listing misses the entry itself. Other indirect jumps need their
+own switch or virtual slot analysis. There
 is no proof of branch feasibility, thread ordering or runtime frequency.
 Linear disassembly can miss code near embedded data. The tool checks each
 parsed hook against the original E8 displacement as well as the listing.
 Its source readers expect the current Rust table syntax. Review them when
 changing those declarations.
+
+### RNG paths that bypass 2540
+
+The fresh extraction matched all 43 previously indexed file hashes.
+Opcode 412 occurs at 65 sites in 58 boss routines across all 19 player
+files. Its handler at 101013 is the only stock opcode body with direct
+generator address literals in this walk. It can call 42B0 (which calls
+2540) and **1960**, both with stream A. At 101122 and 101151 the
+handler takes the low 16 bits of the 1960 result modulo three.
+These are alternative branches. Other opcodes can reach RNG through
+helpers, virtual calls and variable resolution.
+
+1960 has 20 direct callers. It takes the generator in ECX, reads +4
+at 1993, multiplies by 48271, reduces modulo 2147483647 and updates
++4 and +14 at 1A17 and 1A1A. Sixteen call sites belong to the primary
+attack initializers, two to 412 and two more are 11B7C9 and 11C2A7.
+A probe on 2540 alone misses these advances. The local wave generator
+uses a third entry, 18C0, which writes one word through its argument
+at 194D. Its sole direct caller at 118B9A passes owner +16C.
+`rng_multiplier_sites` includes all 18 matching immediate loads of
+BC8F in the listing. The remaining 15 need caller and owner checks.
+
+### Script-owned lifetimes and globals
+
+| ECL | Native path | Checkpoint boundary |
+| --- | --- | --- |
+| 15 and 16 | 16894E calls 1682D0. 168311 allocates a 1208 context and 16833B a 10 node. | Completion frees at 16B571 and 16B5E7, reset at F327 and F357. Compare list order as well as both allocations. |
+| 300, 301 and 304 | FED3D calls FEB00, then FECAE calls 10D410. 10D453 allocates a 68E4 enemy. | Prism tracks enemy and child releases at 10B375 and 10AB40. Check the child's own allocations separately. |
+| 1012 | The sole site in common.ecl WorldWave01 reads indexed 2374F0 at 104921, stores 237594 at 104932 and can call 10D410 at 1049DC. | The destination is word 41 (zero-based) of the 45-word enemy_script region in replay.rs. The wave digest reads the same range in world.rs. |
+| 1037 | 1051C2 calls F090. The tail jump at F099 uses the opposing controller's slot +28. | Resolve the receiving character in the [factory table](ecl-dispatch.md). The direct graph stops at F099. |
+
+### Opcode 621 and nested animation buffers
+
+All 19 player files have one boss site each. The twentieth site is
+default.ecl BossEscape. At 1041DE the handler calls EEE0 on the old
+mesh and clears enemy +67FC at 1041E7. It can create a replacement at
+10425F and store it at 104264. C380 allocates the 24-byte (hex) owner
+at C3BB. C450 forwards the 17 by 17 dimensions to 106510. The latter
+checks global 22BCDC at 10656E before populating buffers.
+
+| Owner field | D7440 allocation | 7A4DB release in C910 |
+| --- | --- | --- |
+| +C links | 1065A6 | CA56 |
+| +10 links | 1065B3 | CA94 |
+| +14 vertices | 1065D0 | C96D |
+| +18 positions | 1065E0 | C9B3 |
+
+EEE0 calls C910 at EEED and frees the owner at EF10. The vertex and
+position lengths are 17 × 17 × 28 and 17 × 17 × 12 bytes respectively
+(decimal). These match [mesh capture](../crates/th19/src/stage/replay/animations.rs)
+and the retained lengths. A second layer of ownership matters here.
+106510 also calls 134860 or 134920. They allocate count × 56 bytes
+at 1348B8 or 134979 and set animation +570 and +574. For opcode 621
+the flag passed at 104254 is zero, selecting the 134860 branch. The
+calls at 1065F9 and 106708 pass 2 and 17. This identifies another
+user of this layout. Neither count explains a 256-element buffer.
+
+### A second path to the 14,336-byte buffer
+
+ANM opcode 600 selects C06EF via BECAF. C0701 resolves a masked
+count through C1600. Variable 10000 reads sprite +460 at C1623.
+C070D–C0716 multiply by 56. C0725 stores the length at +574, C072B
+calls D7440 and C0738 stores the pointer at +570. At 68D4 the common
+release path reads +570, frees a non-null pointer at 68FC, then
+clears both fields at 6915 and 691F.
+
+The ANM index records `buffers` per script. All 11 stock sites
+read variable 10000. The preceding literal assignments (opcode 100)
+give candidates only. An interrupt, branch or external write can
+change the value that reaches the allocation.
+
+| File | Script ordinal | Prior literal | Script time of assignment |
+| --- | --- | ---: | ---: |
+| effect.anm | 4, 5 | 32 | -1 |
+| effect.anm | 9–12 | 9 | -1 |
+| front.anm | 331, 332 | 38 | 0 |
+| pl09b.anm | 2 | 48 | -1 |
+| pl11b.anm | 1, 2 | 256 | 0 |
+
+Both pl11b scripts assign 256 at byte 100 and request the array at
+byte 148 on tick zero. The match with the Yuuma C2 buffer is a size
+match. To attribute the allocation, record the live file slot, script
+ordinal, +460, callback +5F8 and returned address at C0738, then pair
+that generation with 68FC. Check the loaded filename before assigning
+the effect to a character. No pl12 file contains this opcode.
 
 ## Where an update actually happens
 

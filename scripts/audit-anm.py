@@ -1,4 +1,4 @@
-"""Index candidate RNG reads and child launches in extracted TH19 v8 ANM files."""
+"""Index RNG reads, child launches and effect buffers in TH19 v8 ANM files."""
 import argparse
 from collections import Counter
 import hashlib
@@ -45,7 +45,8 @@ def scan(data):
             pc = start = entry + offset
             if not table + count * 8 <= pc < end:
                 raise ValueError(f"invalid script offset at {pc:#x}")
-            reads, children, implicit, jumps = [], [], [], []
+            reads, children, implicit, jumps, buffers = [], [], [], [], []
+            assignments = {}
             while pc + 8 <= end:
                 op, size, time, mask = struct.unpack_from("<HHhH", data, pc)
                 if op == 0xffff:
@@ -54,6 +55,18 @@ def scan(data):
                     raise ValueError(f"invalid ANM instruction at {pc:#x}")
                 args = struct.unpack_from(f"<{size // 4 - 2}i", data, pc + 8)
                 site = dict(offset=pc - start, time=time, op=op)
+                # Record textual evidence only. Branches can bypass a write.
+                if op == 100 and len(args) == 2 and mask == 1:
+                    assignments[args[0]] = dict(**site, value=args[1])
+                # BECAF dispatches ANM 600 to C06EF. C072B allocates count * 56.
+                if op == 600:
+                    if not args:
+                        raise ValueError(f"missing buffer count at {pc:#x}")
+                    if mask & 1:
+                        buffers.append(dict(**site, variable=args[0],
+                                            prior_literal=assignments.get(args[0])))
+                    else:
+                        buffers.append(dict(**site, count=args[0], bytes=args[0] * 56))
                 if op in IMPLICIT_B:
                     implicit.append(dict(**site, stream="B", max_draws=IMPLICIT_B[op]))
                 if op == 200:
@@ -77,7 +90,7 @@ def scan(data):
             else:
                 raise ValueError(f"unterminated script at {start:#x}")
             scripts.append(dict(id=disk_id, reads=reads, implicit=implicit,
-                                children=children, jumps=jumps))
+                                children=children, jumps=jumps, buffers=buffers))
         if not step:
             for index, script in enumerate(scripts):
                 script["rng_scripts"] = reachable(scripts, index)

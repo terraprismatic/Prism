@@ -30,6 +30,8 @@ thstd -d19 "$dir/world09.std" "$dir/world09.txt"
 ```
 
 The stock corpus has 43 ECL files, 530 routines and 169 distinct opcodes.
+The [dispatch catalogue](ecl-dispatch.md) maps each opcode to its native
+entry and each character to its attack factory, initializer and release.
 Counts are static sites. A single instruction in a loop can create many
 objects, and a branch may never run.
 
