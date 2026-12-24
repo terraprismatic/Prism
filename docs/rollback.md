@@ -200,6 +200,10 @@ handoff seed assuming uninterrupted draws. The inferred copy subtracts
 256 wave-order draws from the final local offset. A question mark
 means the pair disagrees or the model found no match within 1024 steps.
 This diagnostic leaves the normal state comparison unchanged.
+When the report shows `ANM slot 2 17+84 -> 16`, compare the number of
+calls on both peers. The [loading animation](native-rollback.md#the-loading-animation)
+uses ten draws per launch. The local replay probe logs `anm_child_rng`
+for opcode 501 on dispatcher ticks 0–15 when either generator changes.
 
 ## Laser and scope collisions
 

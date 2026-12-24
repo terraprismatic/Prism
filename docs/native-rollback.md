@@ -1,9 +1,9 @@
 # TH19 v1.10c rollback audit
 
-The most useful next checks are the second RNG stream during round setup
-and the lifetime of the child at priority 41 owner +0x310. The former has
-a replay symptom. The latter has a concrete native allocation and release
-path but no confirmed failure. Keep these investigations separate.
+The [loading animation](#the-loading-animation) accounts for the observed
+ten-draw rematch split. The [ANM audit](#other-animation-consumers) lists
+related candidates. The lifetime of the child at priority 41 owner +0x310
+is a separate question with no confirmed failure.
 
 All addresses below are hexadecimal RVAs in the stock executable. Add
 0x400000 for the preferred virtual address in objdump. Offsets prefixed
@@ -126,6 +126,9 @@ copy above, the worker generates the wave order from **local** state.
 [wave_table](../crates/th19/src/stage/replay/world.rs) hashes these 1024
 bytes together with the choices and script. The 256 steps leave the
 global generator alone. B30A6 writes a different buffer at 1C6420.
+The inference from the final local seed assumes no other local draws.
+Check 11818C–1181AE in other modes. When 22B254 equals 2 and mask 2
+at 22B0AC is clear, 1181A6 can draw from owner +0x168 before this loop.
 
 ### A split during loading
 
@@ -167,10 +170,112 @@ dispatcher boundaries in local trial replays. Tick zero ends the reset
 update. Use after-update ticks for the table, since the first trace
 numbered before-update samples one lower. These samples bracket changes
 and cannot identify the calling thread or exact instant of the copy.
-For the next trace, group second-generator draws by caller and thread
-during updates zero through four. Include inline advances at 30939,
-30A2E, 3181B, 318FC, 319CA and B308B alongside calls to 2540. A forced
-reseed at frame 90 would leave any derived state untouched.
+
+### The loading animation
+
+Two independent probes reproduced the round two split from source
+`760df5aa8f328cea`. Both agreed on 3515 round one states and stopped at
+the next initial comparison, native frame 90.
+
+* In `b38253da0d57fc0a` temporary wrappers covered all 228 direct calls
+  to 2540. Between reset and frame one every observed draw on 1C6638
+  ran on the dispatcher thread. All 20 host and 10 guest return values
+  matched successive states from 605169786 modulo 0xFFFF00, in order.
+  No inline advance is needed to explain either sequence. The wrappers
+  were removed after collecting the stacks.
+* In `8f4cb69dc5112794` the single retained trial-replay probe at BEE9B
+  sampled both generators around ANM opcode 501. Slot 2, parent 17,
+  byte offset 84, child 16 accounted for **every change** in stream B.
+  Both peers went from 605169786 to 387206829 on update zero. Only the
+  host invoked this child again on update four, going from 387206829
+  to 1457426493. Stream A stayed at 1590970753 across all three calls.
+  The probe reports changes on dispatcher ticks 0–15. It includes any
+  nested activity within the call. Avoid summing nested deltas.
+
+The native path explains how an animation can consume simulation RNG.
+
+1. E7430 selects `ascii.anm`, `ascii_960.anm` or `ascii1280.anm`.
+   E7468 loads slot 2 and E746F stores the file at +0x197B8. At
+   117113–11716A the setup path checks the handle at +0x197C0 of the
+   object rooted at 1D1A34 and creates script 17 when absent. Paths at
+   115D03 and 1161FD signal this handle with 1 via CB830 and clear it.
+2. Priority 42 (CCA30) still runs with flags 4. Its early exit requires
+   both a bit in mask 5 and bit 2. CCAA4 walks the +0x714 list via CCE00.
+   CCE5A calls BD660. The interpreter fetches slot, script and byte
+   offset from +0x1C, +0x28 and +0x2C at BD7C5–BD7E4.
+3. In all three files, script 17 launches 15, 14 and 16 at time 1.
+   Opcode 200 at byte 96 jumps at time 5 to byte 84 and time 1.
+   Only the launch of 16 repeats every four updates. Opcode 501 at
+   BEE9B calls D0770, which calls BD660 at D08BC to run the child
+   immediately. The parent has zero direct RNG operands.
+4. All ten reads in child 16 occur at time zero. The float resolver
+   C1760 sends variables 10010 and 10012 to 4BD0 and 10011 to 4C90.
+   The observed call stacks and operand order agree.
+
+| ANM operation | Return into interpreter | Calls per launch |
+| --- | --- | ---: |
+| 117 | BDEDA | 4 via 4BDC and 2 via 4C9C |
+| 119 | BDFB5 | 3 via 4BDC |
+| 401 | BF6B6 | 1 via 4BDC |
+
+This explains the extra draws without a change in player input or a
+different wave table. The worker's completion affects the window in
+which the animation runs. The observed draws occur in the update
+dispatcher. The exact ordering of the stop signal relative to the
+worker's seed copy still needs a trace if changing setup behavior.
+
+For a fix experiment, isolate the loading effect's RNG and test forced
+short and long loads on the same recording. Compare the seed at the
+worker copy, wave digest, animation pool and serial, frame 90 and every
+finalized gameplay state. Preserving the historical first ten draws
+matters for replay compatibility. Simply forcing the global seed at
+frame 90 leaves previously created children and derived state untouched.
+
+### Other animation consumers
+
+Extract into a fresh directory with the same TH19-capable thdat used
+for [ECL analysis](ecl.md). Keep extracted assets and the index local.
+
+```bash
+dat='udoalg v1.10c/th19.dat'
+mkdir -p target/anm19
+thdat -l19 "$dat" > target/anm19-list
+thdat -x19 -C target/anm19 "$dat" $(awk '/\.anm /{print $1}' target/anm19-list)
+python scripts/audit-anm.py target/anm19 target/anm-index.json
+```
+
+The archive lists title.anm twice. The scan covers 124 distinct extracted
+filenames and 3009 script ordinals. Use the zero-based array index for
+launch targets. The stored ID can differ. Offsets and times in the ANM
+index are decimal. Each file includes a digest.
+
+* 1201 masked operands match stream B variables 10010–10012 or 10022.
+  The latter uses C16D5 for integer reads or C18D1 for float reads.
+  Four match stream A in `ability.anm` 8 and `pl01.anm` 11, both at
+  time 8. C18F4–C1925 select 1C6620 for 10030–10032.
+* RNG can also be implicit. Opcodes 122, 123, 131 and 301 draw from B
+  inside the handler. Stock files contain 4, 0, 7 and 28 occurrences
+  respectively. Opcode 131 can draw twice. Opcode 122 skips a zero
+  modulus. The two 301 paths are mutually exclusive.
+* 374 scripts have direct candidates. Another 133 reach candidates via
+  literal launches (500–506). The per-script `rng_scripts` includes the
+  script itself when applicable. 53 scripts have an unconditional jump
+  spanning at least one such launch. Inspect `jumps[].rng_launch_offsets`
+  first for timing sensitivity.
+
+| Candidate | Why inspect it |
+| --- | --- |
+| ASCII 19 → 18 | Six-update loop in the same files, six masked reads in the child. |
+| aura.anm 13 → 14 | Six launches inside a one-update loop, two masked reads in the child. |
+| effect.anm 103 → 100–102 | Staggered launches inside a six-update loop. |
+| pl18.anm 5 → 6 and 7 | Two launches inside a four-update loop, seven masked reads per child. |
+
+These are static candidates. The scan matches masked operand encodings,
+follows literal launches within a file and checks jump ranges. It does
+not simulate branches, interrupts, callbacks, object lifetimes or
+runtime scheduling. Only the ASCII 17 → 16 path above was confirmed
+as a desync source. Compare launch counts and order across a normal
+update and a restored update before changing any other consumer.
 
 ### A gameplay consumer outside the scripts
 
