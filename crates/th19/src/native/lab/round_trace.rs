@@ -2,6 +2,7 @@
 use super::*;
 use crate::observe::word;
 use std::cell::Cell;
+pub(super) mod experiment;
 
 // This ANM instruction runs its child immediately inside the parent update.
 pub(super) const CHILD: layout::CallSite = layout::CallSite {
@@ -34,14 +35,18 @@ pub(super) unsafe extern "thiscall" fn child(
             word(&LocalMemory, parent.checked_add(0x2c)?)?,
         ))
     });
-    let result = unsafe { original(file, out, script, parent, flags) };
+    let loading = matches!(snapshot, Some((_, _, 2, 17, 84))) && script == 16 && flags == 4;
+    let result = experiment::scope(loading, || unsafe {
+        original(file, out, script, parent, flags)
+    });
     if let Some((tick, before, slot, caller, offset)) = snapshot
         && let Some(after) = Round::rng(&LocalMemory, base)
-        && before != after
+        && (before != after || loading)
     {
         report(
             json!({"event":"anm_child_rng","tick":tick,"slot":slot,"parent":caller,
-                      "offset":offset,"child":script,"before":before,"after":after}),
+                      "offset":offset,"child":script,"before":before,"after":after,
+                      "private_draws":experiment::draws()}),
         );
     }
     result
@@ -60,6 +65,7 @@ thread_local! {
 }
 
 pub(super) fn begin() {
+    experiment::begin();
     LAST.set(None);
     TICK.set(Some(0));
 }
@@ -89,6 +95,7 @@ pub(in crate::native) fn sample(base: usize, phase: &str) {
         global,
         local: [a, b],
     };
+    experiment::observe(base, tick, phase, frame);
     if LAST.replace(Some(state)) != Some(state) || frame == 90 {
         report(
             json!({"event":"round_trace","tick":tick,"phase":phase,"frame":frame,

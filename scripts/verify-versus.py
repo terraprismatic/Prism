@@ -60,15 +60,21 @@ def trace_round(seat, seed, samples, children):
     copied = total - 256 if local == mirror and total is not None and total >= 256 else "?"
     print(f"P{seat+1} round {seed['round']} RNG B   {', '.join(changes)}"
           f"   inferred copy +{copied} assuming 256 local draws")
+    prior_private = 0
     for row in children:
         before, after = row["before"], row["after"]
+        private = row.get("private_draws", 0)
+        label = (f"  tick {row['tick']} ANM slot {row['slot']} "
+                 f"{row['parent']}+{row['offset']} -> {row['child']}")
+        if private > prior_private:
+            print(f"{label}   private RNG {private - prior_private} draws")
+        prior_private = private
         if before[2:] == after[2:]:
             continue
         start, stop = steps.get(before[2]), steps.get(after[2])
         if (start is not None and stop is not None and stop >= start
                 and before[2] == before[3] and after[2] == after[3]):
-            print(f"  tick {row['tick']} ANM slot {row['slot']} "
-                  f"{row['parent']}+{row['offset']} -> {row['child']}   RNG B +{start} to +{stop}")
+            print(f"{label}   RNG B +{start} to +{stop}")
 
 
 def rounds(path, seat, pacing=False, *, allow_interrupted=False):

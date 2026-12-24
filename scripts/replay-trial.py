@@ -54,7 +54,7 @@ def prepare(host, guest):
     return picks, tape
 
 
-def run(game, picks, tape):
+def run(game, picks, tape, loading_test=None):
     if not (game / "th19.exe").is_file():
         raise ValueError("Select a standalone v1.10c folder")
     root = Path(__file__).resolve().parents[1]
@@ -74,6 +74,9 @@ def run(game, picks, tape):
     recording.write_text(json.dumps(tape))
     env = dict(os.environ, PRISM_TH19=str(game.resolve()), PRISM_TRIAL_REPLAY=str(recording),
                PRISM_TEST_PICKS=json.dumps(picks), PRISM_FULL_LOG="1")
+    env.pop("PRISM_LOADING_TEST", None)
+    if loading_test:
+        env["PRISM_LOADING_TEST"] = loading_test
     subprocess.run([exe, "--match-test"], cwd=out, env=env, check=True)
     archive, = (out / "logs").glob("*-logs-host.zip")
     verify["verify"](archive, archive, None, True)
@@ -84,10 +87,19 @@ if __name__ == "__main__":
     parser.add_argument("host", type=Path)
     parser.add_argument("guest", type=Path)
     parser.add_argument("--game", type=Path, help="build and launch against this standalone folder")
+    parser.add_argument("--loading-test", choices=("control", "private", "recorded-prefix"),
+                        help="skew rematch loading and select the loading-effect RNG experiment")
     args = parser.parse_args()
+    if args.loading_test and not args.game:
+        parser.error("--loading-test requires --game")
     try:
         picks, tape = prepare(args.host, args.guest)
+        if (args.loading_test == "recorded-prefix"
+                and verify["match_id"](args.host, "host") != "760df5aa8f328cea"):
+            parser.error("recorded-prefix uses the draw counts from match 760df5aa8f328cea")
         if args.game:
-            run(args.game, picks, tape)
+            if args.loading_test and len(tape) < 2:
+                parser.error("--loading-test needs a recording with a rematch")
+            run(args.game, picks, tape, args.loading_test)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
