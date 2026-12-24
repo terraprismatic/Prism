@@ -224,12 +224,8 @@ which the animation runs. The observed draws occur in the update
 dispatcher. The exact ordering of the stop signal relative to the
 worker's seed copy still needs a trace if changing setup behavior.
 
-For a fix experiment, isolate the loading effect's RNG and test forced
-short and long loads on the same recording. Compare the seed at the
-worker copy, wave digest, animation pool and serial, frame 90 and every
-finalized gameplay state. Preserving the historical first ten draws
-matters for replay compatibility. Simply forcing the global seed at
-frame 90 leaves previously created children and derived state untouched.
+The local experiments below compare the copied seed, wave table,
+animation pool head, spawn serial, frame 90 and confirmed gameplay.
 
 ### Other animation consumers
 
@@ -285,26 +281,65 @@ cannot feed back into the simulation. The worker copies B into the wave
 generator. A projectile path below calls the very same 4BD0 helper used by
 the loading effect. Redirecting every call at 4BDC would change both.
 
-The narrow experiment is slot 2, parent 17, offset 84, child 16 during
-rematch setup. The [trial probe](../crates/th19/src/native/lab/round_trace.rs)
-already sees these fields at BEE9B. During the synchronous child call,
-use a dispatcher-thread scope to select a private B-compatible generator
-at 4BDC and 4C9C only for that effect. Both sites pass the RNG object in
-ECX to 2540. Preserve its range and the native float conversions. Keep
-the shared object untouched throughout, since a worker could observe a
-temporary seed swap. Check for reentrant unrelated work before extending
-the scope to other children. This is a design proposal.
+The [trial experiment](../crates/th19/src/native/lab/round_trace/experiment.rs)
+targets slot 2, parent 17, offset 84, child 16, with flags 4 on the first
+16 dispatcher ticks after reset. A thread-local scope around the
+synchronous child call selects a private RNG object at 4BDC and 4C9C.
+Both sites still call native 2540 and use the original float conversions.
+The other calls through these sites use their original RNG objects.
 
-Two compatibility choices need separate tests. Routing every launch to
-private state removes even the first ten draws used by the traced runs.
-Keeping the first launch on B preserves that prefix, but a worker can
-still copy before it and a recording that used twenty draws can diverge.
-Test the copy itself under varied load durations. Both peers must use the
-same rule. A cosmetic stream can be omitted from synchronization only
-after verifying that its outputs cannot affect branching, lifetimes,
-shared allocations, IDs or gameplay. Even a fixed number of draws per
-launch does nothing to equalize the number of children created. Native
-shots resolve sprite IDs through the [shared pool](../crates/th19/src/stage/replay/animations.rs).
+Run either mode with the matching archives from `games/new_gamess`.
+Use the project-local standalone v1.10c folder.
+
+```powershell
+python scripts/replay-trial.py HOST.zip GUEST.zip --game 'udoalg v1.10c' --loading-test control
+python scripts/replay-trial.py HOST.zip GUEST.zip --game 'udoalg v1.10c' --loading-test private
+python scripts/replay-trial.py HOST.zip GUEST.zip --game 'udoalg v1.10c' --loading-test recorded-prefix
+```
+
+Only the local recorded trial enables the experiment. The host delays the
+setup worker by 110 ms at 118B77, after it copies B and before it makes
+256 local draws. The guest delays the dispatcher by 180 ms after tick
+zero. Use the resulting host archive for both arguments to
+`verify-versus.py --pacing` since it contains both seats' logs.
+
+| Mode | Output match | Round 2 animation draws by host and guest | Wave table at frame 90 | Agreement |
+| --- | --- | --- | --- | --- |
+| Control | `4fd7f5dfa8ddf013` | 30 and 10 on B | Both match the source | 3515 states in round 1. Round 2 stopped at frame 90 with only RNG differing. |
+| Private | `49f553bcdb7fb614` | 30 and 10 on the private RNG | Both changed from `a71d4335…` to `63b876d3…` | 3515 and 1736 states. The changed round 2 ended the match 2–0. |
+| Recorded prefix | `f2200874166fb15c` | 30 and 10 on the private RNG | Both rematches match the source | 16,898 states across three rounds. The match ended 1–2, as recorded. |
+
+In the control, both workers copied 387206829 (+10) from seed 605169786.
+At frame 90 the host reached 1576564315 (+30) and the guest stayed at
+387206829. With private routing both workers copied 605169786 and both
+peers still held it at frame 90. The host reached frame 1 on tick 11
+and the guest on tick 4 in both trials.
+
+The private run still had different animation pool heads at frame 90
+(64813 and 64811), as did the control. In the private run the serial
+increased by 769 and 767 from the end of tick zero to frame 90.
+That is consistent with two extra launches on the host. Agreement
+on the checked gameplay state permits this difference in these rounds.
+Other effects still need individual checks for branching, lifetimes,
+shared allocations and IDs. Native shots resolve sprite IDs through
+the [shared animation pool](../crates/th19/src/stage/replay/animations.rs).
+
+The `recorded-prefix` experiment uses the ten draws before the wave
+copy and ten additional draws by frame 90 measured in both rematches
+of source `760df5aa8f328cea`. It moves the first batch to just after
+seeding at reset and the second to the worker just after the copy.
+The dispatcher still uses private RNG for the child. This checks
+whether the historical wave tables and gameplay can be replayed under
+forced timing skew. The counts belong to this fixture.
+
+Both workers copied B at +10 and both peers reached frame 90 at +20
+in each rematch. The host ran the child three times in both rematches.
+The guest ran it once in round 2 and twice in round 3. The full setup
+summaries and all finalized frame records on both peers matched the
+earlier full-log replay `404ab7021c351b77` exactly. This comparison
+covers 3515, 7150 and 6233 gameplay states. Some post-knockout position
+traces still differ. The private RNG addresses this RNG dependency
+while the shared animation pool still reflects the loading schedule.
 
 #### Loop inventory
 
