@@ -3,6 +3,50 @@ use super::*;
 use crate::observe::word;
 use std::cell::Cell;
 
+// This ANM instruction runs its child immediately inside the parent update.
+pub(super) const CHILD: layout::CallSite = layout::CallSite {
+    name: "trial_anm_child",
+    rva: 0xbee9b,
+    instruction: [0xe8, 0xd0, 0x18, 0x01, 0],
+    target: 0xd0770,
+    target_prefix: &[0x55, 0x8b, 0xec, 0x6a, 0xff, 0x68],
+};
+
+type Child = unsafe extern "thiscall" fn(usize, usize, u32, usize, u32) -> usize;
+
+pub(super) unsafe extern "thiscall" fn child(
+    file: usize,
+    out: usize,
+    script: u32,
+    parent: usize,
+    flags: u32,
+) -> usize {
+    let base = lab_base();
+    // SAFETY: Verified D0770 takes the ANM file in ECX and pops four
+    // arguments at D0973. Forward the output pointer and return value.
+    let original = unsafe { std::mem::transmute::<usize, Child>(base + CHILD.target) };
+    let snapshot = TICK.get().filter(|&tick| tick < 16).and_then(|tick| {
+        Some((
+            tick,
+            Round::rng(&LocalMemory, base)?,
+            word(&LocalMemory, parent.checked_add(0x1c)?)?,
+            word(&LocalMemory, parent.checked_add(0x28)?)?,
+            word(&LocalMemory, parent.checked_add(0x2c)?)?,
+        ))
+    });
+    let result = unsafe { original(file, out, script, parent, flags) };
+    if let Some((tick, before, slot, caller, offset)) = snapshot
+        && let Some(after) = Round::rng(&LocalMemory, base)
+        && before != after
+    {
+        report(
+            json!({"event":"anm_child_rng","tick":tick,"slot":slot,"parent":caller,
+                      "offset":offset,"child":script,"before":before,"after":after}),
+        );
+    }
+    result
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct Sample {
     flags: u32,

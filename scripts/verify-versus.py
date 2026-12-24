@@ -39,7 +39,7 @@ def match_id(path, role):
     return key
 
 
-def trace_round(seat, seed, samples):
+def trace_round(seat, seed, samples, children):
     """Report distances consistent with uninterrupted draws, without requiring them."""
     steps = {}
     state = seed["seed"][2]
@@ -60,12 +60,22 @@ def trace_round(seat, seed, samples):
     copied = total - 256 if local == mirror and total is not None and total >= 256 else "?"
     print(f"P{seat+1} round {seed['round']} RNG B   {', '.join(changes)}"
           f"   inferred copy +{copied} assuming 256 local draws")
+    for row in children:
+        before, after = row["before"], row["after"]
+        if before[2:] == after[2:]:
+            continue
+        start, stop = steps.get(before[2]), steps.get(after[2])
+        if (start is not None and stop is not None and stop >= start
+                and before[2] == before[3] and after[2] == after[3]):
+            print(f"  tick {row['tick']} ANM slot {row['slot']} "
+                  f"{row['parent']}+{row['offset']} -> {row['child']}   RNG B +{start} to +{stop}")
 
 
 def rounds(path, seat, pacing=False, *, allow_interrupted=False):
     start = reset = last = None
     seed = None
     samples = []
+    children = []
     selection = []
     with open_log(path, ("host", "guest")[seat]) as handle:
         for line in handle:
@@ -77,10 +87,13 @@ def rounds(path, seat, pacing=False, *, allow_interrupted=False):
             if pacing and event == "round_seed":
                 seed = row
                 samples = []
+                children = []
+            elif pacing and event == "anm_child_rng" and seed is not None:
+                children.append(row)
             elif pacing and event == "round_trace" and seed is not None:
                 samples.append(row)
                 if row["frame"] == 90:
-                    trace_round(seat, seed, samples)
+                    trace_round(seat, seed, samples, children)
                     seed = None
             if event == "network_error":
                 print(f"P{seat+1} stopped at native frame {row['frame']}   {row['reason']}")

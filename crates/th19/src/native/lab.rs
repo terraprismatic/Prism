@@ -452,6 +452,8 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         sites.push((TRIAL_GUEST_CHARACTER, trial_guest_character as *const ()));
         sites.push((TRIAL_CARD, trial_card as *const ()));
         sites.push((TRIAL_RESET, trial_reset as *const ()));
+        #[cfg(feature = "trial-replay")]
+        sites.push((round_trace::CHILD, round_trace::child as *const ()));
     }
     if roster::SETTINGS.get().is_some() {
         sites.push((TRIAL_CHARACTER, trial_character as *const ()));
