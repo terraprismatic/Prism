@@ -83,12 +83,47 @@ def direct(arg):
         return int(arg, 16) - BASE
 
 
+def jump_tables(data, code):
+    """Recognize bounded MSVC switches, including byte-indexed tables."""
+    tables = {}
+    previous = deque(maxlen=4)
+    for pc, (op, arg) in code.items():
+        match = re.fullmatch(r"DWORD PTR \[(\w+)\*4\+(0x\w+)\]", arg) if op == "jmp" else None
+        if match:
+            reg, address = match.groups()
+            before = list(previous)
+            selector = None
+            if before[-1][0] == "movzx":
+                selector = re.fullmatch(rf"{reg},BYTE PTR \[{reg}\+(0x\w+)\]", before.pop()[1])
+            if before[-1][0] == "push":
+                before.pop()
+            cmp_op, operands = before[-2]
+            limit = re.fullmatch(rf"{reg},(0x\w+)", operands)
+            if cmp_op == "cmp" and limit and before[-1][0] == "ja":
+                count = int(limit[1], 16) + 1
+                table = int(address, 16) - BASE
+                if not (0 < count <= 4096 and 0x1000 <= table < 0x17b000):
+                    raise ValueError(f"review switch bounds at {pc:#x}")
+                indices = range(count)
+                if selector:
+                    offset = int(selector[1], 16) - BASE - 0xc00
+                    indices = data[offset:offset + count]
+                targets = [struct.unpack_from("<I", data, table - 0xc00 + 4*i)[0] - BASE
+                           for i in indices]
+                if len(targets) != count or any(target not in code for target in targets):
+                    raise ValueError(f"review switch targets at {pc:#x}")
+                tables[pc] = targets
+        previous.append((op, arg))
+    return tables
+
+
 def walk(entry, code, following, literals, boundaries=(), switches=None):
     """Follow local branches and direct tail jumps. Keep calls as leaves."""
     todo = [entry]
     seen = set()
     calls = {}
     stops = []
+    branches = []
     while todo:
         pc = todo.pop()
         if pc in seen or pc in boundaries:
@@ -101,12 +136,13 @@ def walk(entry, code, following, literals, boundaries=(), switches=None):
         if op == "call":
             dest = direct(arg)
             calls[hex(pc)] = hex(dest) if dest is not None else arg
-            # 27A0 terminates in int3. Its VM caller borders the switch table.
-            if dest == 0x27a0:
+            # Both terminate in int3. Callers border embedded switch tables.
+            if dest in (0x27a0, 0x627e2):
                 continue
         if op.startswith(("j", "loop")):
             dest = direct(arg)
             if switches and pc in switches:
+                branches.append(hex(pc))
                 todo.extend(switches[pc])
             elif dest is None:
                 stops.append(hex(pc))
@@ -124,7 +160,7 @@ def walk(entry, code, following, literals, boundaries=(), switches=None):
             rva = int(address, 16) - BASE
             if 0x1c2000 <= rva < 0x239154:
                 globals_used[hex(pc)] = [hex(rva), op, arg]
-    return dict(entry=hex(entry), calls=calls, unresolved=stops, data_refs=globals_used,
+    return dict(entry=hex(entry), calls=calls, unresolved=stops, switches=branches, data_refs=globals_used,
                 rng=[hex(pc) for pc in sorted(seen.intersection(literals))])
 
 
@@ -264,10 +300,11 @@ def native(exe, ecl):
     following = dict(zip(addresses, addresses[1:]))
     literals = {int(pc, 16) for group in rng.values() for pc in group}
     cache = {}
+    tables = jump_tables(data, code)
 
     def method(entry):
         if entry not in cache:
-            cache[entry] = walk(entry, code, following, literals)
+            cache[entry] = walk(entry, code, following, literals, switches=tables)
         return cache[entry]
 
     characters = roster(data, method)
@@ -289,7 +326,10 @@ def native(exe, ecl):
     roots.extend(record for slots in characters.values() for record in slots.values())
     graph = reachable([*roots, *handlers.values()], method)
     graph.update((record["entry"], method(int(record["entry"], 16))) for record in roots)
+    used = {site for record in graph.values() for site in record["switches"]}
     return dict(sha256=SHA256, direct_calls=calls, rng_literals=rng, rng_stores=stores,
+                switches={hex(pc): list(map(hex, targets)) for pc, targets in tables.items()
+                          if hex(pc) in used},
                 rng_multiplier_sites=multipliers, roster=characters, tasks=tasks,
                 handlers=handlers, methods=graph)
 

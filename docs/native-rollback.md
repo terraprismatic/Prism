@@ -45,7 +45,12 @@ attachment.
   to `methods["0xc380"]`, then use `direct_calls["0xd6b50"]` to
   check the allocator site. The local handler walk ends at the VM's
   shared continuation. The four nested selector tables are included.
-* `methods` contains 981 task, roster and direct callee entries. The
+* `switches` maps each of 51 reachable bounded jump tables to an array
+  of destination RVAs in normalized index order. Byte selectors have
+  already been applied. Duplicate destinations preserve case numbering.
+  Each method lists the jump sites it reaches. This covers all cases,
+  including cases outside the stock script corpus.
+* `methods` contains 1,264 task, roster and direct callee entries. The
   graph follows direct calls to exhaustion, treating the indexed heap
   and RNG primitives, 27A0 and 62F2D as leaves. Deduplicate cycles when
   traversing it. The shorter `tasks` witness lists retain a five-edge
@@ -56,9 +61,12 @@ attachment.
 
 This is a static candidate list. The walker takes both sides of branches
 and follows direct jumps. It records indirect calls as operands. There
-are unresolved stops in 45 method entries. The only stop at a method
+are unresolved stops in 12 method entries. The only stop at a method
 entry is 62A4A, a jump through import slot 17B094 (GetCurrentThreadId).
-Other indirect jumps need their own switch or virtual slot analysis. There
+The other sites include two import jumps, five virtual tail calls,
+three copy routine branches and an indirect jump through EBX.
+The walker stops after calls to 627E2, which ends in INT3 at 62816.
+This avoids decoding the jump table at 13920C as instructions. There
 is no proof of branch feasibility, thread ordering or runtime frequency.
 Linear disassembly can miss code near embedded data. The tool checks each
 parsed hook against the original E8 displacement as well as the listing.
@@ -72,6 +80,14 @@ This extends the paths from tasks 19, 41, 28 and setup. In particular,
 10F1D0 calls 2540 at 10F279 and 10F2C9, and 14E960 calls it at 14EBA5
 and 14EC1E. All four sites load stream A. These calls were already in
 the executable-wide census, but lacked paths from the analysis roots.
+
+Following bounded switches adds 283 methods and paths to 18 more calls
+to 2540. For example, priority 14 reaches the animation interpreter
+through CC9DA and CCD1A. Its BECAF switch reaches C072B (buffer
+allocation). A separate path through CC9DA, CCD47 and CBD3E reaches
+68FC (buffer release). Priority 42 has the corresponding paths through
+CCAA4 and CCE5A or CCE87. These are possible paths for both managers.
+Pairing an allocation with a release requires the runtime object address.
 
 ### RNG paths that bypass 2540
 
