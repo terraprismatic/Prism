@@ -1283,15 +1283,75 @@ heap records remained among 133 active. At 10212 one remained among
 player ID. The new capture handles this case. The peers agreed on
 13,994 shared states in round one. The source ended mid-round after
 13,902 recovered inputs. Subsequent play, including rounds two and
-three, is a local continuation. The counts do not identify the
-allocator caller or establish that a heap record ran a hit callback.
-Trace the six allocator callers during 10160..10175 to distinguish
-the 78 other records and determine which allocations spill.
+three, is a local continuation.
 
 The Yuuma source stopped on both peers at 3138 with an unverified
 callback-zero animation effect of 14,336 registered bytes. Its replay
 continued past that stop with 3,258 shared states in agreement.
 Neither side showed sustained damage overflow in this case.
+
+### Who filled priority 27?
+
+For a local paired replay set `PRISM_DAMAGE_TRACE=1` in the environment
+of `scripts/replay-trial.py`. The trial DLL observes the six calls to
+11EAC0 and thirteen calls to 120320. Five constructors share a checked
+EBP prologue, so the probe saves the caller's return RVA. The inlined
+2D9F5 path needs only the site. Birth reads the full ID at +90 before
+the constructor finishes. Retirement samples tagged IDs and callback
+indices before entering 120320. The snapshot walk records ID, callback
+and flags at 96 or more active records or while any heap node remains.
+Run the following with the paired output archive and fresh audit index.
+
+```text
+python scripts/damage-trace.py HOST.zip INDEX.json 9021 10171 10174 10175 10212
+```
+
+The reader groups identical first-round captures and rejects conflicting
+caller assignments for a sampled ID across predictions. A full ID can
+repeat on rewind or counter wrap. The reported birth and retirement
+frames are sets of observations, not allocation generations.
+
+**World effects own gameplay damage.** At 109ED0 nonpositive enemy
+health can lead to 10C1F0. Subject to enemy flags at +63A0, 10C436
+calls 11D4E0. Its other direct caller is Tsukasa's update at 1EA17.
+11D53D allocates a 0x78-byte priority 34 object (`world_1`, link +50).
+11D800 calls 11CC70, which creates radial damage at 11CD74, saves the
+full ID at object +64 and adds flag 0x20 at 11CD8E. 11C911 resolves
+that ID to update radius +18. Cleanup checks the lookup at 11C863,
+retires surviving damage at 11C86E and frees the object at 11C891.
+Prism captures the object and the priority 27 record separately.
+Restoring only one can leave a stale ID or a wrong radius.
+
+Suika's bomb vtable +8 points to 25C80. Its active branch creates one
+radial record at 25FDB and two at 26071 using the same +108 position
+for both loop iterations. Each receives timer 1 and flag 0x10. Both
+sites ran during the replay. Neither contributed to the peak below.
+
+Both peers in rerun `e249bacec899b570` of `384e6f4c86f094bc` agreed on
+these counts. Parentheses give the heap subset of each column.
+
+| Native frame | Side | World effects 11CD74 | Shots 14EF4B | Total |
+| ---: | --- | ---: | ---: | ---: |
+| 9021 | Enoko | 113 (0) | 3 (0) | 116 |
+| 10171 | Suika | 78 (1) | 51 (0) | 129 |
+| 10174 | Suika | 75 (2) | 58 (5) | 133 |
+| 10175 | Suika | 73 (2) | 60 (8) | 133 |
+| 10212 | Suika | 5 (1) | 21 (0) | 26 |
+
+The first spill at the historical stop is world damage ID 0x1014296.
+All subsequent events here are local continuation. That ID and
+0x10142A0 expired via 11FB94 at 10201 and 10213. Eight callback-one
+records born at 10172..10175 reached default hit retirement 14FC47
+at 10185, 10187 and 10189. None retired via hit 3 or hit 9. These
+are heap **damage** records. The owning shots can still be inline.
+The next check is whether 12041D actually defers each release through
+the collector's reads and writes at 120722..28. The retirement probe
+cannot establish physical release or a divergent access.
+
+The native probes also saw eight Enoko world damage IDs 0x1000B95
+through 0x1000B9C born at 10292 and retired at 10332 via 11FB94.
+These events followed the last population capture (host 10268, guest
+10263) during transition. Keep them separate from the snapshot maxima.
 
 ### Shared cards
 

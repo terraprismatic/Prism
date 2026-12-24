@@ -148,7 +148,10 @@ def rounds(path, seat, pacing=False, *, allow_interrupted=False):
                         positions = set()
                         for i in range(row["victory_ticks"]):
                             motion = json.loads(next(handle, "null"))
-                            while motion and motion.get("event") == "script_shake":
+                            # Native effects can create and retire damage while
+                            # the winner moves after the last rollback capture.
+                            while motion and motion.get("event") in (
+                                    "script_shake", "damage_birth", "damage_retire"):
                                 motion = json.loads(next(handle, "null"))
                             if (not motion or motion.get("event") != "victory_input"
                                     or motion["tick"] != i or motion["winner"] != row["winner"]
