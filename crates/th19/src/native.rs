@@ -306,10 +306,15 @@ unsafe extern "system" {
 #[unsafe(no_mangle)]
 pub unsafe extern "thiscall" fn prism_run_update(app: *mut c_void) -> i32 {
     let Some(native) = CALLS.get() else { return 0 };
+    #[cfg(feature = "trial-replay")]
+    lab::round_trace::sample(native.base, "before_update");
     // SAFETY: The wrapper replaces that call site and receives its ECX.
-    observe_update(native.base, app as usize, || unsafe {
+    let result = observe_update(native.base, app as usize, || unsafe {
         (native.update)(app)
-    })
+    });
+    #[cfg(feature = "trial-replay")]
+    lab::round_trace::sample(native.base, "after_update");
+    result
 }
 
 fn observe_update(base: usize, app: usize, step: impl FnOnce() -> i32) -> i32 {
@@ -442,6 +447,8 @@ fn observe_update(base: usize, app: usize, step: impl FnOnce() -> i32) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn prism_run_draw() -> i32 {
     let Some(native) = CALLS.get() else { return 0 };
+    #[cfg(feature = "trial-replay")]
+    lab::round_trace::sample(native.base, "before_draw");
     #[cfg(feature = "offline-lab")]
     if lab::MODE.get() == Some(&crate::stage::replay::Mode::Angles) {
         crate::stage::replay::before_draw(&LocalMemory, native.base);

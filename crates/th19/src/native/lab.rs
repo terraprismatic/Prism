@@ -19,6 +19,8 @@ const STANDALONE: [u8; 28] = [
 ];
 pub(super) static MODE: OnceLock<crate::stage::replay::Mode> = OnceLock::new();
 mod playback;
+#[cfg(feature = "trial-replay")]
+pub(super) mod round_trace;
 mod roster;
 mod scope;
 mod selection;
@@ -65,6 +67,8 @@ unsafe extern "C" fn trial_reset() {
     unsafe { std::mem::transmute::<usize, unsafe extern "C" fn()>(base + TRIAL_RESET.target)() };
     if let Some(settings) = MODE.get().and_then(|m| m.network()) {
         crate::stage::replay::network::prepare_next_round(base, settings);
+        #[cfg(feature = "trial-replay")]
+        round_trace::begin();
     }
 }
 
