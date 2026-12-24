@@ -277,6 +277,71 @@ runtime scheduling. Only the ASCII 17 → 16 path above was confirmed
 as a desync source. Compare launch counts and order across a normal
 update and a restored update before changing any other consumer.
 
+### Can cosmetic RNG use a separate stream?
+
+Yes. The two native streams already have simulation consumers. Keep both
+in the checkpoint and add a private generator for effects whose results
+cannot feed back into the simulation. The worker copies B into the wave
+generator. A projectile path below calls the very same 4BD0 helper used by
+the loading effect. Redirecting every call at 4BDC would change both.
+
+The narrow experiment is slot 2, parent 17, offset 84, child 16 during
+rematch setup. The [trial probe](../crates/th19/src/native/lab/round_trace.rs)
+already sees these fields at BEE9B. During the synchronous child call,
+use a dispatcher-thread scope to select a private B-compatible generator
+at 4BDC and 4C9C only for that effect. Both sites pass the RNG object in
+ECX to 2540. Preserve its range and the native float conversions. Keep
+the shared object untouched throughout, since a worker could observe a
+temporary seed swap. Check for reentrant unrelated work before extending
+the scope to other children. This is a design proposal.
+
+Two compatibility choices need separate tests. Routing every launch to
+private state removes even the first ten draws used by the traced runs.
+Keeping the first launch on B preserves that prefix, but a worker can
+still copy before it and a recording that used twenty draws can diverge.
+Test the copy itself under varied load durations. Both peers must use the
+same rule. A cosmetic stream can be omitted from synchronization only
+after verifying that its outputs cannot affect branching, lifetimes,
+shared allocations, IDs or gameplay. Even a fixed number of draws per
+launch does nothing to equalize the number of children created. Native
+shots resolve sprite IDs through the [shared pool](../crates/th19/src/stage/replay/animations.rs).
+
+#### Loop inventory
+
+All 53 candidate parents reach B in the children launched inside their
+back edges. None of these children has another literal launch. All
+identified child draws are at script time zero. For each jump, select
+the children at `rng_launch_offsets` and sum their masked reads plus
+`implicit[].max_draws` once per launch site. The last column is this
+static sum for one traversal, assuming all listed instructions execute
+once. It is neither a measured frame cost nor proof of a desync.
+Periods are jump time minus resume time. Script IDs are decimal.
+
+| File stem | Parent ordinals | Period | Launch sites | Child draws |
+| --- | --- | ---: | ---: | ---: |
+| ascii, ascii_960, ascii1280 | 17 | 4 | 1 | 10 |
+| ascii, ascii_960, ascii1280 | 19 | 6 | 1 | 6 |
+| aura | 13 | 1 | 6 | 12 |
+| aura | 15 | 1 | 10 | 20 |
+| ability, pl07 | 18 and 5 respectively | 24 | 24 | 48 |
+| ability, pl18 | 47 and 5 respectively | 4 | 2 | 14 |
+| effect | 103 through 131 in steps of 4 | 6 | 3 | 7 |
+| enemy | 91, 92, 96, 97, 101, 102, 106, 107 | 24 | 24 | 120 |
+| enemy | 93, 98, 103, 108 | 1 | 1 | 5 |
+| ghost | 2, 3, 6, 7, 10, 11, 14, 15 | 24 | 24 | 120 |
+| pl07b | 10 through 31 in steps of 3 | 24 | 24 | 120 |
+| pl02b, pl06b | 10 and 13 respectively | 10 | 2 | 4 |
+| pl05 | 5 | 8 | 4 | 24 |
+| pl06 | 5 | 4 | 2 | 12 |
+| pl13b | 13 | 40 | 4 | 12 |
+
+The 120-draw groups include 24 implicit sprite choices at opcode 301.
+Ability 18 and pl07 5 each read B twice at byte 60 before the jump target
+at byte 80. Those reads are outside the sum. Prioritize ASCII 19 for
+another transition trace and aura 15 for a one-update discrepancy test.
+An effect executing on identical simulation updates can safely stay on
+the synchronized stream even if it consumes many draws.
+
 ### A gameplay consumer outside the scripts
 
 Priority 37 calls F5130 at F4D60 or F4D77 depending on object fields
