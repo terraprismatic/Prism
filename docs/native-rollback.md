@@ -1212,8 +1212,8 @@ Yuuma uses the same controller offset +D8 for interpolation, writing
 The trace gives no reason to attribute those groups' random draws to
 Yuuma C2. Indirect calls remain outside the direct graph.
 
-**Controller clocks.** These three controllers pass +8C as the first
-clock. Seiran and Aunn pass zero as the second. Suika passes +8C for
+**Controller clocks.** These four controllers pass +8C as the first
+clock. Seiran and Aunn pass zero as the second. Suika and Enoko pass +8C for
 both. Each release sets the group field and the update checks its
 timer before calling 14F990. The table counts matches for one uninterrupted
 window from zero with unit timer steps, before any retirement or gates.
@@ -1224,6 +1224,7 @@ Each cell gives ticks, total attempts and peak attempts in one tick.
 | Seiran | +D8 | 30 / 18 / 3 | 200 / 34 / 2 | 14156C, 1415AE |
 | Aunn | +D4 | 30 / 60 / 2 | 90 / 180 / 2 | 13ED9C, 13EDDC |
 | Suika | +D8 | 80 / 280 / 5 | 180 / 810 / 7 | 26DBC, 26E42 |
+| Enoko | +D8 | 10 / 3 / 3 | 60 / 24 / 6 | 2A69F, 2A730 |
 
 Suika's 810 attempts make her a useful stress case alongside Reimu.
 Her nine group 11 rows are type zero. The bounds check at 14E0D9
@@ -1235,7 +1236,66 @@ four type 8 rows instead use timeout 999 and update callback 14ADC0,
 which checks age 130 at 14AFA9. Counting only visible projectiles
 can miss slots awaiting cleanup.
 
-**Shared cards.** The card loop at 14E82A calls vtable +1C. All 18
+### Measuring damage pool pressure
+
+The shot path pushes 0x98967F at 14EF32 for the timer copied into
+damage +80 at 11F443..46. This is separate from the identical +A0
+limit stored at 11F47A. Ordinary shots can therefore retain records
+until a hit or cleanup. At unit speed Yuuma's one-tick radial record
+instead expires at the next priority 27 pass. Neither scheduled shots
+nor visible bullets measure occupancy.
+
+In a `trial-replay` build, the existing priority 27 walk reports
+`damage_population` for each side. 11FFC4 stores the native side at
++647C and 11FFF8 publishes the manager in that side's table. The
+probe counts linked records, callback-one records and validated heap
+nodes independently. Heap nodes can survive while inline slots return
+to the free chain. Count them directly even below 128 active records.
+Use `scripts/replay-trial.py` with the two archives and standalone game
+as above. The pacing report from `scripts/verify-versus.py` includes
+each maximum and the first native frame at peak population. Counts
+include speculative and resimulated snapshots. They can miss objects
+created and retired within one update.
+
+The original guest log for `384e6f4c86f094bc` stopped at native frame
+10171. Its `unaccounted` event identifies allocation 91641, a live
+200-byte non-array object. Two links in `Manager(0, 27)` point four
+bytes into it. Offset 25424 is 0x10 + 127 × 0xC8 + 8, the last inline
+record's next pointer. Offset 25636 is 0x6424, the active tail. This
+is evidence of a heap damage node even though the old log has no
+population counter. The manager number here is dispatch order.
+
+Both local peers reported these round-one maxima independently.
+The shot and heap columns are separate maxima across all captures.
+
+| Source → replay | Native side | Active peak | First frame at peak | Shot peak | Heap peak |
+| --- | --- | ---: | ---: | ---: | ---: |
+| e57f8d584ad1f0f2 → 73c5abac841f584a | 0 Yuuma | 22 | 3113 | 10 | 0 |
+| Same | 1 Saki | 31 | 292 | 27 | 0 |
+| 384e6f4c86f094bc → 423b7a2caa37e12e | 0 Enoko | 116 | 9021 | 39 | 0 |
+| Same | 1 Suika | 133 | 10174 | 88 | 10 |
+
+**Stock damage overflow confirmed.** On both peers Suika's first heap
+record appeared at native frame 10171, matching the old failure.
+Of 129 records, 51 had callback one and 78 did not. At 10175 ten
+heap records remained among 133 active. At 10212 one remained among
+26. This explains why the old dispatch label cannot be used as a
+player ID. The new capture handles this case. The peers agreed on
+13,994 shared states in round one. The source ended mid-round after
+13,902 recovered inputs. Subsequent play, including rounds two and
+three, is a local continuation. The counts do not identify the
+allocator caller or establish that a heap record ran a hit callback.
+Trace the six allocator callers during 10160..10175 to distinguish
+the 78 other records and determine which allocations spill.
+
+The Yuuma source stopped on both peers at 3138 with an unverified
+callback-zero animation effect of 14,336 registered bytes. Its replay
+continued past that stop with 3,258 shared states in agreement.
+Neither side showed sustained damage overflow in this case.
+
+### Shared cards
+
+The card loop at 14E82A calls vtable +1C. All 18
 direct callers of DE910 are accounted for by these slots. Groups 20
 through 37 contain 34 rows in total, identical across all 19 files
 when compared group by group. Six card IDs select callbacks with

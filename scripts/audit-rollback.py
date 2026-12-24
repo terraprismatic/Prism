@@ -653,6 +653,7 @@ def shot_sources(shots, code, method, charges, cards):
         ("Seiran", 0xd8, (0x18d05, 0x1bf18), (0x14154f, 0x14158f), (0x141554, 0x141596), False),
         ("Aunn", 0xd4, (0x1a995, 0x1aa07), (0x13ed7f, 0x13edbf), (0x13ed84, 0x13edc4), False),
         ("Suika", 0xd8, (0x26add, 0x26b7b), (0x26da0, 0x26e24), (0x26da5, 0x26e2b), True),
+        ("Enoko", 0xd8, (0x23f6e, 0x23fe6), (0x2a683, 0x2a714), (0x2a688, 0x2a719), True),
     ]:
         for i, role in enumerate(("lower", "level2")):
             group = 10 + i
@@ -756,6 +757,11 @@ def damage_collection(code, following, method):
         (0x120728, "add", "DWORD PTR [esi+0x9c],eax"),
         (0x120788, "cmp", "eax,0x98967f"),
         (0x12079e, "mov", "edx,DWORD PTR [ebp-0x4c]"),
+        (0x11ffc4, "mov", "DWORD PTR [ebx+0x647c],ecx"),
+        (0x11fff8, "mov", "DWORD PTR [ecx*4+0x5d1a90],ebx"),
+        (0x14ef32, "push", "0x98967f"),
+        (0x11f443, "mov", "eax,DWORD PTR [ebp+0x18]"),
+        (0x11f446, "mov", "DWORD PTR [edi+0x80],eax"),
         (0x11f47a, "mov", "DWORD PTR [edi+0xa0],0x98967f"),
         (0x120334, "je", "0x52042f"),
     ]:
