@@ -381,6 +381,55 @@ struct TickTrace {
     rotations: usize,
 }
 
+// Priority 27 has 128 inline slots (+0x10..+0x6410). At 0x11ebac
+// exhaustion appends a heap node to the same active list. Only those
+// extra slots need their own snapshot and deferred release at 0x12041d.
+fn capture_overflow(
+    stage: &mut Stage,
+    prior: Option<&Stage>,
+    live: &Allocations,
+    root: usize,
+) -> Result<()> {
+    let head = root + 0x6414;
+    let mut prev = head;
+    let mut link = word(stage, head + 4).ok_or("missing priority 27 list")? as usize;
+    let mut remaining = 128 + MAX_ATTACKS;
+    while link != 0 {
+        let addr = link.checked_sub(4).ok_or("invalid priority 27 link")?;
+        if remaining == 0 {
+            return Err("priority 27 list too long");
+        }
+        remaining -= 1;
+        if (root + 0x10..root + 0x6410).contains(&addr) {
+            if !(addr - root - 0x10).is_multiple_of(0xc8) {
+                return Err("unaligned priority 27 slot");
+            }
+        } else {
+            let mut data = [0; 0xc8];
+            if live.is_array(addr)
+                || !live.reader(addr, data.len())?.read(addr, &mut data)
+                || u32_at(&data, 0) != 0x1000000
+                || u32_at(&data, 0x90) & 0x1000000 == 0
+            {
+                return Err("invalid priority 27 overflow");
+            }
+            stage.insert(prior, addr, Kind::Core("manager_27_overflow"), &data)?;
+        }
+        if word(stage, link) != Some(addr as u32)
+            || word(stage, link + 8) != Some(prev as u32)
+            || word(stage, link + 12) != Some(head as u32)
+        {
+            return Err("invalid priority 27 list");
+        }
+        prev = link;
+        link = word(stage, link + 4).ok_or("missing priority 27 link")? as usize;
+    }
+    if word(stage, head + 16) != Some(prev as u32) {
+        return Err("invalid priority 27 tail");
+    }
+    Ok(())
+}
+
 fn capture_world(
     stage: &mut Stage,
     prior: Option<&Stage>,
@@ -552,6 +601,9 @@ fn read_stage(
     if recording {
         attacks::capture(&mut stage, prior, base, live)?;
         return Ok(stage);
+    }
+    for task in tasks.iter().filter(|t| t.priority == 27) {
+        capture_overflow(&mut stage, prior, live, task.owner)?;
     }
     // Priority 30 owns a separate character-specific field. Bullet
     // collision at 0xf520d dispatches through it (0xe78e0). Reimu's
@@ -1468,6 +1520,9 @@ fn check_links(
             Kind::Core("enemy_mesh") => &[0, 4, 0xc, 0x10, 0x14, 0x18, 0x1c, 0x20],
             Kind::Core("character_field") => &[0],
             Kind::Core("attack_controller") => &[0, 0xcc, 0xd0],
+            // Active neighbors change even when only inline slots are used.
+            // capture_overflow checks list membership at each snapshot.
+            Kind::Core("manager_27_overflow") => &[4, 16, 0x90],
             Kind::Manager(_, 34) => &[0x3c, 0x64, 0x8c],
             Kind::Core("world_1") => &[0x50, 0x54, 0x58],
             Kind::Core("world_2") => &[0x94, 0x98, 0x9c],
@@ -1832,6 +1887,50 @@ fn compare(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overflow_node_must_belong_to_the_active_list() {
+        let root = 0x10000usize;
+        let head = root + 0x6414;
+        let mut data = [0u8; 0xc8];
+        let ptr = data.as_mut_ptr();
+        let link = ptr.addr() + 4;
+        let mut live = Allocations::default();
+        // SAFETY: The node remains live until the end of the test.
+        unsafe {
+            live.register(ptr, data.len());
+        }
+        for (offset, value) in [
+            (0, 0x1000000),
+            (4, ptr.addr()),
+            (12, head),
+            (16, head),
+            (0x90, 0x1000001),
+        ] {
+            data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut manager = vec![0; 0x6484];
+        for at in [0x6418, 0x6424] {
+            manager[at..at + 4].copy_from_slice(&link.to_le_bytes());
+        }
+        let mut stage = Stage::empty(Round {
+            address: 1,
+            frame: 1,
+            flags: layout::ROUND_ACTIVE,
+            inputs: [0; 2],
+        });
+        stage
+            .insert(None, root, Kind::Manager(0, 27), &manager)
+            .unwrap();
+        capture_overflow(&mut stage.clone(), None, &live, root).unwrap();
+        for offset in [0, 4, 8, 12, 16, 0x93] {
+            data[offset] ^= 1;
+            assert!(capture_overflow(&mut stage.clone(), None, &live, root).is_err());
+            data[offset] ^= 1;
+        }
+        live.remove(ptr);
+        assert!(capture_overflow(&mut stage, None, &live, root).is_err());
+    }
+
     #[test]
     fn character_field_may_advance_but_cannot_be_replaced() {
         let snapshot = |link: u32, table: u32, ticks: u32| {

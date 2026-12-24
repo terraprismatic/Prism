@@ -732,6 +732,16 @@ mod tests {
     }
 
     #[test]
+    fn yuuma_particles_require_the_exact_callback_and_extent() {
+        let len = 256 * 56;
+        assert_eq!(Kind::SpriteEffect(0, len).retained_len(), Some(len));
+        assert!(spawns::effect_size(len));
+        for (callback, size) in [(1, len), (0, len - 56), (0, len + 56)] {
+            assert_eq!(Kind::SpriteEffect(callback, size).retained_len(), None);
+        }
+    }
+
+    #[test]
     fn background_effect_timer_requires_matching_owner_callback_and_live_size() {
         let round = Round {
             frame: 1,

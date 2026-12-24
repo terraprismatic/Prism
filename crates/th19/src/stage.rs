@@ -114,6 +114,7 @@ const EFFECT_LAYOUTS: &[(usize, usize)] = &[
     (0, 9 * 56),
     (0, 17 * 56),
     (0, 32 * 56),
+    (0, 256 * 56), // Yuuma C2
     (1, 0x1f10),
     (2, 0x193c),
     (3, 0x31c),
@@ -142,6 +143,7 @@ impl Kind {
             Self::Core("world_1") => Some(0x78),
             Self::Core("world_2") => Some(0x6ec),
             Self::Core("world_3") => Some(0xa0),
+            Self::Core("manager_27_overflow") => Some(0xc8),
             #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
             Self::Attack(len) | Self::Bomb(len) => Some(len),
             Self::Core("laser_1978") => Some(0x1978),

@@ -247,7 +247,18 @@ pub(super) fn laser_array_size(len: usize) -> bool {
 fn tracked_size(len: usize) -> bool {
     matches!(
         len,
-        ENEMY_LEN | 0x24 | 0x19b0 | 0x1978 | 0x1f88 | 0x3c | 0x78 | 0x6ec | 0xa0 | 0x1208 | 0x10
+        ENEMY_LEN
+            | 0xc8
+            | 0x24
+            | 0x19b0
+            | 0x1978
+            | 0x1f88
+            | 0x3c
+            | 0x78
+            | 0x6ec
+            | 0xa0
+            | 0x1208
+            | 0x10
     ) || effect_size(len)
         || attacks::attack_size(len)
         || attacks::BOMBS.iter().any(|&(_, size)| len == size)
@@ -287,14 +298,20 @@ pub(crate) unsafe fn record(ptr: *mut u8, len: usize, serial: u64, array: bool) 
     });
 }
 
-// Called just before the ordinary object allocator removes an unwatched
+// Called just before the object or array allocator removes an unwatched
 // allocation. A laser or parallel script may disappear before the first
 // checkpoint that would have armed retirement for them.
 pub(crate) fn releasing(addr: usize, live: &Allocations) {
-    let Some(len @ (0x1f88 | 0x3c | ecl::CONTEXT | ecl::NODE)) = live.size(addr) else {
+    let Some(len) = live.size(addr) else {
         return;
     };
-    if live.is_array(addr) {
+    let array = live.is_array(addr);
+    let candidate = if array {
+        laser_array_size(len)
+    } else {
+        matches!(len, 0x19b0 | 0x1f88 | 0x3c | ecl::CONTEXT | ecl::NODE)
+    };
+    if !candidate {
         return;
     }
     TAPE.with_borrow_mut(|t| {
@@ -302,7 +319,7 @@ pub(crate) fn releasing(addr: usize, live: &Allocations) {
             return;
         };
         let b = &t.entries[index];
-        if b.array
+        if b.array != array
             || b.bytes.len() != len
             || b.released.is_some()
             || live.born(addr) != Some(b.serial)
@@ -312,7 +329,7 @@ pub(crate) fn releasing(addr: usize, live: &Allocations) {
         // A 16-byte object alone is ambiguous. Both ECL destruction
         // paths leave node[0] pointing to the just-freed context. Read
         // only the still-live node, never dereference the freed pointer.
-        if len == ecl::NODE {
+        if !array && len == ecl::NODE {
             let Some(("free", Some(ecl::CONTEXT), serial)) = live.last_change else {
                 return;
             };
@@ -333,6 +350,9 @@ pub(crate) fn releasing(addr: usize, live: &Allocations) {
                 return;
             }
         }
+        if array && !curve_child(&t.entries, index, live) {
+            return;
+        }
         let next = live.sequence() + 1;
         t.entries[index].released = Some(next);
         // As with record(), the per-task check is provisional. transition()
@@ -346,12 +366,43 @@ pub(crate) fn releasing(addr: usize, live: &Allocations) {
     });
 }
 
-fn transient_pairs(prior: u64, live: &Allocations, serials: &[u64]) -> bool {
-    let Some(extra) = live.sequence().checked_sub(prior + serials.len() as u64) else {
-        return false;
-    };
+// v1.10c constructs vertices, points, then collisions (0x1288f6,
+// 0x128914, 0x128f2b). Check each owner link before the destructor
+// clears it. Never dereference a previously released child.
+fn curve_child(entries: &VecDeque<Birth>, index: usize, live: &Allocations) -> bool {
+    let child = &entries[index];
+    [0x196c, 0x1968, 0x868]
+        .into_iter()
+        .enumerate()
+        .any(|(i, offset)| {
+            let Some(start) = index.checked_sub(i + 1) else {
+                return false;
+            };
+            let owner = &entries[start];
+            if owner.array
+                || owner.bytes.len() != 0x19b0
+                || owner.serial + i as u64 + 1 != child.serial
+                || live.born(owner.ptr.addr()) != Some(owner.serial)
+            {
+                return false;
+            }
+            let base = owner.ptr.addr();
+            let Ok(reader) = live.reader(base, 0x19b0) else {
+                return false;
+            };
+            let Some(cap) = word(&reader, base + 0x86c).map(|n| n as usize) else {
+                return false;
+            };
+            (1..MAX_ATTACKS).contains(&cap)
+                && child.bytes.len() == [(cap + 1) * 56, (cap + 1) * 32, cap * 60][i]
+                && word(&reader, base + offset) == Some(child.ptr.addr() as u32)
+        })
+}
+
+fn transient_groups(prior: u64, live: &Allocations, serials: &[u64]) -> Option<(usize, usize)> {
+    let extra = live.sequence().checked_sub(prior + serials.len() as u64)?;
     if extra == 0 || !extra.is_multiple_of(4) {
-        return false;
+        return None;
     }
     TAPE.with_borrow(|t| {
         let mut events = serials.to_vec();
@@ -361,6 +412,9 @@ fn transient_pairs(prior: u64, live: &Allocations, serials: &[u64]) -> bool {
             };
             // Laser destructor releases its segment first. ECL releases
             // context then list node (0x16b571/0x16b5e7 or 0xf327/0xf357).
+            if first.array || second.array {
+                continue;
+            }
             let ordered = match (first.bytes.len(), second.bytes.len()) {
                 (0x1f88, 0x3c) => a == b + 1,
                 (ecl::CONTEXT, ecl::NODE) => b == a + 1,
@@ -376,8 +430,34 @@ fn transient_pairs(prior: u64, live: &Allocations, serials: &[u64]) -> bool {
                 events.extend([first.serial, second.serial, a, b]);
             }
         }
+        let pairs = (events.len() - serials.len()) / 4;
+        let mut curves = 0;
+        // 0x1284f6 / 0x12853a followed by the base destructor at 0x162b4.
+        for (i, owner) in t.entries.iter().enumerate() {
+            if owner.serial <= prior || owner.array || owner.bytes.len() != 0x19b0 {
+                continue;
+            }
+            let Some(end) = owner.released else { continue };
+            if end >= owner.serial + 7
+                && (0..4).all(|j| {
+                    t.entries.get(i + j).is_some_and(|b| {
+                        b.array == (j != 0)
+                            && b.serial == owner.serial + j as u64
+                            && b.released == Some(end - [0, 3, 2, 1][j])
+                            && live.born(b.ptr.addr()).is_none()
+                    })
+                })
+            {
+                curves += 1;
+                events.extend(owner.serial..owner.serial + 4);
+                events.extend(end - 3..=end);
+            }
+        }
         events.sort_unstable();
-        events.into_iter().eq(prior + 1..=live.sequence())
+        events
+            .into_iter()
+            .eq(prior + 1..=live.sequence())
+            .then_some((pairs, curves))
     })
 }
 
@@ -469,9 +549,11 @@ pub(super) fn transition(
             .enumerate()
             .any(|(i, &s)| s != prior + i as u64 + 1)
     {
-        if mode.is_late() && transient_pairs(prior, live, &serials) {
+        if mode.is_late()
+            && let Some((pairs, curves)) = transient_groups(prior, live, &serials)
+        {
             report(json!({"event":"transient_pairs","frame":after.frame(),
-                "pairs":(live.sequence()-prior-serials.len() as u64)/4}));
+                "pairs":pairs,"curves":curves}));
             return Ok(serials);
         }
         let events = TAPE.with_borrow(|t| {
@@ -563,6 +645,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transient_curve_requires_all_three_owned_arrays_in_order() {
+        let mut live = Allocations::default();
+        for case in 0..5 {
+            let prior = live.sequence();
+            let mut slots = [0x19b0, 5376, 3072, 5700].map(|size| vec![0u8; size]);
+            for (i, data) in slots.iter_mut().enumerate() {
+                let ptr = data.as_mut_ptr();
+                // SAFETY: The private buffers outlive registration and removal.
+                unsafe {
+                    if i == 0 || (case == 4 && i == 2) {
+                        live.register(ptr, data.len());
+                    } else {
+                        live.register_array(ptr, data.len());
+                    }
+                    record(ptr, data.len(), live.sequence(), live.is_array(ptr.addr()));
+                }
+            }
+            for (i, offset) in [0x196c, 0x1968, 0x868].into_iter().enumerate() {
+                let link = slots[i + 1].as_ptr().addr() + usize::from(case == 1 && i == 0);
+                slots[0][offset..offset + 4].copy_from_slice(&link.to_le_bytes());
+            }
+            slots[0][0x86c..0x870].copy_from_slice(&(95u32 + u32::from(case == 2)).to_le_bytes());
+            let order = if case == 3 {
+                [2, 1, 3, 0]
+            } else {
+                [1, 2, 3, 0]
+            };
+            for i in order {
+                let ptr = slots[i].as_mut_ptr();
+                releasing(ptr.addr(), &live);
+                live.remove(ptr);
+            }
+            assert_eq!(
+                transient_groups(prior, &live, &[]),
+                (case == 0).then_some((0, 1))
+            );
+        }
+    }
+
+    #[test]
     fn transient_parallel_script_requires_the_matching_node() {
         let mut live = Allocations::default();
         let mut context = vec![0u8; ecl::CONTEXT];
@@ -583,7 +705,7 @@ mod tests {
                 releasing(ptr.addr(), &live);
                 live.remove(ptr);
             }
-            assert_eq!(transient_pairs(prior, &live, &[]), valid);
+            assert_eq!(transient_groups(prior, &live, &[]), valid.then_some((1, 0)));
         }
     }
 
@@ -621,7 +743,7 @@ mod tests {
             live.remove(ptr);
             assert_eq!(expected(0), live.sequence());
             if i == 1 {
-                assert!(!transient_pairs(0, &live, &[3, 4]));
+                assert!(transient_groups(0, &live, &[3, 4]).is_none());
             }
         }
         finish().unwrap();
@@ -629,12 +751,12 @@ mod tests {
             transition(&before, &after, 0, &live, Mode::Late),
             Ok(vec![3, 4])
         );
-        assert!(!transient_pairs(0, &live, &[3]));
-        assert!(!transient_pairs(1, &live, &[3, 4]));
+        assert!(transient_groups(0, &live, &[3]).is_none());
+        assert!(transient_groups(1, &live, &[3, 4]).is_none());
         finish_fresh(6).unwrap();
         // Any additional unexplained event must still fail the whole check.
         live.remove(slots[3].as_mut_ptr());
-        assert!(!transient_pairs(0, &live, &[3, 4]));
+        assert!(transient_groups(0, &live, &[3, 4]).is_none());
     }
     #[test]
     fn a_dense_correction_can_reuse_more_than_64_discarded_slots() {

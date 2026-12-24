@@ -785,6 +785,7 @@ mod tests {
             (Kind::Core("mesh_positions"), 3468),
             (Kind::Core("world_2"), 0x6ec),
             (Kind::Core("world_3"), 0xa0),
+            (Kind::Core("manager_27_overflow"), 0xc8),
             (Kind::Core("ecl_context"), 0x1208),
             (Kind::Core("ecl_node"), 0x10),
         ]

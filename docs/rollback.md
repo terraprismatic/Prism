@@ -88,7 +88,16 @@ directly in TH19.
 For example, two laser/segment pairs created and one pair destroyed
 produce **six** allocator events but only **two** surviving births. Check
 the order and identities of all six. `transient_pairs` means Prism
-accounted for the short-lived pair. It is informational.
+accounted for short-lived allocations. The `pairs` count covers laser
+segments with their owners and ECL contexts with their nodes. The
+`curves` count covers curved lasers created and destroyed in one update.
+Each curve accounts for eight events, including its three arrays.
+
+Priority 27 keeps 128 inline slots. Additional active nodes use separate
+200-byte allocations. Check the active list at manager +0x6414 and the
+node at allocation +4 when diagnosing a missing overflow allocation.
+For Yuuma C2, callback 0 can use 256 records of 56 bytes. The sprite
+length and registered array size must both be 14,336 bytes for this layout.
 
 ## Committing late inputs to a live match
 

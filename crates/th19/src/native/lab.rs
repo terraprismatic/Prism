@@ -275,7 +275,15 @@ unsafe extern "C" fn free_background(ptr: *mut c_void) {
         if MODE.get().is_some_and(|mode| mode.holds_enemies()) && live.is_array(ptr.addr()) {
             match crate::stage::replay::retire::defer(ptr.addr(), &live) {
                 Ok(true) => return,
-                Ok(false) => {}
+                Ok(false) => {
+                    if MODE
+                        .get()
+                        .and_then(|m| m.network())
+                        .is_some_and(|s| !s.audit)
+                    {
+                        crate::stage::replay::spawns::releasing(ptr.addr(), &live);
+                    }
+                }
                 Err(reason) => {
                     report(json!({"event":"replay_end","result":{"Err":reason}}));
                     std::process::exit(1);
@@ -594,6 +602,7 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
             (0x13d0e6, "attack_free"),
             (0x13f0e6, "aunn_attack_free"),
             (0x1308c4, "laser_free"),
+            (0x12041d, "manager_27_overflow_free"),
             (0x162b4, "laser_segment_free"),
             (0x14d5a, "curve_segment_free"),
         ];
