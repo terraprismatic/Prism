@@ -83,6 +83,9 @@ def rounds(path, seat, pacing=False, *, allow_interrupted=False):
     samples = []
     children = []
     selection = []
+    # The opening checkpoint precedes network_start. Include corrected
+    # branches as well, since even a discarded prediction can overflow.
+    damage = {}
     with open_log(path, ("host", "guest")[seat]) as handle:
         for line in handle:
             if not line.endswith("\n"):
@@ -90,6 +93,13 @@ def rounds(path, seat, pacing=False, *, allow_interrupted=False):
             row = json.loads(line)
             last = row
             event = row["event"]
+            if pacing and event == "damage_population":
+                totals = damage.setdefault(row["side"], dict(samples=0, active=-1, heap=0, shots=0))
+                totals["samples"] += 1
+                if row["active"] > totals["active"]:
+                    totals.update(active=row["active"], frame=row["frame"])
+                totals["heap"] = max(totals["heap"], row["overflow"])
+                totals["shots"] = max(totals["shots"], row["shot_callbacks"])
             if pacing and event == "round_seed":
                 seed = row
                 samples = []
@@ -150,6 +160,8 @@ def rounds(path, seat, pacing=False, *, allow_interrupted=False):
                         print(f"P{seat+1} saw {len(positions)} distinct winner positions after KO")
                     if pacing:
                         report_pacing(seat, start.get("round", 1), intervals)
+                        report_damage(seat, start.get("round", 1), damage)
+                    damage.clear()
                     yield summary(seat, start, worlds, inputs, depth, row)
                     start = None
                     continue
@@ -166,10 +178,18 @@ def rounds(path, seat, pacing=False, *, allow_interrupted=False):
     if start:
         if pacing:
             report_pacing(seat, start.get("round", 1), intervals)
+            report_damage(seat, start.get("round", 1), damage)
         yield summary(seat, start, worlds, inputs, depth, None)
     if not allow_interrupted and (reset or not last or last["event"] != "replay_end"
                                   or last["result"] != {"Ok": None}):
         raise ValueError(f"Game did not finish successfully in {path}")
+
+
+def report_damage(seat, round_number, damage):
+    for side, peak in sorted(damage.items()):
+        print(f"P{seat+1} round {round_number} side {side} damage   {peak['samples']} captures"
+              f"   peak {peak['active']} at native frame {peak['frame']}"
+              f"   peak shot callbacks {peak['shots']}   peak heap {peak['heap']}")
 
 
 def report_pacing(seat, round_number, intervals):

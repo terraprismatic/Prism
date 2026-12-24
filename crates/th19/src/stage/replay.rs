@@ -381,6 +381,14 @@ struct TickTrace {
     rotations: usize,
 }
 
+#[derive(Default, Debug, PartialEq, Eq)]
+struct DamageCounts {
+    active: usize,
+    overflow: usize,
+    #[cfg(feature = "trial-replay")]
+    shot_callbacks: usize,
+}
+
 // Priority 27 has 128 inline slots (+0x10..+0x6410). At 0x11ebac
 // exhaustion appends a heap node to the same active list. Only those
 // extra slots need their own snapshot and deferred release at 0x12041d.
@@ -389,17 +397,17 @@ fn capture_overflow(
     prior: Option<&Stage>,
     live: &Allocations,
     root: usize,
-) -> Result<()> {
+) -> Result<DamageCounts> {
     let head = root + 0x6414;
     let mut prev = head;
     let mut link = word(stage, head + 4).ok_or("missing priority 27 list")? as usize;
-    let mut remaining = 128 + MAX_ATTACKS;
+    let mut counts = DamageCounts::default();
     while link != 0 {
         let addr = link.checked_sub(4).ok_or("invalid priority 27 link")?;
-        if remaining == 0 {
+        if counts.active == 128 + MAX_ATTACKS {
             return Err("priority 27 list too long");
         }
-        remaining -= 1;
+        counts.active += 1;
         if (root + 0x10..root + 0x6410).contains(&addr) {
             if !(addr - root - 0x10).is_multiple_of(0xc8) {
                 return Err("unaligned priority 27 slot");
@@ -414,6 +422,7 @@ fn capture_overflow(
                 return Err("invalid priority 27 overflow");
             }
             stage.insert(prior, addr, Kind::Core("manager_27_overflow"), &data)?;
+            counts.overflow += 1;
         }
         if word(stage, link) != Some(addr as u32)
             || word(stage, link + 8) != Some(prev as u32)
@@ -421,13 +430,17 @@ fn capture_overflow(
         {
             return Err("invalid priority 27 list");
         }
+        #[cfg(feature = "trial-replay")]
+        if word(stage, addr + 0xb8) == Some(1) {
+            counts.shot_callbacks += 1;
+        }
         prev = link;
         link = word(stage, link + 4).ok_or("missing priority 27 link")? as usize;
     }
     if word(stage, head + 16) != Some(prev as u32) {
         return Err("invalid priority 27 tail");
     }
-    Ok(())
+    Ok(counts)
 }
 
 fn capture_world(
@@ -603,7 +616,15 @@ fn read_stage(
         return Ok(stage);
     }
     for task in tasks.iter().filter(|t| t.priority == 27) {
-        capture_overflow(&mut stage, prior, live, task.owner)?;
+        let _counts = capture_overflow(&mut stage, prior, live, task.owner)?;
+        #[cfg(feature = "trial-replay")]
+        if crate::native::network_lab() {
+            report(
+                json!({"event":"damage_population","update":stage.update,"frame":stage.frame(),
+                "side":word(&stage, task.owner + 0x647c),"active":_counts.active,
+                "overflow":_counts.overflow,"shot_callbacks":_counts.shot_callbacks}),
+            );
+        }
     }
     // Priority 30 owns a separate character-specific field. Bullet
     // collision at 0xf520d dispatches through it (0xe78e0). Reimu's
@@ -1891,6 +1912,7 @@ mod tests {
     fn overflow_node_must_belong_to_the_active_list() {
         let root = 0x10000usize;
         let head = root + 0x6414;
+        let inline = root + 0x10;
         let mut data = [0u8; 0xc8];
         let ptr = data.as_mut_ptr();
         let link = ptr.addr() + 4;
@@ -1902,15 +1924,24 @@ mod tests {
         for (offset, value) in [
             (0, 0x1000000),
             (4, ptr.addr()),
-            (12, head),
+            (12, inline + 4),
             (16, head),
             (0x90, 0x1000001),
+            (0xb8, 1),
         ] {
             data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
         let mut manager = vec![0; 0x6484];
-        for at in [0x6418, 0x6424] {
-            manager[at..at + 4].copy_from_slice(&link.to_le_bytes());
+        // A heap record can outlive most of the inline pool.
+        for (at, value) in [
+            (0x6418, inline + 4),
+            (0x6424, link),
+            (0x14, inline),
+            (0x18, link),
+            (0x1c, head),
+            (0x20, head),
+        ] {
+            manager[at..at + 4].copy_from_slice(&value.to_le_bytes());
         }
         let mut stage = Stage::empty(Round {
             address: 1,
@@ -1921,7 +1952,10 @@ mod tests {
         stage
             .insert(None, root, Kind::Manager(0, 27), &manager)
             .unwrap();
-        capture_overflow(&mut stage.clone(), None, &live, root).unwrap();
+        let counts = capture_overflow(&mut stage.clone(), None, &live, root).unwrap();
+        assert_eq!((counts.active, counts.overflow), (2, 1));
+        #[cfg(feature = "trial-replay")]
+        assert_eq!(counts.shot_callbacks, 1);
         for offset in [0, 4, 8, 12, 16, 0x93] {
             data[offset] ^= 1;
             assert!(capture_overflow(&mut stage.clone(), None, &live, root).is_err());
