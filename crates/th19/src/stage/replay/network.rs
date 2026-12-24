@@ -637,8 +637,8 @@ impl Session {
     }
 }
 
-// The constructor copies the second RNG into the round-local generator
-// at 0x1178b1. At the first visible frame the 256 choices are already set.
+// The setup worker copies the second RNG at 0x11784e or 0x1178b1.
+// It generates all 256 wave-order entries before clearing the loading bit.
 pub(crate) fn prepare_next_round(base: usize, settings: Settings) {
     if !between_rounds() {
         end(Err("round reset without confirmed knockout"));

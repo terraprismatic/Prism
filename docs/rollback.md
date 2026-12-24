@@ -188,6 +188,12 @@ teardown and before either new enemy manager allocates IDs. Older
 recordings may therefore differ in their next round's actor hashes.
 Check the IDs, the script digest and positions before blaming the RNG.
 
+If only the second RNG pair differs on the initial comparison, check the
+[setup worker trace](native-rollback.md#the-wave-order-loop) against the
+wave table digest. Local trial replays log `round_trace` during rematches.
+Group these events by handoff and dispatcher update, since multiple
+updates can run while the native frame stays at zero.
+
 ## Laser and scope collisions
 
 For trial matches, [scope.rs](../crates/th19/src/native/lab/scope.rs)

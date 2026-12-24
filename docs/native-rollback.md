@@ -103,20 +103,58 @@ reseed. They do not identify which consumer ran or how often it ran.
    at 1178B1. Both initialize local +0x16C and +0x17C, with zero and
    range fields between them. Both converge at 117907.
 
-The critical comparison is the value **at the copy**. A difference by
-then can propagate into local choices. A later difference with identical
-local state points to another consumer. A worker and a shared generator
-make ordering worth measuring. Static analysis alone cannot establish a
-race. Overwriting globals at the first playable tick would hide evidence
-and leave any already-derived state untouched.
+### The wave order loop
 
-For a repeat, record the four words after the handshake, the branch and
-source at the copy, the two local fields at 117907 and the first world
-comparison. Between those checkpoints group draws by thread and caller.
-Include inline updates at 30939, 30A2E, 3181B, 318FC, 319CA and B308B.
-Watching only 2540 misses them. B30A6 writes a byte into 1C6420 in a
-256-iteration loop. Establish when that loop runs before attributing
-specific round choices to it.
+116E67–116E99 initialize the owner's two seed fields to 1 and 0.
+116EC6 sets mask 0x4 at +0x140 before starting the worker. After the
+copy above, the worker generates the wave order from **local** state.
+
+| RVA | Operation |
+| --- | --- |
+| 118B7C–118B94 | Start at 22B674 (versus globals +0x5B4), load the owner through 1D1A54 and take the address of +0x16C. |
+| 118B9A–118BA1 | Call 18C0 to advance +0x16C by the same recurrence and mirror the result to +0x17C. |
+| 118BA7–118BC1 | Divide by the range at +0x178, zero-extend the low byte of the remainder and store a full word. |
+| 118BC3–118BCC | Advance four bytes until 22BA74 exclusive, giving 256 entries. |
+| 118C92 | Clear mask 0x4 on the successful setup path. |
+
+[wave_table](../crates/th19/src/stage/replay/world.rs) hashes these 1024
+bytes together with the choices and script. The 256 steps leave the
+global generator alone. B30A6 writes a different buffer at 1C6420.
+
+### A split during loading
+
+Local replay `dc6cd318f5f2a0b5` of `760df5aa8f328cea` (source build
+`06668e5f`, Chiyari vs Tsukasa) agreed for 3515 and 7150 finalized
+states. Round three stopped on the initial comparison at native frame
+90 before either peer polled gameplay input. Only `rng` differed.
+Both wave digests began `f6e1071e846d2b99`, both cursors were [22, 20]
+and both first generators held 2038002646.
+
+| Round and peer | Second seed | After reset update | Local after 256 steps | Second global at frame 90 | Update reaching frame 1 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2 host | 605169786 | 387206829 | 735916704 | 1457426493 | 7 |
+| 2 guest | 605169786 | 387206829 | 735916704 | 1457426493 | 5 |
+| 3 host | 1745621318 | 1262603563 | 739950801 | 935719763 | 5 |
+| 3 guest | 1745621318 | 1262603563 | 739950801 | 1262603563 | 4 |
+
+For each row, advance the seed ten times to get the reset value.
+Advancing that value 256 times predicts the local result. Advancing
+it ten times instead predicts the global result for all but the last
+row. In round two both peers took that second batch on update four
+while the loading bit was set. In round three only the host did.
+The guest had already cleared the bit going into that update. Different
+loading durations can therefore coexist with agreement when both peers
+pass the same draw boundary.
+
+[round_trace](../crates/th19/src/native/lab/round_trace.rs) samples
+dispatcher boundaries in local trial replays. Tick zero ends the reset
+update. Use after-update ticks for the table, since the first trace
+numbered before-update samples one lower. These samples bracket changes
+and cannot identify the calling thread or exact instant of the copy.
+For the next trace, group second-generator draws by caller and thread
+during updates zero through four. Include inline advances at 30939,
+30A2E, 3181B, 318FC, 319CA and B308B alongside calls to 2540. A forced
+reseed at frame 90 would leave any derived state untouched.
 
 ### A gameplay consumer outside the scripts
 
