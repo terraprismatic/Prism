@@ -97,6 +97,10 @@ thread_local! {
 // without trying to recover its ID from the cleared or released bytes.
 pub(in crate::native) fn decision(slot: usize, live: &Allocations, deferred: bool) {
     let Some(mut item) = CURRENT.get().filter(|p| p.slot == slot) else {
+        // A correction can undo a retirement and recycle its slot for
+        // another kind of object. Never attribute that object's free
+        // to a damage retirement on the rejected branch.
+        HELD.with_borrow_mut(|held| held.remove(&slot));
         return;
     };
     item.serial = live.born(slot);
@@ -116,6 +120,30 @@ pub(in crate::native) fn releasing(slot: usize) {
         report(json!({"event":"damage_release","frame":frame(lab_base()),
             "id":item.id,"serial":item.serial}));
     }
+}
+
+#[test]
+fn later_unrelated_free_cancels_rejected_damage_attribution() {
+    let mut live = Allocations::default();
+    let mut data = [0u8; 0xc8];
+    let ptr = data.as_mut_ptr();
+    let slot = ptr.addr();
+    // SAFETY: The buffer remains live through both simulated releases.
+    unsafe { live.register(ptr, data.len()) };
+    CURRENT.set(Some(Pending {
+        slot,
+        id: 0x1014298,
+        serial: None,
+        decision: "unobserved",
+    }));
+    decision(slot, &live, true);
+    let item = CURRENT.take().unwrap();
+    assert_eq!(item.decision, "deferred");
+    assert_eq!(item.serial, live.born(slot));
+    assert!(HELD.with_borrow(|held| held.contains_key(&slot)));
+    decision(slot, &live, true);
+    assert!(HELD.with_borrow(|held| held.is_empty()));
+    live.remove(ptr);
 }
 
 unsafe extern "thiscall" fn retire<const SITE: usize>(slot: usize) {
