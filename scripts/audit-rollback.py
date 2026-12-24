@@ -513,6 +513,112 @@ def reachable(roots, method):
     return graph
 
 
+def damage_records(data, code, following, method, calls):
+    """Inventory priority 27 lifetime edges and straight-line radial lookups."""
+    targets = {0x11eac0: "allocate", 0x1200f0: "radial", 0x120240: "lookup",
+               0x120320: "retire", 0x120450: "collect", 0x14fba0: "shot_hit",
+               0x14f150: "shot_allocate", 0x14f020: "shot_retire"}
+    sites = {name: [] for name in targets.values()}
+    for pc, (op, arg) in code.items():
+        if op == "call" and (dest := direct(arg)) in targets:
+            sites[targets[dest]].append(hex(pc))
+
+    def straight_line(site):
+        pc = int(site, 16)
+        while pc in following:
+            pc = following[pc]
+            op, arg = code[pc]
+            if op.startswith(("j", "ret", "loop")) or op == "int3":
+                break
+            yield pc, op, arg
+            if op == "call":
+                break
+
+    radial = {}
+    for site in sites["radial"]:
+        row = radial[site] = {}
+        for pc, op, arg in straight_line(site):
+            if op == "call" and direct(arg) == 0x120240:
+                row["lookup"] = hex(pc)
+        if not row:
+            continue
+        for pc, op, arg in straight_line(row["lookup"]):
+            if (op, arg) == ("or", "DWORD PTR [eax+0x14],0x10"):
+                row["set_bit_10"] = hex(pc)
+                break
+            if op == "test" and arg in ("eax,eax", "esi,esi", "edx,edx"):
+                row["test"] = hex(pc)
+                break
+            if "[eax+0x14]" in arg:
+                row["flags_access"] = hex(pc)
+                break
+        if len(row) != 2:
+            raise ValueError(f"review radial lookup after {site}")
+
+    for entry, edges in [
+        (0x1200f0, {0x120109: 0x11eac0}),
+        (0x11eac0, {0x11ebbb: 0xd6b50, 0x11ebc4: 0x14160}),
+        (0x11fa20, {0x11fb94: 0x120320}),
+        (0x109980, {0x109b04: 0x120450, 0x109c7d: 0x120450}),
+        (0x120450, {0x1205ac: 0x11e670, 0x120799: 0x120320}),
+        (0x14e960, {0x14ef4b: 0x11f320, 0x14ef6e: 0x120240}),
+        (0x14f150, {0x14f20e: 0xd6b50, 0x14f22a: 0x2f020}),
+        (0x14f020, {0x14f05d: 0x120240, 0x14f068: 0x120320, 0x14f114: 0x633ed}),
+        (0x11e610, {0x11e616: 0x11e9f0}),
+        (0x14fba0, {0x14fc40: 0x120240, 0x14fc47: 0x120320}),
+    ]:
+        for pc, target in edges.items():
+            if method(entry)["calls"].get(hex(pc)) != hex(target):
+                raise ValueError(f"review damage path at {pc:#x}")
+    for pc, op, arg in [
+        (0x120083, "mov", "DWORD PTR [ebx+0x6410],eax"),
+        (0x14181, "mov", "DWORD PTR [edx],0x1000000"),
+        (0x11eb64, "mov", "DWORD PTR [esi+0x90],eax"),
+        (0x11ec15, "or", "eax,DWORD PTR [esi]"),
+        (0x11ec17, "mov", "DWORD PTR [esi+0x90],eax"),
+        (0x1201c9, "mov", "ecx,DWORD PTR [edi+0x90]"),
+        (0x12021f, "mov", "DWORD PTR [ebx],ecx"),
+        (0x120295, "cmp", "DWORD PTR [eax+0x90],esi"),
+        (0x257bf, "push", "0x19"), (0x257c1, "push", "0x1"),
+        (0x1206ca, "test", "BYTE PTR [esi+0x14],0x10"),
+        (0x120743, "add", "DWORD PTR [ebp-0x38],edi"),
+        (0x109e68, "sub", "DWORD PTR [edi+0x5008],ecx"),
+        (0x14e990, "add", "eax,0x22f8"),
+        (0x14f39a, "lea", "ebx,[esi+0x12800]"),
+        (0x14f412, "add", "ecx,0x128"),
+        (0x14f177, "mov", "esi,DWORD PTR [edi+0x12868]"),
+        (0x14f1ff, "push", "0x128"),
+        (0x2f170, "mov", "DWORD PTR [edx+0x118],0x1000000"),
+        (0x14f27a, "or", "eax,DWORD PTR [edi+0x1288c]"),
+        (0x14f280, "mov", "DWORD PTR [esi+0x10],eax"),
+        (0x14ef5a, "mov", "DWORD PTR [edi+0xdc],eax"),
+        (0x14ef77, "mov", "DWORD PTR [eax+0xb8],0x1"),
+        (0x14ef84, "mov", "DWORD PTR [eax+0x94],ecx"),
+        (0x1206fa, "mov", "eax,DWORD PTR [ecx*4+0x59af54]"),
+        (0x120718, "call", "eax"),
+        (0x11ea34, "mov", "ecx,DWORD PTR [edi+0x14b38]"),
+        (0x11ea4c, "cmp", "DWORD PTR [eax+0x10],esi"),
+        (0x11e61d, "mov", "edx,DWORD PTR [eax+0x50]"),
+        (0x11e647, "jmp", "0x54fba0"),
+        (0x14fc24, "mov", "eax,DWORD PTR [esi+0xdc]"),
+        (0x14fc45, "mov", "ecx,eax"),
+        (0x120329, "mov", "eax,DWORD PTR [esi+0x90]"),
+        (0x1203f0, "mov", "DWORD PTR [esi+0x90],0x0"),
+    ]:
+        if code[pc] != (op, arg):
+            raise ValueError(f"review damage record at {pc:#x}")
+    hook = calls["0x633ed"]["0x12041d"]
+    if not hook:
+        raise ValueError("priority 27 overflow free is unhooked")
+    callback, = struct.unpack_from("<I", data, 0x19af58 - 0x1a00)
+    if callback - BASE != 0x11e610:
+        raise ValueError("review damage callback 1")
+    shots = dict(inline_slots=0x12800 // 0x128, callback_1=hex(callback - BASE),
+                 overflow_alloc=calls["0xd6b50"]["0x14f20e"],
+                 overflow_free=calls["0x633ed"]["0x14f114"])
+    return dict(sites=sites, radial=radial, overflow_free=hook, shots=shots)
+
+
 def charge_paths(data, code, characters, method, handlers, lasers, loader):
     """Resolve the virtual calls linking charge release, controller and child updates."""
     dispatch = {}
@@ -715,6 +821,7 @@ def native(exe, ecl):
     return dict(sha256=SHA256, direct_calls=calls, rng_literals=rng, rng_stores=stores,
                 cards=cards, lasers=lasers, enemies=enemies, separate_frees=pairs,
                 script_loader=loader, charges=charges,
+                damage_records=damage_records(data, code, following, method, calls),
                 pools=projectile_pools(code, calls),
                 switches={hex(pc): list(map(hex, targets)) for pc, targets in tables.items()
                           if hex(pc) in used},

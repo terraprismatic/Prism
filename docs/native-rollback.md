@@ -869,16 +869,95 @@ controller +110, the interpolation state, manager +1C, +38, +3C and
 counts and RNG advances. A useful trace compares those fields before
 25520 and after 10E051, together with stream A and child count.
 
-The radial record at 1200F0 stores the position at +34, radius at +18,
-one at +80 and 25 at +98. Follow its consumer before treating 25 as
-damage dealt. 11EAC0 moves a free node onto the priority 27 list or
-allocates a 200-byte overflow record at 11EBBB. The identifier at +90
-includes side and overflow bits. 257F0 calls 120240 to find it by ID
-and 257F5 immediately sets bit 10 hex at +14. Lookup can return null
-for zero or a miss. No intervening null check protects this write.
-Prism captures the list and overflow records in `capture_overflow`.
-Check the returned ID, selected side, list membership and fault RVA on
-a failing replay before attributing a crash to this sequence.
+### Priority 27 damage records
+
+The audit's `damage_records` section lists six direct allocator calls,
+57 lookups and 13 retirements. Of 24 direct calls to radial creator
+1200F0, 21 reach lookup 120240 before another call or branch. Sixteen
+then set flag 0x10 without a null check, including Yuuma at 257F5.
+Nazrin reads the flags at 1B528 before rewriting them. Four sites test
+the result. The remaining three creators have no such straight-line
+lookup. These are call sites, not counts of distinct characters.
+
+**Why the immediate lookup should succeed.** 120083 initializes manager
++6410 to (side << 16) | 1. 11EAC0 takes a free inline node from +6440
+or allocates 0xC8 bytes at 11EBBB. Both paths append to the active list
+at +6414. The inline store at 11EB64 copies the current ID to record
++90. The overflow store at 11EC17 includes tag 0x1000000 from 14181.
+Both paths advance the low 16 bits, skip zero and restore the side bits.
+1201C9 and 12021F return the actual record ID, including the tag.
+
+257DC selects a side using mask 0xF0000. 120240 rejects zero and
+compares the entire ID at 120295 while walking from +6418. With a
+consistent side table and list, the just-inserted record is reachable.
+There is no task boundary or retirement between return and lookup. Even
+an ID collision after 65,535 allocations could select an older live
+record with the same tag, but would still yield a match.
+
+**Damage and lifetime.** Yuuma passes 25 and one at 257BF and 257C1.
+1200F0 initializes position +34, radius +18, timer +80 = 1, previous
+timer +7C = 0, interval +A4 = 1, contribution +98 = 25 and callback
++B8 = 0. Priority 29 creates the record after priority 27 has run.
+Priority 35 can consume it in the same update.
+
+* Enemy routine 109980 calls 120450 at 109B04 and 109C7D. The collector
+  checks timer change, interval, cooldown +AC and nonzero contribution
+  before the hit test at 1205AC. Target filtering still applies. Flag
+  0x10 sets an optional output at 1206D0. The contribution enters the
+  sum separately at 120743.
+* The collector clamps side stats +B4 to 0..100. With a nonzero value
+  and squared distance at most 2304, 12085D adds half the sum rounded
+  toward zero. Player +2274 caps the result. The 109C7D path then
+  scales by player +2270, allows further adjustments and can subtract
+  from enemy +5008 at 109E68. A hit need not remove 25 HP.
+* The radial default limit +A0 = 0x98967F bypasses retirement at
+  120799. Priority 27 updates the timer and calls 120320 at 11FB94
+  when it reaches zero or below. Retirement unlinks the node, returns
+  inline slots to the free list, clears +90 and frees tagged records
+  at 12041D through Prism's `manager_27_overflow_free` hook.
+
+Prism copies all 0x6484 manager bytes, including 128 inline slots.
+`capture_overflow` checks the active chain, node owners, back links,
+tail and overflow tags. It does not verify the free chain or agreement
+between the ID side and the global side table. For a fault at 257F5,
+compare those fields and the full returned ID across restore.
+
+### Player shots can outlive a snapshot
+
+The other side of this lookup is a separate pool in priority 28.
+The player manager spans 0x14C48 bytes. Its shot pool starts at +22F8.
+14F39A..14F421 walks 0x12800 bytes in steps of 0x128, giving **256
+inline shots per player**. The active head at pool +12840 is player
++14B38. The free head is pool +12868.
+
+1. DEA13, 14FA89 and 14FCA7 call 14F150. An empty free list leads
+   to a 0x128-byte allocation at 14F20E. 2F170 sets shot +118 to
+   0x1000000. 14F263 links the shot at the active head and 14F280
+   stores the tagged ID at +10.
+2. 14E960 initializes the shot. 14EF4B creates a damage record via
+   11F320 and 14EF5A saves its ID at shot +DC. On successful lookup,
+   14EF77..14EF84 writes callback index one and the shot ID into
+   damage +B8 and +94. Yuuma's radial record skips this callback.
+3. 120718 dispatches through table 19AF54. Slot one points to 11E610.
+   11E9F0 searches player +14B38 for shot +10 equal to damage +94.
+   A miss returns zero, immediately dereferenced at 11E61D to read
+   shot +50. A null callback there selects default hit handler 14FBA0.
+4. With shot +114 clear, the default path assumes a valid animation
+   at 14FBCF and resolves shot +DC at 14FC40. 14FC47 passes that
+   result directly to 120320, which reads +90 at 120329. Ordinary
+   shot retirement 14F020 checks the lookup at 14F062 before retiring
+   damage, unlinks the shot and frees tagged shots at 14F114.
+
+**Coverage gap to measure.** The player snapshot includes inline shots,
+list pointers and the counter. I found no traversal that copies heap
+shots and neither 14F20E nor 14F114 appears in Prism's hook inventory.
+Restoring a list after a heap shot changes or is freed could restore
+a pointer without its target state. The priority 27 hook covers only
+the damage record. Stock play reaching shot overflow remains unverified.
+Measure peak active shots per side, hits at 14F20E and 14F114, and
+whether any retained snapshot spans those lifetimes. At restore, check
+both directions of the shot +DC and damage +94 relationship for live
+callback-one records. No failing replay has yet tied this to Yuuma.
 
 ## How far recursive ECL analysis gets
 
