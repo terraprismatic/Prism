@@ -317,7 +317,9 @@ impl Trial {
             + 3) as usize;
         let mut queue = std::collections::VecDeque::new();
         for tick in 0..10_800 {
-            let request: Request = read(stream).await?;
+            let request: Request = read(stream)
+                .await
+                .map_err(|e| format!("Character select tick {tick}, local game: {e}"))?;
             let done = match request {
                 Request::Select(state, input) if state.picks.into_iter().all(Pick::valid) => {
                     room.send_trial(&Note::Select(tick, state, input)).await?;
@@ -331,7 +333,12 @@ impl Trial {
             while queue.len() > lead || (done.is_some() && !queue.is_empty()) {
                 let (index, state, local) = queue.pop_front().ok_or("Missing menu input")?;
                 let packet = timeout(SETUP, room.trial_messages().recv())
-                    .await?
+                    .await
+                    .map_err(|_| {
+                        format!(
+                            "Character select tick {tick} timed out waiting for peer input {index}"
+                        )
+                    })?
                     .ok_or("Peer left at character select")?;
                 match serde_json::from_slice(&packet)? {
                     Note::Select(n, remote, other) if n == index && state == remote => {
