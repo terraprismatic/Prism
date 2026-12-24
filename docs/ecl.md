@@ -3,6 +3,8 @@
 Use this when the [first divergence](rollback.md) follows a spirit kill,
 clear or card effect. A projectile can be an enemy running a script.
 Check the enemy list and its callbacks alongside bullet and laser pools.
+The [native rollback audit](native-rollback.md) connects the script index
+to task callbacks, RNG consumers and allocation lifetimes.
 
 ## Start with the stock game
 
