@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "crates/th19/src"
 SHA256 = "8918fb39d511c9906ef769c6dd2761e7cb44ded5b7c4c1cd99c8992d12c078e9"
 BASE = 0x400000
-TARGETS = {0x2540, 0x633bd, 0x633ed, 0x7a4d0, 0x7a4db, 0xd6b50, 0xd7440}
+TARGETS = {0x18c0, 0x1960, 0x2540, 0x633bd, 0x633ed, 0x7a4d0, 0x7a4db, 0xd6b50, 0xd7440}
 # These helpers forward ECX to 2540. Keep walking through them for task paths.
 RNG_HELPERS = {0x2630, 0x42b0, 0x4b70, 0x4bd0, 0x4c40, 0x4c90}
 
@@ -70,7 +70,7 @@ def direct(arg):
         return int(arg, 16) - BASE
 
 
-def walk(entry, code, following, literals):
+def walk(entry, code, following, literals, boundaries=(), switches=None):
     """Follow local branches and direct tail jumps. Keep calls as leaves."""
     todo = [entry]
     seen = set()
@@ -78,7 +78,7 @@ def walk(entry, code, following, literals):
     stops = []
     while todo:
         pc = todo.pop()
-        if pc in seen:
+        if pc in seen or pc in boundaries:
             continue
         seen.add(pc)
         if pc not in code:
@@ -88,15 +88,30 @@ def walk(entry, code, following, literals):
         if op == "call":
             dest = direct(arg)
             calls[hex(pc)] = hex(dest) if dest is not None else arg
+            # 27A0 terminates in int3. Its VM caller borders the switch table.
+            if dest == 0x27a0:
+                continue
         if op.startswith(("j", "loop")):
             dest = direct(arg)
-            if dest is None:
+            if switches and pc in switches:
+                todo.extend(switches[pc])
+            elif dest is None:
                 stops.append(hex(pc))
             else:
                 todo.append(dest)
         if op not in ("jmp", "int3", "ud2") and not op.startswith("ret"):
             todo.append(following[pc])
-    return dict(entry=hex(entry), calls=calls, unresolved=stops,
+    globals_used = {}
+    for pc in sorted(seen):
+        if pc not in code:
+            continue
+        op, arg = code[pc]
+        # Pinned .data virtual span includes zero-initialized storage.
+        for address in re.findall(r"\b0x[0-9a-f]+\b", arg):
+            rva = int(address, 16) - BASE
+            if 0x1c2000 <= rva < 0x239154:
+                globals_used[hex(pc)] = [hex(rva), op, arg]
+    return dict(entry=hex(entry), calls=calls, unresolved=stops, data_refs=globals_used,
                 rng=[hex(pc) for pc in sorted(seen.intersection(literals))])
 
 
@@ -150,23 +165,77 @@ def roster(data, method):
         return dict(vtable=hex(vt), **method(entry))
 
     result = {}
-    for name, (_, attack, size), (bomb, length) in zip(names, rows("PRIMARY_ATTACKS"), rows("BOMBS"), strict=True):
+    for name, (controller, attack, size), (bomb, length) in zip(
+            names, rows("PRIMARY_ATTACKS"), rows("BOMBS"), strict=True):
         result[name] = dict(attack=dict(size=size, **slot(attack, 20)),
-                            bomb=dict(size=length, **slot(bomb, 16)))
+                            bomb=dict(size=length, **slot(bomb, 16)),
+                            factory=slot(controller, 0x28), initialize=slot(attack, 4))
     secondary = text.split("const REIMU_SECONDARY:", 1)[1].split(";")[0]
     _, vt, size = [int(x, 16) for x in re.findall(r"0x\w+", secondary)]
     result["Reimu"]["secondary"] = dict(size=size, **slot(vt, 20))
     return result
 
 
-def native(exe):
+def dispatch(data, code, following, literals, ecl):
+    """Decode the two compressed switches. Stop at the VM's common continuations."""
+    sites = defaultdict(dict)
+    for name, routine in ecl["routines"].items():
+        for opcode, count in routine["opcodes"].items():
+            sites[opcode][name] = count
+    result = {}
+    # 529, 530, 570 and 571 index a second table using enemy +0x6398.
+    switches = {}
+    for pc, table, count in [(0x101c28, 0x105848, 4), (0x101cee, 0x105858, 4),
+                             (0x101de0, 0x105868, 8), (0x101e45, 0x105888, 8)]:
+        entries = struct.unpack_from(f"<{count}I", data, table - 0xc00)
+        switches[pc] = [addr - BASE for addr in entries]
+    for opcode in sorted(sites):
+        if 0 <= opcode <= 97:
+            first, selectors, table = 0, 0x16b0d8, 0x16afbc
+            boundaries = {0x168831, 0x168957, 0x16896a, 0x168990, 0x16af39, 0x16af3d}
+        elif 300 <= opcode <= 1042:
+            first, selectors, table = 300, 0x105560, 0x10524c
+            boundaries = set()
+        else:
+            raise ValueError(f"unknown stock dispatch for {opcode}")
+        index = data[selectors - 0xc00 + opcode - first]
+        entry = struct.unpack_from("<I", data, table - 0xc00 + 4 * index)[0] - BASE
+        if entry not in code or entry == 0x16af16 or (entry == 0x105234) != (opcode in (901, 902)):
+            raise ValueError(f"review opcode {opcode} at {entry:#x}")
+        result[opcode] = dict(sites=sites[opcode], selector=index,
+                              **walk(entry, code, following, literals, boundaries, switches))
+        if result[opcode]["unresolved"]:
+            raise ValueError(f"unresolved local branch in opcode {opcode}")
+    return result
+
+
+def reachable(roots, method):
+    """Store each direct callee once. Keep terminal allocator/RNG calls as edges."""
+    pending = deque(roots)
+    graph = {}
+    while pending:
+        record = pending.popleft()
+        for target in record["calls"].values():
+            if target in graph or not re.fullmatch(r"0x[0-9a-f]+", target):
+                continue
+            dest = int(target, 16)
+            if dest not in TARGETS | {0x27a0, 0x62f2d}:
+                graph[target] = method(dest)
+                pending.append(graph[target])
+    return graph
+
+
+def native(exe, ecl):
     data, code = disassemble(exe)
     sites = hooks()
     destinations = TARGETS | RNG_HELPERS
     calls = {hex(target): {} for target in sorted(destinations)}
     rng = defaultdict(list)
     stores = defaultdict(list)
+    multipliers = []
     for pc, (op, arg) in code.items():
+        if arg.endswith(",0xbc8f"):
+            multipliers.append(hex(pc))
         for ref in re.findall(r"\b0x5c66(20|24|34|38|3c|4c)\b", arg):
             rng["0x1c66" + ref].append(hex(pc))
             if op == "mov" and arg.partition(",")[0].endswith("ds:0x5c66" + ref):
@@ -191,12 +260,25 @@ def native(exe):
     characters = roster(data, method)
     for name, slots in characters.items():
         for kind, record in slots.items():
+            if kind == "initialize":
+                continue
+            if kind == "factory":
+                if "0xd6b50" not in record["calls"].values():
+                    raise ValueError(f"review {name} factory")
+                continue
             releases = [pc for pc, dest in record["calls"].items() if dest == "0x633ed"]
             if len(releases) != 1 or record["unresolved"]:
                 raise ValueError(f"review {name} {kind} control flow")
             record["release_hook"] = calls["0x633ed"][releases[0]]
+    handlers = dispatch(data, code, following, literals, ecl)
+    tasks = task_paths(method)
+    roots = [method(int(task["root"], 16)) for task in tasks.values()]
+    roots.extend(record for slots in characters.values() for record in slots.values())
+    graph = reachable([*roots, *handlers.values()], method)
+    graph.update((record["entry"], method(int(record["entry"], 16))) for record in roots)
     return dict(sha256=SHA256, direct_calls=calls, rng_literals=rng, rng_stores=stores,
-                roster=characters, tasks=task_paths(method))
+                rng_multiplier_sites=multipliers, roster=characters, tasks=tasks,
+                handlers=handlers, methods=graph)
 
 
 def scripts(directory):
@@ -249,7 +331,8 @@ if __name__ == "__main__":
     cli.add_argument("ecl", type=Path)
     cli.add_argument("output", type=Path)
     args = cli.parse_args()
-    report = dict(native(args.exe), ecl=scripts(args.ecl))
+    ecl = scripts(args.ecl)
+    report = dict(native(args.exe, ecl), ecl=ecl)
     with args.output.open("x", encoding="utf-8") as output:
         json.dump(report, output, indent=2)
         output.write("\n")
