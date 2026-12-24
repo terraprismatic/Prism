@@ -45,12 +45,12 @@ attachment.
   to `methods["0xc380"]`, then use `direct_calls["0xd6b50"]` to
   check the allocator site. The local handler walk ends at the VM's
   shared continuation. The four nested selector tables are included.
-* `switches` maps 63 method and four nested opcode jump sites to arrays
+* `switches` maps 65 method and four nested opcode jump sites to arrays
   of destination RVAs in normalized index order. Byte selectors have
   already been applied. Duplicate destinations preserve case numbering.
   Each method lists the jump sites it reaches. This covers all cases,
   including cases outside the stock script corpus.
-* `methods` contains 1,527 task, roster, card, laser, enemy and direct callee entries. The
+* `methods` contains 1,632 task, roster, card, laser, enemy and direct callee entries. The
   graph follows direct calls to exhaustion, treating the indexed heap
   and RNG primitives, 27A0 and 62F2D as leaves. Deduplicate cycles when
   traversing it. The shorter `tasks` witness lists retain a five-edge
@@ -61,12 +61,14 @@ attachment.
 
 This is a static candidate list. The walker takes both sides of branches
 and follows direct jumps. It records indirect calls as operands. There
-are unresolved stops in 15 method entries. The only stop at a method
+are unresolved stops in 14 method entries. The only stop at a method
 entry is 62A4A, a jump through import slot 17B094 (GetCurrentThreadId).
 The other sites include two import jumps, seven virtual tail calls,
-three copy routine branches, an indirect jump through EBX and FED1C.
+three copy routine branches and an indirect jump through EBX.
 Enemy slot +4 at 1058B0 adjusts ECX by 1230 and jumps to FECC0.
-Its FED1C dispatch is decoded separately in `handlers`.
+At FED1C the bounded ECX selects a byte into EAX before the pointer
+lookup. The walker now follows all 743 cases, including non-stock ones.
+Ran's update uses the same pattern with EDX and EAX at 19D13.
 The walker stops after calls to 627E2, which ends in INT3 at 62816.
 This avoids decoding the jump table at 13920C as instructions. There
 is no proof of branch feasibility, thread ordering or runtime frequency.
@@ -787,6 +789,96 @@ buffer is an example. C0725, 1348B2 and 134973 are leads for the
 count × 56 array path with pointer +0x570 and size +0x574. The observed
 256-element case is 14,336 bytes beyond the parent. A game arena would
 need both allocations and consistent lifetime handling for each.
+
+## Yuuma C2 from release to cleanup
+
+`charges.controllers` resolves controller offsets +C, +10 and +2C and
+primary child +8 for all 19 characters. These give 11 distinct lower
+charge methods, 16 level-two methods, 19 updates and nine child updates.
+Offsets and RVAs below are hex. Counts, thresholds and times are decimal.
+
+### Two ways to clear bullets on one release
+
+Priority 30 enters E79E0 at E7867. At E82DC the charge field +94 must
+meet the B720 threshold. E82F6 calls side root +38 → manager +18 →
+controller slot +10. For Yuuma (1A9448) this is 25390. If controller
++110 is already nonzero, it returns -1 and skips the success branch.
+Otherwise it sets +110 to one, replaces sprite +108 (CB3D0, CB960 with
+script 10), resets timer +8C, and sets radius interpolation endpoints
++D4/+D8 to 64 and 260. The later +C call at E843B reaches 251F0,
+which rejects an active +110 or nonnegative +8C.
+
+* **Release frame.** On success the caller uses its own enemy manager
+  to spawn `default.ecl:Ecl_EtBreakLv2` at E83E3. Its name is at 1988A4.
+  The script contains one static opcode 615 site inside a loop. Its handler
+  calls EE880 at 103DCD and 130C60 at 103DEF. Priority 35 follows release
+  in the task order. The first executed instruction needs a runtime trace.
+* **Subsequent updates.** Priority 29 runs before 30. At 10DF5F it calls
+  +2C → 25520. The controller follows player +68C into +9C and updates
+  sprite position. For 0 ≤ timer < 20 × (1 + mode), it samples +D4 via
+  2C30 and uses that radius for EE770 (25798), 130C60 (257AF) and
+  1200F0 (257D3). With mode one this covers timer values 0 through 39.
+  After advancing the timer it resets only when strictly above the limit
+  (25818). These bounds describe timer values, not guaranteed frame counts.
+
+Both bullet walks test state +1044 for 1 or 2 and use EE950 on position
++650 and an expanded radius. EE770 additionally requires +14 zero,
+writes +698 and takes a limit of 99,999 here. Both call EEB30, which
+sets +1044 to 4 at EED3C. Both increment pool +815708 on a hit. A
+second walk therefore cannot count a still-state-4 bullet again.
+The laser walk at 130C60 skips state 1 at +1C and invokes slot +30 at
+130CD6. In factory order those methods are 12C9F0, 12A040, 124930 and
+15A30. The last returns zero immediately. See `charges.laser_clear`.
+
+### Where the RNG advances
+
+EEB30 can call EE9B0 at EECE3. Both Yuuma's 25782 and opcode 615's
+103DC2 pass mode zero through their respective walks, so EE9BD exits
+before modifying pool +815700 or drawing at EEA79/EEAAE. Those two
+stream A calls require mode four and the incremented counter modulo
+five equal to two or four respectively. Do not estimate RNG draws from
++815708. Other effect paths, including calls into the animation VM,
+remain possible.
+
+An independent loop at the **start** of 25520 runs even with a negative
+timer. Priority 29 manager +1C accumulates credit. 148D00 adds credit at
+148D88 and saves the position at +1D4. Its four direct callers include
+priority 34 via 11B21E → 11CBCD and enemy processing via 10C436 →
+11D4E0 → 11D88C, 11D8FD or 11DA6A. These tasks run after priority 29.
+
+1. At 2556E the difficulty at 22B250 selects a threshold from 19F2D8
+   (100, 90, 90, 80). 255AB subtracts it **before** comparing +3C
+   with capacity +38. At capacity the loop exits with that credit spent.
+2. Below capacity, +3C increments. The saved position and two stream A
+   draws (25624 and 2568C) feed controller +28 at 256F1. The factory
+   25870 can skip allocation on flag 80000. Otherwise the primary
+   initializer has three more direct RNG calls. Controller +114 increments
+   after the virtual call, even when the factory skips allocation.
+3. 2585D enters 10D640 to walk the child list. Yuuma shares child update
+   23D30 with seven other controllers. When +5C reaches +6C and the
+   same flag permits it, 23DE3 spawns `ExAttack` on the opposite side.
+   A nonzero child result leads to cleanup at 10D6C7. The manager's
+   cooldown list +44 can later decrement +3C at 10E051.
+
+### Snapshot and diagnostic coverage
+
+Prism captures the full 0x120 Yuuma controller and 0x1FC priority 29
+manager. The narrower `world.rs::attack_hash` samples +8C but omits
+controller +110, the interpolation state, manager +1C, +38, +3C and
++1D4. Two equal attack hashes can therefore precede different spawn
+counts and RNG advances. A useful trace compares those fields before
+25520 and after 10E051, together with stream A and child count.
+
+The radial record at 1200F0 stores the position at +34, radius at +18,
+one at +80 and 25 at +98. Follow its consumer before treating 25 as
+damage dealt. 11EAC0 moves a free node onto the priority 27 list or
+allocates a 200-byte overflow record at 11EBBB. The identifier at +90
+includes side and overflow bits. 257F0 calls 120240 to find it by ID
+and 257F5 immediately sets bit 10 hex at +14. Lookup can return null
+for zero or a miss. No intervening null check protects this write.
+Prism captures the list and overflow records in `capture_overflow`.
+Check the returned ID, selected side, list membership and fault RVA on
+a failing replay before attributing a crash to this sequence.
 
 ## How far recursive ECL analysis gets
 

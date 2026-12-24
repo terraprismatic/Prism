@@ -48,9 +48,10 @@ For Yuuma, the script's local closure contains `ExtraAttack`, `ExAttack2`,
 `ExAttackAt`, `ExAttackAt2`, `ExAttackEnable` and `ExAttackDisable`.
 The native factory allocates at 258C4, installs 1A93DC at 258E2 and
 calls slot +4 at 25911 before loading the list head at 25914. The
-initializer advances A at 24EF0, 25040 and 250B6. Capture actual
-controller identity and insertion order across a rewind to distinguish
-this path from Yuuma's charge and bullet-clear effects.
+initializer advances A at 24EF0, 25040 and 250B6. The controller can
+reach that factory at 256F1 before checking the charge timer. See the
+[C2 trace](native-rollback.md#yuuma-c2-from-release-to-cleanup) for
+the separate release effect, bullet and laser walks, and RNG gates.
 
 ## Opcode entries
 

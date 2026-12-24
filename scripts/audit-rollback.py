@@ -98,7 +98,12 @@ def jump_tables(data, code):
             before = list(previous)
             selector = None
             if before[-1][0] == "movzx":
-                selector = re.fullmatch(rf"{reg},BYTE PTR \[{reg}\+(0x\w+)\]", before.pop()[1])
+                selector = re.fullmatch(rf"{reg},BYTE PTR \[(\w+)\+(0x\w+)\]", before[-1][1])
+                if selector:
+                    # The bounded input and the selected table index can use
+                    # different registers, e.g. Ran's EDX -> EAX at 19D0C.
+                    reg = selector[1]
+                    before.pop()
             if before[-1][0] == "push":
                 before.pop()
             cmp_op, operands = before[-2]
@@ -110,7 +115,7 @@ def jump_tables(data, code):
                     raise ValueError(f"review switch bounds at {pc:#x}")
                 indices = range(count)
                 if selector:
-                    offset = int(selector[1], 16) - BASE - 0xc00
+                    offset = int(selector[2], 16) - BASE - 0xc00
                     indices = data[offset:offset + count]
                 targets = [struct.unpack_from("<I", data, table - 0xc00 + 4*i)[0] - BASE
                            for i in indices]
@@ -508,6 +513,61 @@ def reachable(roots, method):
     return graph
 
 
+def charge_paths(data, code, characters, method, handlers, lasers, loader):
+    """Resolve the virtual calls linking charge release, controller and child updates."""
+    dispatch = {}
+    for name, row in characters.items():
+        entries = {}
+        for role, owner, offset in [("lower", "factory", 0xc), ("level2", "factory", 0x10),
+                                    ("update", "factory", 0x2c), ("child", "attack", 8)]:
+            vt = int(row[owner]["vtable"], 16)
+            ptr, = struct.unpack_from("<I", data, vt + offset - 0x1a00)
+            entries[role] = hex(ptr - BASE)
+        dispatch[name] = entries
+
+    for pc, operand in [
+        (0xe82f6, "DWORD PTR [eax+0x10]"), (0xe843b, "DWORD PTR [esi+0xc]"),
+        (0x10df5f, "DWORD PTR [eax+0x2c]"), (0x10d680, "DWORD PTR [eax+0x8]"),
+        (0x253b0, "DWORD PTR [edi+0x110],0x1"), (0x255ab, "DWORD PTR [esi+0x1c],eax"),
+        (0x255b1, "eax,DWORD PTR [esi+0x38]"), (0x256f1, "DWORD PTR [eax+0x28]"),
+        (0x25782, "0x0"), (0x103dc2, "0x0"), (0xee9b9, "DWORD PTR [ebp+0xc],0x0"),
+        (0xee9bd, "0x4eeb28"), (0x130cd6, "DWORD PTR [eax+0x30]"),
+        (0x257f5, "DWORD PTR [eax+0x14],0x10"),
+        (0x148d88, "DWORD PTR [edx+0x1c],ecx"), (0x148d8f, "QWORD PTR [edx+0x1d4],xmm0"),
+        (0x10e051, "DWORD PTR [esi+0x3c]"), (0x255ce, "ecx,0x5c6620"),
+        (0x25629, "ecx,0x5c6620"), (0x2556e, "eax,DWORD PTR [edx*4+0x59f2d8]"),
+    ]:
+        if code[pc][1] != operand:
+            raise ValueError(f"review charge path at {pc:#x}")
+    update = method(int(dispatch["Yuuma"]["update"], 16))
+    for record, sites in [
+        (update, {0x25624: 0x2540, 0x2568c: 0x2540, 0x25798: 0xee770, 0x257af: 0x130c60,
+                  0x257d3: 0x1200f0, 0x257f0: 0x120240, 0x2585d: 0x10d640}),
+        (method(0xe79e0), {0xe83e3: 0x10d410}),
+        (method(int(dispatch["Yuuma"]["child"], 16)), {0x23de3: 0x10d410}),
+        (method(0x11c8c0), {0x11cbcd: 0x148d00}),
+        (method(0x11d4e0), {0x11d88c: 0x148d00, 0x11d8fd: 0x148d00, 0x11da6a: 0x148d00}),
+        (handlers[615], {0x103dcd: 0xee880, 0x103def: 0x130c60}),
+        (method(0xee770), {0xee80c: 0xeeb30}), (method(0xee880), {0xee8fe: 0xeeb30}),
+        (method(0xeeb30), {0xeece3: 0xee9b0}),
+        (method(0xee9b0), {0xeea79: 0x2540, 0xeeaae: 0x2540}),
+    ]:
+        for pc, target in sites.items():
+            if record["calls"].get(hex(pc)) != hex(target):
+                raise ValueError(f"review charge call at {pc:#x}")
+    pos = int(code[0xe83b4][1], 16) - BASE - 0x1a00
+    effect = "default.ecl:" + data[pos:data.index(b"\0", pos)].decode("ascii")
+    slots = {row["character"]: row["slots"].index(effect)
+             for row in loader["directories"].values() if "slots" in row}
+    if slots and handlers[615]["sites"].get(effect) != 1:
+        raise ValueError(f"review opcode 615 in {effect}")
+    return dict(controllers=dispatch, effect=effect, effect_slots=slots,
+                credit_calls=[hex(pc) for pc, (op, arg) in code.items()
+                              if op == "call" and direct(arg) == 0x148d00],
+                difficulty_thresholds=struct.unpack_from("<4I", data, 0x19f2d8 - 0x1a00),
+                laser_clear={row["vtable"]: row["slots"][12] for row in lasers["classes"]})
+
+
 def script_directories(data, code, ecl, characters, method):
     """Reconstruct fresh versus managers, indexed by the opposing character pick."""
     for pc, operand in [
@@ -642,6 +702,9 @@ def native(exe, ecl):
     roots.extend(method(entry) for entry in sorted(enemy_roots | {0x10afb0, 0x10b440, 0x10b4c0}))
     loader = script_directories(data, code, ecl, characters, method)
     roots.extend(method(int(row["entry"], 16)) for row in loader["attacks"].values())
+    charges = charge_paths(data, code, characters, method, handlers, lasers, loader)
+    charge_roots = {int(pc, 16) for row in charges["controllers"].values() for pc in row.values()}
+    roots.extend(method(entry) for entry in sorted(charge_roots))
     graph = reachable([*roots, *handlers.values()], method)
     graph.update((record["entry"], method(int(record["entry"], 16))) for record in roots)
     used = {site for record in graph.values() for site in record["switches"]}
@@ -651,7 +714,7 @@ def native(exe, ecl):
             raise ValueError(f"review laser free after {site}")
     return dict(sha256=SHA256, direct_calls=calls, rng_literals=rng, rng_stores=stores,
                 cards=cards, lasers=lasers, enemies=enemies, separate_frees=pairs,
-                script_loader=loader,
+                script_loader=loader, charges=charges,
                 pools=projectile_pools(code, calls),
                 switches={hex(pc): list(map(hex, targets)) for pc, targets in tables.items()
                           if hex(pc) in used},
