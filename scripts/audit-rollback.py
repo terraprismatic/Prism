@@ -731,6 +731,58 @@ def shot_lifetimes(code, method, cards, shots):
     return result
 
 
+def damage_collection(code, following, method):
+    """Index accesses through the saved record pointer across callback retirement."""
+    # ESI holds the current record in 120450. Hit 3 and 9 reload ESI
+    # from the second lookup (shot +DC), after creating a radial record.
+    def accesses(start, stop):
+        result = {}
+        pc = start
+        while pc < stop:
+            op, arg = code[pc]
+            if "[esi+" in arg:
+                result[hex(pc)] = f"{op} {arg}"
+            pc = following[pc]
+        return result
+
+    for pc, op, arg in [
+        (0x12052e, "mov", "DWORD PTR [edi+ecx*4+0x6428],eax"),
+        (0x12054d, "mov", "DWORD PTR [ebp-0x4c],eax"),
+        (0x120554, "mov", "eax,DWORD PTR [eax+0x4]"),
+        (0x120557, "mov", "DWORD PTR [edi+ecx*4+0x6428],eax"),
+        (0x12055e, "mov", "esi,DWORD PTR [edx]"),
+        (0x120717, "push", "esi"),
+        (0x12071f, "cmovns", "edi,eax"),
+        (0x120728, "add", "DWORD PTR [esi+0x9c],eax"),
+        (0x120788, "cmp", "eax,0x98967f"),
+        (0x12079e, "mov", "edx,DWORD PTR [ebp-0x4c]"),
+        (0x11f47a, "mov", "DWORD PTR [edi+0xa0],0x98967f"),
+        (0x120334, "je", "0x52042f"),
+    ]:
+        if code.get(pc) != (op, arg):
+            raise ValueError(f"review damage collection at {pc:#x}")
+
+    copies = {}
+    for slot, entry, create, lookup, retire, end in [
+        (3, 0x14c5f0, 0x14c649, 0x14c709, 0x14c71a, 0x14c781),
+        (9, 0x14a7b0, 0x14a809, 0x14a8c9, 0x14a8da, 0x14a941),
+    ]:
+        edges = method(entry)["calls"]
+        for pc, dest in [(create, 0x1200f0), (lookup, 0x120240), (retire, 0x120320)]:
+            if edges.get(hex(pc)) != hex(dest):
+                raise ValueError(f"review hit {slot} at {pc:#x}")
+        stores = accesses(following[retire], end)
+        expected = [f"movups XMMWORD PTR [esi+{offset:#x}],xmm0"
+                    for offset in (0x34, 0x44, 0x54, 0x64)]
+        if (code[following[lookup]] != ("mov", "esi,eax")
+                or code[retire - 2] != ("mov", "ecx,esi")
+                or list(stores.values()) != expected + ["movq QWORD PTR [esi+0x74],xmm0"]):
+            raise ValueError(f"review post-retirement copy in hit {slot}")
+        copies[str(slot)] = dict(entry=hex(entry), radial=hex(create), lookup=hex(lookup),
+                                 retire=hex(retire), stores=stores)
+    return dict(after_dispatch=accesses(0x12071a, 0x12079e), after_retire=copies)
+
+
 def damage_records(data, code, following, method, calls):
     """Inventory priority 27 lifetime edges and straight-line radial lookups."""
     targets = {0x11eac0: "allocate", 0x1200f0: "radial", 0x120240: "lookup",
@@ -1050,6 +1102,7 @@ def native(exe, ecl, sht=None):
                 cards=cards, lasers=lasers, enemies=enemies, separate_frees=pairs,
                 script_loader=loader, charges=charges,
                 damage_records=damage_records(data, code, following, method, calls),
+                damage_collection=damage_collection(code, following, method),
                 shot_lifetimes=shot_lifetimes(code, method, cards, extra.get("shot_patterns")),
                 pools=projectile_pools(code, calls),
                 switches={hex(pc): list(map(hex, targets)) for pc, targets in tables.items()

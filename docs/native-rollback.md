@@ -925,7 +925,8 @@ Priority 35 can consume it in the same update.
   120799. Priority 27 updates the timer and calls 120320 at 11FB94
   when it reaches zero or below. Retirement unlinks the node, returns
   inline slots to the free list, clears +90 and frees tagged records
-  at 12041D through Prism's `manager_27_overflow_free` hook.
+  at 12041D. Prism installs the `manager_27_overflow_free` hook there
+  only when `network_lab()` is true.
 
 Prism copies all 0x6484 manager bytes, including 128 inline slots.
 `capture_overflow` checks the active chain, node owners, back links,
@@ -1061,6 +1062,68 @@ track the collecting record through callback return since 120722
 reads +98 and 120728 updates +9C even if the callback retired it.
 These are static checks to target in a replay. No observed crash
 has been attributed to this ordering.
+
+### Damage collection across a hit callback
+
+The `damage_collection` index records eight instructions accessing the
+current damage record after dispatch and two stock hit handlers that
+write through the retired record pointer themselves.
+
+**List order affects same-pass eligibility.** 120450 starts at +6418
+and seeds a cursor at manager +6428 indexed by +6438. Before processing
+the current record, 12054D saves the next node locally and 120554..57
+advances the cursor to its successor. 12079E resumes from the local.
+The allocator appends at the tail (11EB50..59 or 11EC03..0C). Assuming
+only the current record retires and no nested pass changes the cursor,
+consider a callback appending R to the same manager while processing A.
+
+| List at A | Saved next | Advanced cursor | Can this pass visit R? |
+|---|---|---|---|
+| A | null | null | No |
+| A, B | B | null | No |
+| A, B, C | B | C | Yes, processing B reads C's new next link |
+
+Visiting R still subjects it to timer, target and collision checks.
+This matters for callbacks creating radial damage during collection.
+Yuuma creates her radial record at 257D3 during priority 29, before
+collection starts. That radial record has +B8 zero and
+skips 120718. It can still occupy a position in the list. The presence
+of hit 3 in her SHT does not establish that C2 runs hit 3.
+
+**Two damage values.** 1206DA caches +98. After the callback, 12071F
+uses a nonnegative return value instead for the sum at 120743. The
+counter update at 120722..28 reloads +98 from the original pointer
+and adds it to +9C regardless of that override. The collector also
+reads +B0, optionally copies +34..3F, tests flags +14 and compares
+limit +A0 with +9C. Shot creation sets +A0 to 0x98967F at 11F47A,
+which bypasses the second retirement at 120799 while unchanged.
+120320 itself returns early on zero +90, provided storage is valid.
+
+**Which record gets written?** Hit 3 creates a radial record at
+14C649 and resolves it at 14C652. It then reloads the original
+shot's +DC at 14C6ED, resolves it at 14C709 and retires that result
+at 14C71A. ESI still holds this second result. 14C739..60 copies
+0x48 bytes from shot +54..9B into retired record +34..7B. Hit 9
+does the same at 14A8F9..14A920. Hit 4 copies into the new radial
+record at 14C38D..AE before retiring the original. With consistent
+IDs the retired original is also the collector's current record.
+
+**Storage determines the risk.** Inline retirement returns the slot
+to the free list. The copy leaves the links and cleared +90 intact.
+For tagged overflow, 12041D can release storage before these accesses.
+Prism's network release hook routes through `prism_free`. In
+`stage/replay/retire.rs`, watched allocations from the preceding
+snapshot and verified speculative releases can be deferred. An
+unwatched allocation can fall through to native free, including a
+record born and retired between captures. A snapshot-only census
+can therefore miss the relevant lifetime.
+
+For a replay probe, correlate 11EBBB, 120718 and 12041D by allocation
+generation, record address and full ID. Record actual release versus
+deferral, callback slot, list order and the first divergent access.
+Separate overflow of the original shot damage from overflow of the
+new radial record. Only the former explains the post-retirement
+accesses above. No failing replay has established that overlap.
 
 ### Stock player shot patterns
 
