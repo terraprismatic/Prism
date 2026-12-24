@@ -672,6 +672,65 @@ def shot_sources(shots, code, method, charges, cards):
     return dict(card_groups=card_groups, controllers=controllers)
 
 
+def shot_lifetimes(code, method, cards, shots):
+    """Trace shot owners through animation publication, hit and deferred removal."""
+    paths = {}
+    for entry, edges in [
+        (0x14e960, {0x14ed5b: 0xcb960, 0x14ed9c: 0xcb8b0}),
+        (0xcb960, {0xcb9c2: 0xcacd0, 0xcbb84: 0xcbf30}),
+        (0x14df10, {0x14df6d: 0xcb830, 0x14e062: 0xcb8b0, 0x14e06f: 0x14f020,
+                    0x14e2a1: 0x120240}),
+        (0x14fba0, {0x14fbba: 0xcb8b0, 0x14fc47: 0x120320}),
+        (0x14f020, {0x14f030: 0xcb3d0}),
+        (0xcb3d0, {0xcb3de: 0xcb8b0, 0xcb404: 0xcb710}),
+        (0xcc980, {0xcc9da: 0xcccc0, 0xcc9e5: 0xcccc0}),
+        (0xcca30, {0xccaa4: 0xcce00, 0xccaaf: 0xcce00}),
+        (0xcccc0, {0xccd2f: 0xccaf0, 0xccd47: 0xcbbd0}),
+        (0xcce00, {0xcce6f: 0xccaf0, 0xcce87: 0xcbbd0}),
+    ]:
+        calls = method(entry)["calls"]
+        paths[hex(entry)] = {}
+        for pc, target in edges.items():
+            if calls.get(hex(pc)) != hex(target):
+                raise ValueError(f"review shot lifetime at {pc:#x}")
+            paths[hex(entry)][hex(pc)] = calls[hex(pc)]
+
+    for pc, op, arg in [
+        (0x14ed2a, "push", "0x0"), (0x14ed85, "call", "DWORD PTR [eax+0x28]"),
+        (0x14edae, "movzx", "ecx,BYTE PTR [edx+0x4cc]"),
+        (0xcbf89, "inc", "DWORD PTR [ecx+0x8200f7c]"),
+        (0xcbfbe, "mov", "DWORD PTR [edi+0x4d8],ecx"),
+        (0xcb932, "cmp", "BYTE PTR [edx+0xd98],0x0"),
+        (0xcb943, "cmp", "DWORD PTR [edx+0xc2c],eax"),
+        (0x14fbff, "mov", "DWORD PTR [esi+0x9c],0x2"),
+        (0x14fc4c, "mov", "DWORD PTR [esi+0xdc],0x0"),
+        (0xcb3e7, "mov", "DWORD PTR [eax+0x578],0x1"),
+        (0xcb411, "mov", "DWORD PTR [esi],0x0"),
+        (0xcccca, "mov", "esi,DWORD PTR [ecx+0x8]"),
+        (0xcce0a, "mov", "esi,DWORD PTR [ecx]"),
+        (0xccb68, "mov", "DWORD PTR [edi+0x578],0x2"),
+        (0xcbd0c, "mov", "BYTE PTR [eax+ecx*1+0xd98],0x0"),
+        (0xcbd44, "mov", "DWORD PTR [esi+0x4d8],0x0"),
+    ]:
+        if code.get(pc) != (op, arg):
+            raise ValueError(f"review shot ownership at {pc:#x}")
+
+    hooks = Counter(row["slots"][10] for row in cards["classes"])
+    result = dict(paths=paths, card_hooks=dict(hooks))
+    if shots:
+        targets = {"0xcb8b0", "0xcb830", "0xcb3d0", "0x120240", "0x120320", "0x14fba0"}
+        callbacks = result["callbacks"] = {}
+        for kind, table in shots["callbacks"].items():
+            for slot, entry in table["slots"].items():
+                if not entry:
+                    continue
+                calls = method(int(entry, 16))["calls"]
+                edges = {pc: dest for pc, dest in calls.items() if dest in targets}
+                if edges:
+                    callbacks[f"{kind}.{slot}"] = dict(entry=entry, calls=edges)
+    return result
+
+
 def damage_records(data, code, following, method, calls):
     """Inventory priority 27 lifetime edges and straight-line radial lookups."""
     targets = {0x11eac0: "allocate", 0x1200f0: "radial", 0x120240: "lookup",
@@ -991,6 +1050,7 @@ def native(exe, ecl, sht=None):
                 cards=cards, lasers=lasers, enemies=enemies, separate_frees=pairs,
                 script_loader=loader, charges=charges,
                 damage_records=damage_records(data, code, following, method, calls),
+                shot_lifetimes=shot_lifetimes(code, method, cards, extra.get("shot_patterns")),
                 pools=projectile_pools(code, calls),
                 switches={hex(pc): list(map(hex, targets)) for pc, targets in tables.items()
                           if hex(pc) in used},

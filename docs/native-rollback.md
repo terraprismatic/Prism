@@ -980,6 +980,88 @@ The audit also searches disassembled code for immediate stores of
 B2F86 writes a stack local. This narrow search identified no third
 pool. It misses computed tags, other constants and untagged allocations.
 
+### Shot, damage and animation lifetimes
+
+The `shot_lifetimes` index checks native call paths and counts card
+hooks. With `--sht`, it also lists direct animation lookup, signal,
+removal, damage lookup, retirement and default hit edges for 17 stock
+callback slots. A row selecting a callback establishes a possible
+path. Branch conditions and actual group selection still matter.
+
+**Creation.** 14ED5B calls CB960 with zero flags. The list base is
+manager +714 or +734 depending on manager +710. With both 0x02 and
+0x04 clear, CBB84 calls CBF30, which appends the +50C link
+to the first list at that base. CBF89 increments manager +8200F7C,
+keeps the low 16 bits and skips zero. CBFBE stores that serial in
+the high half of animation +4D8 and the slot number from +4DC in
+the low half. Shot +14 receives the full ID at 14ED64. All 40 indexed
+card classes point the intervening +28 hook at 7B30, which just
+returns zero. The lookup at 14ED9C must succeed. On a miss, 14EDAB
+clears the ID but still falls through to the +4CC read at 14EDAE,
+before allocating damage.
+
+**Lookup.** CB8B0 checks a pooled slot at manager +754 + index × 64C
+for a live byte at +644 and full ID equality at +4D8. Pending removal
+at +578 does not invalidate the ID. Low word FFFF instead searches
+the four active lists. The allocation fallback at CAE25 requests
+0x634 bytes and CAE41 sets +4DC to FFFF. Prism's animation walker
+requires in-pool links, so an external active node would fail that
+check. Stock use of the fallback remains unverified.
+
+**Damage can end first.** A hit can leave a linked shot in state 2
+(+9C). These are the successful damage retirement paths found in
+the default handler and directly in stock SHT callbacks.
+
+| Handler | Calls 120320 | Shot +DC after retirement |
+|---|---|---|
+| Default with +114 clear | 14FC47 | Cleared at 14FC4C |
+| Hit 3 | 14C71A | Cleared at 14C72F |
+| Hit 4 | 14C3DA | Cleared at 14C3F0 |
+| Hit 9 | 14A8DA | Cleared at 14A8EF |
+| Update 2 | 14D917 | Retained on return |
+| Update 9 | 14CCA8 | Retained on return |
+
+Yuuma groups 10 and 11 select hit 3. Both lookups at 14C652 and
+14C709 check for a miss. Update 2 appears in shared group 21 and
+in Marisa and Saki rows. Update 9 appears in Marisa groups 10 and
+11. Both update paths check the damage lookup, set state 2, signal
+the animation and clear a firing gate. A nonzero +DC in that state
+can be historical. The common sync at 14E2A1 skips a missing record.
+
+**Animation can end first.** Priority 14 uses CCCC0 on the second
+heads (+71C/+73C). Priority 42 uses CCE00 on the first heads
+(+714/+734), including ordinary shot animations. At CCE35..CCE6F
+either +578 equal to one or a nonzero BD660 result with +578 zero
+queues removal via CCAF0. CCB68 sets +578 to two. CCE87 drains via
+CBBD0, which clears the pooled live byte at CBD0C and ID at CBD44.
+This can happen after priority 28 has already updated the shot.
+On its next update, even state 2 reaches the animation lookup at
+14E062 on the common path. A miss leads to retirement at 14E06F.
+Conversely, when the shot retires first, 14F030 calls CB3D0, which
+marks a resolved animation +578 equal to one, visits its children
+and clears the caller's ID even on a miss.
+
+**Side selection.** Prism's sprite list snapshot starts at +714,
+excluding +710. The priority 28 entry 146070 jumps to 146320, which
+copies player +14C40 to animation manager +710 at 14633F. The call
+at 1466FF repeats this setup at 1483ED. Other code can change the
+selector between spawns, as 10F145 and 10F185 do for opposite sides.
+Check the selector at publication before treating its omission as
+a restore defect. Both list bases use the same sweep priority.
+
+**Restore check.** Prism saves the serial and walks active links
+and a bounded free prefix in `stage/replay/animations.rs`. Link
+consistency alone cannot establish shot identity. Compare the full
+ID, live byte, +578 and shot state at the same priority on both runs.
+For a missing animation after priority 42, check whether the next
+priority 28 retires the shot before damage collection. At dispatch
+of callback one, require a matching shot. For the default hit path
+with +114 clear, verify both animation and damage before use. Also
+track the collecting record through callback return since 120722
+reads +98 and 120728 updates +9C even if the callback retired it.
+These are static checks to target in a replay. No observed crash
+has been attributed to this ordering.
+
 ### Stock player shot patterns
 
 The optional `shot_patterns` index follows loader 147B84..147BB1.
