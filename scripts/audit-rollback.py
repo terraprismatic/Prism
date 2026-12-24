@@ -13,7 +13,9 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "crates/th19/src"
 SHA256 = "8918fb39d511c9906ef769c6dd2761e7cb44ded5b7c4c1cd99c8992d12c078e9"
 BASE = 0x400000
-TARGETS = {0x633bd, 0x633ed, 0x7a4d0, 0x7a4db, 0xd6b50, 0xd7440}
+TARGETS = {0x2540, 0x633bd, 0x633ed, 0x7a4d0, 0x7a4db, 0xd6b50, 0xd7440}
+# These helpers forward ECX to 2540. Keep walking through them for task paths.
+RNG_HELPERS = {0x2630, 0x42b0, 0x4b70, 0x4bd0, 0x4c40, 0x4c90}
 
 
 def source(name):
@@ -160,12 +162,16 @@ def roster(data, method):
 def native(exe):
     data, code = disassemble(exe)
     sites = hooks()
-    calls = {hex(target): {} for target in sorted(TARGETS)}
+    destinations = TARGETS | RNG_HELPERS
+    calls = {hex(target): {} for target in sorted(destinations)}
     rng = defaultdict(list)
+    stores = defaultdict(list)
     for pc, (op, arg) in code.items():
         for ref in re.findall(r"\b0x5c66(20|24|34|38|3c|4c)\b", arg):
             rng["0x1c66" + ref].append(hex(pc))
-        if op == "call" and (dest := direct(arg)) in TARGETS:
+            if op == "mov" and arg.partition(",")[0].endswith("ds:0x5c66" + ref):
+                stores["0x1c66" + ref].append(hex(pc))
+        if op == "call" and (dest := direct(arg)) in destinations:
             calls[hex(dest)][hex(pc)] = sites.get(pc, (None, None))[1]
     for pc, (target, name) in sites.items():
         # .text starts at RVA 0x1000, file offset 0x400.
@@ -189,7 +195,7 @@ def native(exe):
             if len(releases) != 1 or record["unresolved"]:
                 raise ValueError(f"review {name} {kind} control flow")
             record["release_hook"] = calls["0x633ed"][releases[0]]
-    return dict(sha256=SHA256, direct_calls=calls, rng_literals=rng,
+    return dict(sha256=SHA256, direct_calls=calls, rng_literals=rng, rng_stores=stores,
                 roster=characters, tasks=task_paths(method))
 
 

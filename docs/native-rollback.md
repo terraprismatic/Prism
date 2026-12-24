@@ -32,6 +32,12 @@ attachment.
   Prism hook. Null means no direct hook was found there. `rng_literals`
   groups instructions by the address they mention, including reads,
   writes and loads of a generator address.
+* For RNG attribution start with the 228 direct calls to 2540. Six
+  wrappers (2630, 42B0, 4B70, 4BD0, 4C40, 4C90) forward the generator
+  in ECX. Their 28 direct callers are indexed separately. These lists
+  include both streams and any other generator passed to these routines.
+  `rng_stores` lists absolute MOV destinations including inline updates
+  and seed writes. Stores through registers need separate analysis.
 * `roster` resolves specific virtual slots and lists their call sites.
   `ecl.routines` indexes script instructions by file and subroutine.
 
