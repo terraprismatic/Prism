@@ -18,6 +18,17 @@ from [the extraction instructions](ecl.md). From the repository root run
 python scripts/audit-rollback.py 'udoalg v1.10c/th19.exe' target/vanilla19/docs-check target/rollback-index.json
 ```
 
+To include [stock player shots](#stock-player-shot-patterns), use a fresh
+directory and the v1.10c archive. In PowerShell with thdat on PATH run
+
+```powershell
+$dat = Resolve-Path 'udoalg v1.10c/th19.dat'
+$files = 0..18 | ForEach-Object { 'pl{0:D2}.sht' -f $_ }
+New-Item -ItemType Directory target/phase1-sht
+thdat -x19 -C target/phase1-sht $dat $files
+python scripts/audit-rollback.py 'udoalg v1.10c/th19.exe' target/vanilla19/docs-check target/shot-index.json --sht target/phase1-sht
+```
+
 Pick a fresh output name for each run. The script checks the executable
 SHA-256 against `8918fb39d511c9906ef769c6dd2761e7cb44ded5b7c4c1cd99c8992d12c078e9`.
 The 43 ECL inputs used here matched a fresh extraction of th19.dat byte
@@ -949,8 +960,11 @@ inline shots per player**. The active head at pool +12840 is player
    damage, unlinks the shot and frees tagged shots at 14F114.
 
 **Coverage gap to measure.** The player snapshot includes inline shots,
-list pointers and the counter. I found no traversal that copies heap
-shots and neither 14F20E nor 14F114 appears in Prism's hook inventory.
+list pointers and the counter. Although 14F20E has no direct hook,
+D6BA2 passes the original size to the hooked allocator. The spawn
+recorder accepts 0x128 through the bomb size table (Mamizou), so it
+can save the initial allocation bytes. I found no traversal that
+copies subsequent heap shot state or direct release hook at 14F114.
 Restoring a list after a heap shot changes or is freed could restore
 a pointer without its target state. The priority 27 hook covers only
 the damage record. Stock play reaching shot overflow remains unverified.
@@ -958,6 +972,82 @@ Measure peak active shots per side, hits at 14F20E and 14F114, and
 whether any retained snapshot spans those lifetimes. At restore, check
 both directions of the shot +DC and damage +94 relationship for live
 callback-one records. No failing replay has yet tied this to Yuuma.
+
+The audit also searches disassembled code for immediate stores of
+0x1000000 to register-relative dwords (`damage_records.tag_stores`).
+13FFE and 2F301 occur in the 128- and 256-slot constructor loops.
+14181 and 2F170 belong to the corresponding single-record constructors.
+B2F86 writes a stack local. This narrow search identified no third
+pool. It misses computed tags, other constants and untagged allocations.
+
+### Stock player shot patterns
+
+The optional `shot_patterns` index follows loader 147B84..147BB1.
+Each of the 19 files has 40 signed offsets at +F0. The first 38 are
+relative to +190 and the final two are -1. Each group contains 0x78-byte
+rows and a four-byte -1 terminator. Of 722 groups, 267 are empty.
+There are 1,338 rows. Group numbers below are decimal and zero-based.
+
+**Pool pressure.** All three direct callers of 14F150 check row +29.
+Only type 2 consults the dword indexed by row +38 at pool +12894
+(DEA03, 14FA7D, 14FC9B). The constructor clears 30 dwords at 2F3AE.
+14EB4B marks a key busy. 14CCCD and 14D93C clear keys during shot
+shutdown. The 71 type 2 rows use keys 0..19 and 29. The other 1,267
+rows bypass this gate. There is no overall 256-shot check here.
+The 14FC60 path has no direct caller in the disassembly.
+
+Priority 28 reaches the allocator through 146CCB, 14F824, 14E7F5,
+14FA89 and finally 14F20E on an empty free list. 2FC70 divides the
+clamped power value by its clamped divisor, giving group 0..4.
+14F9A9..14F9BC adds five when player +2070 is nonzero. 14F990 also
+has other callers passing their own groups. Its timing test uses
+period and phase at +0/+1 on the first clock, or +32/+33 on the
+second clock when +32 is nonzero.
+
+`attempts_120` models one group called continuously with first clock
+0..14 repeated and second clock 0..119 (wrap sites 14E874 and 14E8CC).
+It counts schedule matches before checking busy keys. `peak_attempts`
+is the largest single-tick count. These assumptions exclude input
+transitions, timer scaling, group changes and card callbacks at 14E82A.
+Applying this model to groups above nine is hypothetical.
+
+* Reimu group 9 has ten rows due together every third tick. With an
+  empty pool and no retirements, the 26th volley at tick 75 would
+  cross capacity. The group schedules 400 attempts in 120 ticks.
+* Yuuma group 7 schedules 24 attempts in that window. Her groups
+  10 and 11 would schedule 72 and 32 under the same clocks.
+
+Actual occupancy depends on retirement. 14DFB3 can reject a shot via
+its update callback. 14E062 resolves its animation and the bounds
+checks through 14E275 can also lead to 14E06F. Reimu group 9 is a
+useful first measurement case. The schedule alone cannot establish
+that 257 shots coexist.
+
+**Callback and RNG coverage.** 14EA65..14EA9A maps row +48/+4C/+50/+54
+to shot +44/+48/+4C/+50. Stock data selects 18 initialize, 12 update
+and eight hit callbacks. Row +50 is always zero. The audit adds these
+38 targets as graph roots, yielding 45 additional methods including
+callees. None of the added methods directly calls the indexed object
+or array allocators or frees. Three hit handlers (14C5F0, 14C2F0 and
+14A7B0) do create radial damage records through 1200F0.
+
+Nine callbacks contain 14 direct calls to 2540. Thirteen use stream A.
+Hit slot 5 uses stream B at 14BF86 and occurs in group 24 of every
+file. Counts describe code sites, not draws per frame.
+
+* Reimu groups 6..9 use hit slot 1. 14DA96 draws from stream A before
+  animation creation at 14DBC0. Four more draws at 14DBDA, 14DBEE,
+  14DC02 and 14DC16 feed animation bytes +4AE/+4AD/+4AC/+4AF before
+  14DC27 enters default hit handling. Trace those four color draws
+  separately from the first draw and from any RNG inside animation
+  creation. Moving them to a private stream would change subsequent
+  stock gameplay draws even if the colors have no gameplay effect.
+* Two of Yuuma's three group 10 rows use initializer 14. Its stream A
+  draw at 14BA48 affects shot angle +70. All five group 11 rows use
+  initializer 15, whose draw at 14B9A8 changes position +54. The
+  initializer runs after damage registration. 14E2B0..14E2C5 copies
+  current shot position and processes angle on the next successful
+  damage lookup. These draws directly affect simulation.
 
 ## How far recursive ECL analysis gets
 

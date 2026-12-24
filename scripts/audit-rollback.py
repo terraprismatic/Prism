@@ -513,6 +513,78 @@ def reachable(roots, method):
     return graph
 
 
+def shot_patterns(directory, data, code, characters):
+    """Resolve stock SHT rows and count schedule matches before any live checks."""
+    for pc, op, arg in [
+        (0x147b8a, "mov", "edx,0xf0"), (0x147b97, "add", "eax,0x190"),
+        (0x14faae, "add", "esi,0x78"), (0x14f9d8, "mov", "al,BYTE PTR [esi+0x32]"),
+        (0x14e874, "push", "0xe"), (0x14e8cc, "push", "0x77"),
+        (0xde9f8, "cmp", "BYTE PTR [eax+ebx*8+0x29],0x2"),
+        (0x14fa72, "cmp", "BYTE PTR [eax+ecx*8+0x29],0x2"),
+        (0x14fc90, "cmp", "BYTE PTR [eax+ecx*8+0x29],0x2"),
+        (0x2f3ae, "push", "0x78"),
+        (0x14eb4b, "mov", "DWORD PTR [eax+ecx*4+0x12894],0x1"),
+        (0x14cccd, "mov", "DWORD PTR [eax+ecx*4+0x12894],0x0"),
+        (0x14d93c, "mov", "DWORD PTR [eax+ecx*4+0x12894],0x0"),
+        (0x14f17f, "je", "0x54f1f6"),
+    ]:
+        if code[pc] != (op, arg):
+            raise ValueError(f"review shot dispatch at {pc:#x}")
+
+    tables = {}
+    layout = [("initialize", 0x1a0440, 23), ("update", 0x1a0400, 16),
+              ("unused", 0x1a03fc, 1), ("hit", 0x1a03d0, 11)]
+    for index, (role, base, capacity) in enumerate(layout):
+        pc = 0x14ea65 + 14 * index
+        if (code[pc] != ("mov", f"eax,DWORD PTR [edx+esi*8+{0x48 + 4 * index:#x}]")
+                or code[pc + 4] != ("mov", f"eax,DWORD PTR [eax*4+{BASE + base:#x}]")):
+            raise ValueError(f"review shot callback table at {pc:#x}")
+        tables[role] = dict(base=hex(base), capacity=capacity, slots={})
+
+    files = {}
+    for number, name in enumerate(characters):
+        path = directory / f"pl{number:02}.sht"
+        raw = path.read_bytes()
+        if len(raw) < 0x190 or struct.unpack_from("<H", raw, 2)[0] != 40:
+            raise ValueError(f"invalid shot header in {path}")
+        offsets = struct.unpack_from("<40i", raw, 0xf0)
+        if offsets[-2:] != (-1, -1) or offsets[0] != 0:
+            raise ValueError(f"unexpected shot directory in {path}")
+        starts = [0x190 + offset for offset in offsets[:-2]] + [len(raw)]
+        groups = []
+        for group, (start, end) in enumerate(zip(starts, starts[1:])):
+            if (not 0x190 <= start < end <= len(raw) or (end - start) % 0x78 != 4
+                    or raw[end-4:end] != b"\xff" * 4):
+                raise ValueError(f"invalid shot group {group} in {path}")
+            rows = []
+            for pos in range(start, end - 4, 0x78):
+                period, phase = struct.unpack_from("<bb", raw, pos)
+                alternate, shift = struct.unpack_from("<bb", raw, pos + 0x32)
+                kind = raw[pos + 0x29]
+                gate = struct.unpack_from("<i", raw, pos + 0x38)[0] if kind == 2 else None
+                if (period <= 0 or alternate < 0 or (gate is not None and not 0 <= gate < 30)):
+                    raise ValueError(f"review shot timing or gate in {path} at {pos:#x}")
+                slots = dict(zip(tables, struct.unpack_from("<4I", raw, pos + 0x48)))
+                for role, slot in slots.items():
+                    table = tables[role]
+                    if slot >= table["capacity"]:
+                        raise ValueError(f"invalid {role} slot in {path} at {pos:#x}")
+                    at = int(table["base"], 16) - 0x1a00 + slot * 4
+                    ptr, = struct.unpack_from("<I", data, at)
+                    if (ptr == 0) != (slot == 0) or (ptr and ptr - BASE not in code):
+                        raise ValueError(f"invalid {role} target in {path} at {pos:#x}")
+                    table["slots"][slot] = hex(ptr - BASE) if ptr else None
+                rows.append(dict(offset=hex(pos), kind=kind, gate=gate, slots=slots,
+                                 clock=2 if alternate else 1, period=alternate or period,
+                                 phase=shift if alternate else phase))
+            # Hypothetical uninterrupted firing from zero. Ignore deaths and gate occupancy.
+            counts = [sum((tick if r["clock"] == 2 else tick % 15) % r["period"] == r["phase"]
+                          for r in rows) for tick in range(120)]
+            groups.append(dict(rows=rows, attempts_120=sum(counts), peak_attempts=max(counts)))
+        files[name] = dict(file=path.name, sha256=hashlib.sha256(raw).hexdigest(), groups=groups)
+    return dict(files=files, callbacks=tables)
+
+
 def damage_records(data, code, following, method, calls):
     """Inventory priority 27 lifetime edges and straight-line radial lookups."""
     targets = {0x11eac0: "allocate", 0x1200f0: "radial", 0x120240: "lookup",
@@ -616,7 +688,9 @@ def damage_records(data, code, following, method, calls):
     shots = dict(inline_slots=0x12800 // 0x128, callback_1=hex(callback - BASE),
                  overflow_alloc=calls["0xd6b50"]["0x14f20e"],
                  overflow_free=calls["0x633ed"]["0x14f114"])
-    return dict(sites=sites, radial=radial, overflow_free=hook, shots=shots)
+    tag_stores = {hex(pc): arg for pc, (op, arg) in code.items()
+                  if op == "mov" and arg.startswith("DWORD PTR [") and arg.endswith(",0x1000000")}
+    return dict(sites=sites, radial=radial, overflow_free=hook, shots=shots, tag_stores=tag_stores)
 
 
 def charge_paths(data, code, characters, method, handlers, lasers, loader):
@@ -745,7 +819,7 @@ def script_directories(data, code, ecl, characters, method):
                                 if op == "call" and direct(arg) == 0x36a40])
 
 
-def native(exe, ecl):
+def native(exe, ecl, sht=None):
     data, code = disassemble(exe)
     sites = hooks()
     destinations = TARGETS | RNG_HELPERS | {SIZED_DELETE}
@@ -811,6 +885,13 @@ def native(exe, ecl):
     charges = charge_paths(data, code, characters, method, handlers, lasers, loader)
     charge_roots = {int(pc, 16) for row in charges["controllers"].values() for pc in row.values()}
     roots.extend(method(entry) for entry in sorted(charge_roots))
+    extra = {}
+    if sht is not None:
+        shots = shot_patterns(sht, data, code, characters)
+        extra["shot_patterns"] = shots
+        entries = {int(entry, 16) for table in shots["callbacks"].values()
+                   for entry in table["slots"].values() if entry}
+        roots.extend(method(entry) for entry in sorted(entries))
     graph = reachable([*roots, *handlers.values()], method)
     graph.update((record["entry"], method(int(record["entry"], 16))) for record in roots)
     used = {site for record in graph.values() for site in record["switches"]}
@@ -826,7 +907,7 @@ def native(exe, ecl):
                 switches={hex(pc): list(map(hex, targets)) for pc, targets in tables.items()
                           if hex(pc) in used},
                 rng_multiplier_sites=multipliers, roster=characters, tasks=tasks,
-                handlers=handlers, methods=graph)
+                handlers=handlers, methods=graph, **extra)
 
 
 def closure(graph, key, allowed_files=None):
@@ -901,9 +982,10 @@ if __name__ == "__main__":
     cli.add_argument("exe", type=Path)
     cli.add_argument("ecl", type=Path)
     cli.add_argument("output", type=Path)
+    cli.add_argument("--sht", type=Path, help="directory containing stock pl00.sht through pl18.sht")
     args = cli.parse_args()
     ecl = scripts(args.ecl)
-    report = dict(native(args.exe, ecl), ecl=ecl)
+    report = dict(native(args.exe, ecl, args.sht), ecl=ecl)
     with args.output.open("x", encoding="utf-8") as output:
         json.dump(report, output, indent=2)
         output.write("\n")
