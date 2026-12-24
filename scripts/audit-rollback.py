@@ -343,6 +343,77 @@ def projectile_pools(code, calls):
     return pools
 
 
+def enemy_lifetimes(data, code, method, calls, handlers, pairs):
+    """Join enemy and script allocations to deleting destructors and caller frees."""
+    classes = {}
+    for name, push, allocations, store, count, slot, releases in [
+        ("manager", 0x10b4f3, [0x10b502, 0x1189e2], 0x10d4e, 3, 0, [(0x10b45a, 0x10b47a)]),
+        ("enemy", 0x10d444, [0x10d453], 0x10d461, 6, 0,
+         [(0x10b34d, 0x10b375), (0x11e60, 0x11e88)]),
+        ("scripts", 0x10bc2a, [0x10bc39], 0x10bca5, 3, 2, [(0x10b6b3, 0x10b6d4)]),
+    ]:
+        size = int(code[push][1], 16)
+        vt = int(code[store][1].split(",")[1], 16) - BASE
+        slots = [addr - BASE for addr in struct.unpack_from(f"<{count}I", data, vt - 0x1a00)]
+        delete = method(slots[slot])
+        sized = [pc for pc, dest in delete["calls"].items() if dest == hex(SIZED_DELETE)]
+        if (len(sized) != 1 or code[int(sized[0], 16)-6] != ("push", hex(size))
+                or any(hex(pc) not in calls["0xd6b50"] or code[pc-15] != ("push", hex(size))
+                       for pc in allocations)):
+            raise ValueError(f"review {name} allocation and delete")
+        owners = {}
+        for invoke, free in releases:
+            pair = pairs[hex(invoke)]
+            operand = "DWORD PTR [eax]" if slot == 0 else f"DWORD PTR [eax+{slot*4:#x}]"
+            if pair["free"] != hex(free) or pair["operand"] != operand:
+                raise ValueError(f"review {name} release at {invoke:#x}")
+            owners[hex(invoke)] = dict(free=pair["free"], hook=pair["hook"])
+        classes[name] = dict(size=size, allocations=list(map(hex, allocations)), vtable=hex(vt),
+                             slots=list(map(hex, slots)), destructor=delete["entry"],
+                             sized_delete=sized[0], releases=owners)
+
+    stage, ecl = source("stage.rs"), source("stage/replay/ecl.rs")
+    for text, name, value in [
+        (stage, "ENEMY_LEN", classes["enemy"]["size"]), (stage, "ENEMY_IDS", 0x1d1a44),
+        (stage, "ENEMY_NODE", 0x152c), (ecl, "HEAD", 0x121c), (ecl, "OWNER", 0x1018),
+        (ecl, "CONTEXT", int(code[0x168302][1], 16)), (ecl, "NODE", int(code[0x16832f][1], 16)),
+    ]:
+        if not re.search(rf"const {name}: usize = {value:#x};", text):
+            raise ValueError(f"review snapshot layout {name}")
+    for pc, operand in [(0x10d4b2, "ebx,[edi+0x152c]"), (0x168360, "edx,[edi+0x121c]"),
+                        (0x10b307, "esi,DWORD PTR [ebx+0x4b50]"),
+                        (0x11e40, "ecx,DWORD PTR [esi+0x4b50]"),
+                        (0x16836d, "DWORD PTR [esi+0x1018],edi"),
+                        (0x10d59b, "eax,DWORD PTR [eax+0x4b48]"),
+                        (0x10d5a1, "DWORD PTR [edi+0x1218],eax")]:
+        if code[pc][1] != operand:
+            raise ValueError(f"review enemy layout at {pc:#x}")
+    if any(handlers[op]["calls"].get("0x16894e") != "0x1682d0" for op in (15, 16)):
+        raise ValueError("review parallel ECL creation")
+
+    callers = defaultdict(list)
+    stores = {}
+    for pc, (op, arg) in code.items():
+        if op == "call":
+            callers[direct(arg)].append(pc)
+        if op == "mov" and re.search(r"ds:0x5d1a4[48a]$", arg.partition(",")[0]):
+            stores[hex(pc)] = arg
+    # F2F0 releases the nodes. F220 initializes the embedded head on reuse.
+    resets = {}
+    for site in callers[0xf2f0]:
+        init = next((pc for pc in callers[0xf220] if 0 < pc - site <= 11), None)
+        if init is None and site not in (0x11cf2, 0x10ab6b):
+            raise ValueError(f"review parallel ECL reset at {site:#x}")
+        resets[hex(site)] = hex(init) if init else None
+    return dict(classes=classes, factory_calls=list(map(hex, callers[0x10d410])),
+                bulk_clear_calls=list(map(hex, callers[0x11df0])), id_stores=stores,
+                parallel_allocations={hex(pc): calls["0xd6b50"][hex(pc)]
+                                      for pc in (0x168311, 0x16833b)},
+                child_frees={hex(pc): calls["0x633ed"][hex(pc)]
+                             for pc in (0x10ab40, 0xf327, 0xf357, 0x16b571, 0x16b5e7)},
+                reset_to_init=resets)
+
+
 def laser_lifetimes(data, code, method, calls, tables, handlers):
     """Follow the factory selectors, virtual initialization and separate owner frees."""
     source_text = source("stage/replay/attacks.rs")
@@ -494,16 +565,20 @@ def native(exe, ecl):
     lasers = laser_lifetimes(data, code, method, calls, tables, handlers)
     laser_roots = {int(slot, 16) for row in lasers["classes"] for slot in row["slots"]}
     roots.extend(method(entry) for entry in sorted(laser_roots | {0x133d0, 0xf9ac0}))
+    pairs = separate_frees(code, following, calls)
+    enemies = enemy_lifetimes(data, code, method, calls, handlers, pairs)
+    enemy_roots = {int(slot, 16) for row in enemies["classes"].values() for slot in row["slots"]}
+    roots.extend(method(entry) for entry in sorted(enemy_roots | {0x10afb0, 0x10b440, 0x10b4c0}))
     graph = reachable([*roots, *handlers.values()], method)
     graph.update((record["entry"], method(int(record["entry"], 16))) for record in roots)
     used = {site for record in graph.values() for site in record["switches"]}
     used.update(site for record in handlers.values() for site in record["switches"])
-    pairs = separate_frees(code, following, calls)
     for site, release in lasers["releases"].items():
         if pairs[site]["free"] != release["free"]:
             raise ValueError(f"review laser free after {site}")
     return dict(sha256=SHA256, direct_calls=calls, rng_literals=rng, rng_stores=stores,
-                cards=cards, lasers=lasers, separate_frees=pairs, pools=projectile_pools(code, calls),
+                cards=cards, lasers=lasers, enemies=enemies, separate_frees=pairs,
+                pools=projectile_pools(code, calls),
                 switches={hex(pc): list(map(hex, targets)) for pc, targets in tables.items()
                           if hex(pc) in used},
                 rng_multiplier_sites=multipliers, roster=characters, tasks=tasks,

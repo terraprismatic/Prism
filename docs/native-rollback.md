@@ -45,12 +45,12 @@ attachment.
   to `methods["0xc380"]`, then use `direct_calls["0xd6b50"]` to
   check the allocator site. The local handler walk ends at the VM's
   shared continuation. The four nested selector tables are included.
-* `switches` maps 59 method and four nested opcode jump sites to arrays
+* `switches` maps 63 method and four nested opcode jump sites to arrays
   of destination RVAs in normalized index order. Byte selectors have
   already been applied. Duplicate destinations preserve case numbering.
   Each method lists the jump sites it reaches. This covers all cases,
   including cases outside the stock script corpus.
-* `methods` contains 1,497 task, roster, card, laser and direct callee entries. The
+* `methods` contains 1,524 task, roster, card, laser, enemy and direct callee entries. The
   graph follows direct calls to exhaustion, treating the indexed heap
   and RNG primitives, 27A0 and 62F2D as leaves. Deduplicate cycles when
   traversing it. The shorter `tasks` witness lists retain a five-edge
@@ -61,10 +61,12 @@ attachment.
 
 This is a static candidate list. The walker takes both sides of branches
 and follows direct jumps. It records indirect calls as operands. There
-are unresolved stops in 14 method entries. The only stop at a method
+are unresolved stops in 15 method entries. The only stop at a method
 entry is 62A4A, a jump through import slot 17B094 (GetCurrentThreadId).
 The other sites include two import jumps, seven virtual tail calls,
-three copy routine branches and an indirect jump through EBX.
+three copy routine branches, an indirect jump through EBX and FED1C.
+Enemy slot +4 at 1058B0 adjusts ECX by 1230 and jumps to FECC0.
+Its FED1C dispatch is decoded separately in `handlers`.
 The walker stops after calls to 627E2, which ends in INT3 at 62816.
 This avoids decoding the jump table at 13920C as instructions. There
 is no proof of branch feasibility, thread ordering or runtime frequency.
@@ -602,6 +604,72 @@ against the pointer passed to free. The scan cannot establish pointer
 identity, class, timing or whether a zero argument is a delete flag.
 It misses register calls, other argument sequences and longer paths.
 The 96 other releases include potential teardown and unrelated objects.
+
+### Enemy ownership across a bulk clear
+
+`enemies.classes` checks allocation sizes against the deleting destructors.
+All three take a flag. With zero, the caller separately frees the object.
+The last column lists caller frees and their configured lab hooks.
+
+| Owner | Size | Allocation calls | Vtable → deleting destructor | Caller frees |
+| --- | --- | --- | --- | --- |
+| Side +8 manager | 4C88 | 10B502, 1189E2 | 1A8548 slot 0 → 11BC0 | 10B47A enemy_manager_free |
+| Enemy | 68E4 | 10D453 | 1A852C slot 0 → 11D40 | 10B375 enemy_free, 11E88 unhooked |
+| Manager +4B48 scripts | 1220 | 10BC39 | 1A84F0 slot 2 → 11000 | 10B6D4 unhooked |
+
+The factory at 10D410 has 27 direct call sites in the listing. These
+include FECAE below the opcode 300 family and 1049DC in opcode 1012.
+The factory embeds a node at +152C, sets side and root at +68DC/+68E0,
+links it at manager +4B50 (10D5CC–10D5EB) and increments +4B78.
+This matches the list walked by `stage.rs::capture_enemies`.
+
+Priority 35 reads that head at 10B307 and invokes slot zero at 10B34D.
+Bulk clear 11DF0 reads the same head at 11E40 and invokes slot zero at
+11E60. Both reach 10A9C0 through 11D40, including mesh cleanup at
++67FC (C910 then 10AB40, enemy_child_free) and parallel script cleanup
+at 10AB6B. Only the priority 35 path retires the outer enemy via Prism.
+
+All five direct calls to 11DF0 are indexed. Manager teardown calls it
+at 10B58D, and 117433/11743E clear both sides directly. The other two
+are in the priority 19 branches described under dynamic lasers below.
+In execution order the calls are pool clear 115A68, enemy clear 115A7F,
+laser free 115B4F, or 115EB3, 115ECA, 115F9E respectively. The next
+runtime check is whether either branch actually frees an enemy or laser
+still referenced by a retained frame. Static reachability alone cannot
+establish that overlap or attribute a Yuuma crash to these paths.
+
+#### Shared generation counter
+
+10D538 reads 1D1A48 and copies it to enemy +6858 and 1D1A44. The factory
+increments the low half, skipping zero, then puts manager +4C80 in the
+high half of the **next** value at 10D593. Keep checking the current
+enemy's side and root separately. Manager construction at 10D10 also
+advances the counter (10FA4–10FDD), so counting enemy births alone
+cannot reconstruct it. Prism snapshots both words as `enemy_ids`.
+`id_stores` lists 12 absolute MOV stores including partial writes and a
+third group in 10AFB0 for which the listing shows no direct caller.
+
+#### Parallel contexts and shared scripts
+
+Opcodes 15 and 16 reach 1682D0 via 16894E. It allocates a 1208 context
+and a 10-byte (hex) node at 168311 and 16833B. Context +1018 points
+back to the enemy. The node points to the context and joins the list
+at enemy +121C. These offsets and sizes agree with `stage/replay/ecl.rs`.
+Normal completion releases context and node at 16B571/16B5E7. Reset
+F2F0 releases them at F327/F357. All four have lab hooks. F2F0 leaves
+the head link at +1220 for its caller. Of nine direct calls, seven
+have a nearby F220 initialization clearing that link at F2CF. The
+remaining two are destructor paths (11CF2 and 10AB6B). See
+`reset_to_init` for the pairs, matched within eleven bytes.
+
+Enemy +1218 aliases manager +4B48 (10D59B–10D5A1). The loader 10B7A0
+uses names at 2375A8, file pointers at 2385B0 and count 22F4EC.
+16BCB0 grows an eight-byte-per-entry directory at script object +20C,
+allocating at 16BD1B, copying old entries at 16BD98 and releasing the
+old array at 16BDA1. Teardown frees the final array at 11C74 and the
+manager cleanup frees file buffers at 10B672. A saved enemy pointer
+depends on these allocations surviving. Verify their lifetime across
+round changes before treating the directory as immutable.
 
 ### Fixed projectile pools
 
