@@ -13,6 +13,9 @@ def summarize(lines, audit, frames):
     origins = defaultdict(set)
     births = defaultdict(set)
     releases = defaultdict(set)
+    decisions = Counter()
+    deferred = set()
+    handoffs = {}
     samples = Counter()
     last_capture = None
     for line in lines:
@@ -39,6 +42,24 @@ def summarize(lines, audit, frames):
             if site not in audit["sites"]["retire"] or not row["id"] & HEAP:
                 raise ValueError(f"invalid heap retirement {row}")
             releases[row["id"]].add((row["frame"], site, row["callback"]))
+            if "decision" in row:
+                key = row["id"], row["serial"]
+                decision = row["decision"]
+                if decision not in ("deferred", "immediate", "unobserved"):
+                    raise ValueError(f"invalid free decision {row}")
+                if decision == "deferred" and row["serial"] is not None:
+                    if key in handoffs:
+                        raise ValueError(f"retirement after physical release {row}")
+                    deferred.add(key)
+                decisions[key, decision] += 1
+        elif event == "damage_release":
+            key = row["id"], row["serial"]
+            if key[1] is None:
+                # Speculative storage may have no live registry entry.
+                continue
+            if key not in deferred or key in handoffs:
+                raise ValueError(f"unmatched or duplicate release {row}")
+            handoffs[key] = row["frame"]
         elif event == "damage_population" and row.get("records") and row["frame"] in frames:
             records = row["records"]
             if (len(records) != row["active"] or len({r[0] for r in records}) != len(records)
@@ -68,6 +89,12 @@ def summarize(lines, audit, frames):
     for key in sorted(births.keys() | releases.keys()):
         print(f"heap {key:#x} caller {source(key)} born {sorted(births[key])} "
               f"retire {sorted(releases[key])}")
+    # Corrections can replay a retirement, cancel it or reuse the damage
+    # ID with a different registry serial. Frame numbers can go backwards.
+    for (key, decision), count in decisions.items():
+        damage_id, serial = key
+        print(f"  {damage_id:#x} serial {serial} {decision} x{count} "
+              f"handoff {handoffs.get(key, '-')}")
 
 
 if __name__ == "__main__":

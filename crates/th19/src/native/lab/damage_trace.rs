@@ -1,6 +1,8 @@
 //! Opt-in local replay attribution for priority 27 damage records.
 use super::*;
 use crate::observe::word;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 const CREATE: usize = 0x11eac0;
 const RETIRE: usize = 0x120320;
@@ -78,16 +80,64 @@ unsafe extern "fastcall" fn birth<const SITE: usize>(manager: usize, pc: usize) 
     slot
 }
 
+#[derive(Clone, Copy)]
+struct Pending {
+    slot: usize,
+    id: u32,
+    serial: Option<u64>,
+    decision: &'static str,
+}
+
+thread_local! {
+    static CURRENT: Cell<Option<Pending>> = const { Cell::new(None) };
+    static HELD: RefCell<HashMap<usize, Pending>> = RefCell::default();
+}
+
+// 120320 clears +90 before calling prism_free. Match only that record,
+// without trying to recover its ID from the cleared or released bytes.
+pub(in crate::native) fn decision(slot: usize, live: &Allocations, deferred: bool) {
+    let Some(mut item) = CURRENT.get().filter(|p| p.slot == slot) else {
+        return;
+    };
+    item.serial = live.born(slot);
+    item.decision = if deferred { "deferred" } else { "immediate" };
+    CURRENT.set(Some(item));
+    HELD.with_borrow_mut(|held| {
+        if deferred {
+            held.insert(slot, item);
+        } else {
+            held.remove(&slot);
+        }
+    });
+}
+
+pub(in crate::native) fn releasing(slot: usize) {
+    if let Some(item) = HELD.with_borrow_mut(|held| held.remove(&slot)) {
+        report(json!({"event":"damage_release","frame":frame(lab_base()),
+            "id":item.id,"serial":item.serial}));
+    }
+}
+
 unsafe extern "thiscall" fn retire<const SITE: usize>(slot: usize) {
     let base = lab_base();
-    if let Some(id) = word(&LocalMemory, slot + 0x90).filter(|v| v & 0x1000000 != 0) {
-        report(
-            json!({"event":"damage_retire","frame":frame(base),"site":SITE,
-            "id":id,"callback":word(&LocalMemory,slot+0xb8)}),
-        );
-    }
     // SAFETY: 120320 takes the record in ECX and may free it before returning.
     let original: unsafe extern "thiscall" fn(usize) =
         unsafe { std::mem::transmute(base + RETIRE) };
-    unsafe { original(slot) }
+    let Some(id) = word(&LocalMemory, slot + 0x90).filter(|v| v & 0x1000000 != 0) else {
+        return unsafe { original(slot) };
+    };
+    let callback = word(&LocalMemory, slot + 0xb8);
+    let previous = CURRENT.replace(Some(Pending {
+        slot,
+        id,
+        serial: None,
+        decision: "unobserved",
+    }));
+    unsafe { original(slot) };
+    if let Some(item) = CURRENT.replace(previous) {
+        report(
+            json!({"event":"damage_retire","frame":frame(base),"site":SITE,
+            "id":id,"callback":callback,"decision":item.decision,"serial":item.serial}),
+        );
+    }
 }

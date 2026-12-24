@@ -544,7 +544,13 @@ pub unsafe extern "C" fn prism_free(address: *mut c_void) {
             #[cfg(feature = "offline-lab")]
             if lab::MODE.get().is_some_and(|mode| mode.holds_enemies()) {
                 match crate::stage::replay::retire::defer(address.addr(), &registry) {
-                    Ok(true) => return,
+                    Ok(true) => {
+                        #[cfg(feature = "trial-replay")]
+                        if tracing_damage() {
+                            lab::damage_trace::decision(address.addr(), &registry, true);
+                        }
+                        return;
+                    }
                     Ok(false) => {
                         // Only single-pass network corrections construct
                         // fresh objects without replaying their old slots.
@@ -561,6 +567,10 @@ pub unsafe extern "C" fn prism_free(address: *mut c_void) {
                         std::process::exit(1);
                     }
                 }
+            }
+            #[cfg(feature = "trial-replay")]
+            if tracing_damage() {
+                lab::damage_trace::decision(address.addr(), &registry, false);
             }
             registry.remove(address.cast());
         }
@@ -590,6 +600,12 @@ pub(crate) unsafe fn release_retired(addresses: Vec<crate::stage::replay::retire
         std::process::abort()
     };
     for address in addresses {
+        #[cfg(feature = "trial-replay")]
+        if tracing_damage()
+            && let Release::Object(ptr) = &address
+        {
+            lab::damage_trace::releasing(*ptr);
+        }
         // SAFETY: The registry exposed this allocation's provenance on
         // registration. Its original free was deferred exactly once.
         unsafe {
