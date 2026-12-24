@@ -513,6 +513,12 @@ def reachable(roots, method):
     return graph
 
 
+def shot_attempts(rows, clocks):
+    """Count schedule matches before gate occupancy and retirement checks."""
+    return [sum(pair[r["clock"] - 1] % r["period"] == r["phase"] for r in rows)
+            for pair in clocks]
+
+
 def shot_patterns(directory, data, code, characters):
     """Resolve stock SHT rows and count schedule matches before any live checks."""
     for pc, op, arg in [
@@ -527,6 +533,11 @@ def shot_patterns(directory, data, code, characters):
         (0x14cccd, "mov", "DWORD PTR [eax+ecx*4+0x12894],0x0"),
         (0x14d93c, "mov", "DWORD PTR [eax+ecx*4+0x12894],0x0"),
         (0x14f17f, "je", "0x54f1f6"),
+        (0x14e82a, "call", "DWORD PTR [eax+0x1c]"),
+        (0x14df5b, "mov", "eax,DWORD PTR [esi+ecx*8+0x34]"),
+        (0x14e094, "cmp", "al,0x2"), (0x14e096, "je", "0x54e27b"),
+        (0x14e09c, "cmp", "al,0x8"), (0x14e09e, "je", "0x54e27b"),
+        (0x14e0d9, "cmp", "DWORD PTR [edi+0x1c],0xf"), (0x14e0dd, "jl", "0x54e27b"),
     ]:
         if code[pc] != (op, arg):
             raise ValueError(f"review shot dispatch at {pc:#x}")
@@ -574,15 +585,91 @@ def shot_patterns(directory, data, code, characters):
                     if (ptr == 0) != (slot == 0) or (ptr and ptr - BASE not in code):
                         raise ValueError(f"invalid {role} target in {path} at {pos:#x}")
                     table["slots"][slot] = hex(ptr - BASE) if ptr else None
-                rows.append(dict(offset=hex(pos), kind=kind, gate=gate, slots=slots,
+                timeout, = struct.unpack_from("<i", raw, pos + 0x34)
+                rows.append(dict(offset=hex(pos), kind=kind, gate=gate, slots=slots, timeout=timeout,
                                  clock=2 if alternate else 1, period=alternate or period,
                                  phase=shift if alternate else phase))
             # Hypothetical uninterrupted firing from zero. Ignore deaths and gate occupancy.
-            counts = [sum((tick if r["clock"] == 2 else tick % 15) % r["period"] == r["phase"]
-                          for r in rows) for tick in range(120)]
-            groups.append(dict(rows=rows, attempts_120=sum(counts), peak_attempts=max(counts)))
+            counts = shot_attempts(rows, ((tick % 15, tick) for tick in range(120)))
+            groups.append(dict(rows=rows, sha256=hashlib.sha256(raw[start:end]).hexdigest(),
+                               attempts_120=sum(counts), peak_attempts=max(counts)))
         files[name] = dict(file=path.name, sha256=hashlib.sha256(raw).hexdigest(), groups=groups)
     return dict(files=files, callbacks=tables)
+
+
+def shot_sources(shots, code, method, charges, cards):
+    """Separate stock shot definitions from direct native firing paths."""
+    files = shots["files"]
+    card_groups = {}
+    for row in cards["classes"]:
+        entry = int(row["slots"][7], 16)
+        for site, target in method(entry)["calls"].items():
+            if target != "0xde910":
+                continue
+            pushes = [code[pc][1] for pc in range(entry, int(site, 16))
+                      if pc in code and code[pc][0] == "push"]
+            if len(pushes) < 4 or pushes[-3:] != [
+                    "DWORD PTR [ebp+0xc]", "DWORD PTR [ebp+0x8]", "DWORD PTR [ecx+0x60]"]:
+                raise ValueError(f"review card shot arguments at {site}")
+            group = int(pushes[-4], 16)
+            if not 20 <= group < 38 or group in card_groups:
+                raise ValueError(f"review card group argument at {site}")
+            groups = [f["groups"][group] for f in files.values()]
+            if len({g["sha256"] for g in groups}) != 1:
+                raise ValueError(f"review shared shot group {group}")
+            rng = defaultdict(set)
+            for shot in groups[0]["rows"]:
+                for role, slot in shot["slots"].items():
+                    callback = shots["callbacks"][role]["slots"][slot]
+                    if callback:
+                        draws = [pc for pc, dest in method(int(callback, 16))["calls"].items()
+                                 if dest == "0x2540"]
+                        if draws:
+                            rng[role].update(draws)
+            card_groups[group] = dict(card=row["id"], entry=hex(entry), site=site,
+                                      direct_rng_calls={role: sorted(pcs) for role, pcs in rng.items()})
+    if set(card_groups) != set(range(20, 38)):
+        raise ValueError("review card shot coverage")
+
+    controllers = {}
+    for name, entries in charges["controllers"].items():
+        update = method(int(entries["update"], 16))
+        sites = [pc for pc, target in update["calls"].items() if target == "0x14f990"]
+        roots = [method(int(entries[key], 16)) for key in ("lower", "level2", "update")]
+        graph = reachable(roots, method)
+        controllers[name] = dict(scheduler_calls=sites, reaches_shot_allocator="0x14f150" in graph,
+                                 reaches_damage_allocator="0x11eac0" in graph)
+    for target, sites in [
+        (0x14f990, {"0x14e7f5"} | {pc for r in controllers.values() for pc in r["scheduler_calls"]}),
+        (0xde910, {r["site"] for r in card_groups.values()}),
+    ]:
+        actual = {hex(pc) for pc, (op, arg) in code.items() if op == "call" and direct(arg) == target}
+        if actual != sites:
+            raise ValueError(f"review unclassified shot callers of {target:#x}")
+
+    # For these handlers both release slots write the same field, read by
+    # separate timer-limited branches. Each sample assumes unit timer steps.
+    for name, field, stores, limits, pushes, mirror in [
+        ("Seiran", 0xd8, (0x18d05, 0x1bf18), (0x14154f, 0x14158f), (0x141554, 0x141596), False),
+        ("Aunn", 0xd4, (0x1a995, 0x1aa07), (0x13ed7f, 0x13edbf), (0x13ed84, 0x13edc4), False),
+        ("Suika", 0xd8, (0x26add, 0x26b7b), (0x26da0, 0x26e24), (0x26da5, 0x26e2b), True),
+    ]:
+        for i, role in enumerate(("lower", "level2")):
+            group = 10 + i
+            op, arg = code[limits[i]]
+            pc = pushes[i]
+            if (code[stores[i]] != ("mov", f"DWORD PTR [ecx+{field:#x}],{group:#x}")
+                    or op != "cmp" or not arg.startswith("eax,0x")
+                    or code[pc] != ("push", f"DWORD PTR [edi+{field:#x}]")
+                    or code[pc + 6] != ("push", "eax" if mirror else "0x0")
+                    or code[pc + (7 if mirror else 8)] != ("push", "eax")):
+                raise ValueError(f"review {name} {role} firing window")
+            ticks = int(arg.split(",")[1], 16)
+            rows = files[name]["groups"][group]["rows"]
+            counts = shot_attempts(rows, ((t, t if mirror else 0) for t in range(ticks)))
+            controllers[name][role] = dict(group=group, ticks=ticks, attempts=sum(counts),
+                                            peak_attempts=max(counts))
+    return dict(card_groups=card_groups, controllers=controllers)
 
 
 def damage_records(data, code, following, method, calls):
@@ -888,6 +975,7 @@ def native(exe, ecl, sht=None):
     extra = {}
     if sht is not None:
         shots = shot_patterns(sht, data, code, characters)
+        shots["sources"] = shot_sources(shots, code, method, charges, cards)
         extra["shot_patterns"] = shots
         entries = {int(entry, 16) for table in shots["callbacks"].values()
                    for entry in table["slots"].values() if entry}

@@ -1049,6 +1049,69 @@ file. Counts describe code sites, not draws per frame.
   current shot position and processes angle on the next successful
   damage lookup. These draws directly affect simulation.
 
+### Which shot groups actually run
+
+`shot_patterns.sources` separates direct callers from definitions.
+The file alone overstates which callbacks a character can use. Of
+29 direct calls to 14F990, one is the ordinary player path at 14E7F5.
+The other 28 belong to 17 priority 29 controller updates. All groups
+12 through 19 are empty in stock data.
+
+**Yuuma and Yachie are the two exceptions.** Starting at each character's
+lower release, level two release and update, the direct call graph
+reaches damage allocator 11EAC0 but never shot allocator 14F150. Yuuma's
+groups 10 and 11 match Seiran's byte for byte, including the RNG-using
+initializers. Seiran selects them with writes at 18D05 and 1BF18.
+Yuuma uses the same controller offset +D8 for interpolation, writing
+64.0 at 252DB or 260.0 at 25460. Her update calls 2C30 at 25776.
+The trace gives no reason to attribute those groups' random draws to
+Yuuma C2. Indirect calls remain outside the direct graph.
+
+**Controller clocks.** These three controllers pass +8C as the first
+clock. Seiran and Aunn pass zero as the second. Suika passes +8C for
+both. Each release sets the group field and the update checks its
+timer before calling 14F990. The table counts matches for one uninterrupted
+window from zero with unit timer steps, before any retirement or gates.
+Each cell gives ticks, total attempts and peak attempts in one tick.
+
+| Controller | Group field | Lower, group 10 | Level two, group 11 | Calls |
+| --- | --- | --- | --- | --- |
+| Seiran | +D8 | 30 / 18 / 3 | 200 / 34 / 2 | 14156C, 1415AE |
+| Aunn | +D4 | 30 / 60 / 2 | 90 / 180 / 2 | 13ED9C, 13EDDC |
+| Suika | +D8 | 80 / 280 / 5 | 180 / 810 / 7 | 26DBC, 26E42 |
+
+Suika's 810 attempts make her a useful stress case alongside Reimu.
+Her nine group 11 rows are type zero. The bounds check at 14E0D9
+starts at age 15. Types 2 and 8 bypass it at 14E096 and 14E09E.
+All 60 Aunn charge rows are type 8. At age 50 their +34 timeout
+causes 14DF6D to signal the animation and reset shot age to -999.
+The shot can remain linked until its animation disappears. Orin's
+four type 8 rows instead use timeout 999 and update callback 14ADC0,
+which checks age 130 at 14AFA9. Counting only visible projectiles
+can miss slots awaiting cleanup.
+
+**Shared cards.** The card loop at 14E82A calls vtable +1C. All 18
+direct callers of DE910 are accounted for by these slots. Groups 20
+through 37 contain 34 rows in total, identical across all 19 files
+when compared group by group. Six card IDs select callbacks with
+direct 2540 calls. IDs and groups here are decimal.
+
+| Card ID | Group | Direct RNG calls in shot callbacks |
+| --- | --- | --- |
+| 13, 14 | 22, 23 | Stream A at 14B7AF sets horizontal position +54 |
+| 5 | 24 | Stream B at 14BF86 on hit |
+| 15 | 28 | Stream A at 14B27F on creation, 14B0F0 and 14B165 on periodic updates |
+| 29 | 33 | Stream A at 14ACB8 affects angle +70 |
+| 33 | 35 | Stream A at 14AA08 affects angle +70 |
+
+Card 15 is a useful determinism probe. 14B0DD..14B0E5 tests shot
++1C modulo 30. On remainder zero it refreshes +B8 and +BC with two
+draws. The callback adds +B8 to angle +70 and conditionally adds
++BC to speed +6C. A difference in age can change when both draws
+occur. Compare shot ID +10, packed group and row +D8, age, these
+two increments and stream A at entry to 14B0C0. A matched spawn
+count alone cannot predict this stream's position.
+
 ## How far recursive ECL analysis gets
 
 The stock corpus contains 530 routines, 18,369 instructions and 169
