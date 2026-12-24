@@ -225,7 +225,73 @@ def roster(data, method):
     return result
 
 
-def dispatch(data, code, following, literals, ecl):
+def card_lifetimes(data, code, following, tables, method, calls):
+    """Compare each native factory arm with the snapshot layout, by ID."""
+    rows = array(source("stage/replay/world.rs"), "const CARDS:")
+    captured = [(int(v, 16), int(n, 16)) for v, n in
+                re.findall(r"\((0x\w+), (0x\w+)\)", rows)]
+    cases = tables[0xdebe6]
+    if len(captured) != 39 or len(cases) != 40:
+        raise ValueError("review ability card IDs")
+    cards = []
+    for number, entry in enumerate(cases):
+        # IDs 5 and 6 delegate to separate constructor helpers.
+        pc = entry
+        if code[pc] == ("push", "ecx"):
+            op, arg = code[following[pc]]
+            if op != "call" or direct(arg) is None:
+                raise ValueError(f"review card helper {number}")
+            pc = direct(arg)
+        size = allocation = vt = None
+        for _ in range(40):
+            op, arg = code[pc]
+            if op == "push" and arg in ("0x60", "0x64"):
+                size = int(arg, 16)
+            if op == "call" and direct(arg) == 0xd6b50:
+                allocation = pc
+            store = re.fullmatch(r"DWORD PTR \[e(?:si|dx)\],(0x5a\w+)", arg)
+            if op == "mov" and store:
+                vt = int(store[1], 16) - BASE
+                break
+            if op.startswith(("j", "ret")):
+                break
+            pc = following[pc]
+        if not (size and allocation and vt):
+            raise ValueError(f"review card constructor {number}")
+        if number < len(captured) and captured[number] != (vt, size):
+            raise ValueError(f"card {number} differs from snapshot layout")
+        slots = struct.unpack_from("<23I", data, vt - 0x1a00)
+        forwarded = {}
+        for index, addr in enumerate(slots):
+            target = addr - BASE
+            if target in (0x8410, 0x8540):
+                offset = 0x30 if target == 0x8410 else 0x54
+                if (code[target] != ("mov", "eax,DWORD PTR [ecx]") or
+                        code[target + 2] != ("jmp", f"DWORD PTR [eax+{offset:#x}]")):
+                    raise ValueError(f"review card forwarding at {target:#x}")
+                forwarded[hex(index * 4)] = hex(slots[offset // 4] - BASE)
+        destructor = method(slots[-1] - BASE)
+        deletes = [site for site, dest in destructor["calls"].items() if dest == "0x6338c"]
+        if (len(deletes) != 1 or destructor["unresolved"] or
+                code[int(deletes[0], 16) - 3] != ("push", hex(size))):
+            raise ValueError(f"review card destructor {number}")
+        cards.append(dict(id=number, entry=hex(entry), allocation=hex(allocation),
+                          size=size, vtable=hex(vt), captured_layout=number < len(captured),
+                          slots=[hex(slot - BASE) for slot in slots], forwarded=forwarded,
+                          sized_delete=deletes[0]))
+    releases = {}
+    for entry, invoke, free in [(0xddde0, 0xdde93, 0xddebc), (0xde0e0, 0xde275, 0xde296),
+                                (0xde2f0, 0xde312, 0xde33b)]:
+        sites = method(entry)["calls"]
+        if (code[invoke - 2] != ("push", "0x0") or sites[hex(invoke)] != "DWORD PTR [eax+0x58]"
+                or sites[hex(free)] != "0x633ed"):
+            raise ValueError(f"review card release at {entry:#x}")
+        releases[hex(entry)] = dict(destructor_call=hex(invoke), free=hex(free),
+                                    hook=calls["0x633ed"][hex(free)])
+    return dict(classes=cards, releases=releases)
+
+
+def dispatch(data, code, following, literals, ecl, tables):
     """Decode the two compressed switches. Stop at the VM's common continuations."""
     sites = defaultdict(dict)
     for name, routine in ecl["routines"].items():
@@ -238,6 +304,8 @@ def dispatch(data, code, following, literals, ecl):
                              (0x101de0, 0x105868, 8), (0x101e45, 0x105888, 8)]:
         entries = struct.unpack_from(f"<{count}I", data, table - 0xc00)
         switches[pc] = [addr - BASE for addr in entries]
+        if tables.setdefault(pc, switches[pc]) != switches[pc]:
+            raise ValueError(f"conflicting switch at {pc:#x}")
     for opcode in sorted(sites):
         if 0 <= opcode <= 97:
             first, selectors, table = 0, 0x16b0d8, 0x16afbc
@@ -320,14 +388,20 @@ def native(exe, ecl):
             if len(releases) != 1 or record["unresolved"]:
                 raise ValueError(f"review {name} {kind} control flow")
             record["release_hook"] = calls["0x633ed"][releases[0]]
-    handlers = dispatch(data, code, following, literals, ecl)
+    handlers = dispatch(data, code, following, literals, ecl, tables)
     tasks = task_paths(method)
     roots = [method(int(task["root"], 16)) for task in tasks.values()]
     roots.extend(record for slots in characters.values() for record in slots.values())
+    cards = card_lifetimes(data, code, following, tables, method, calls)
+    card_roots = {int(slot, 16) for row in cards["classes"] for slot in row["slots"]}
+    card_roots.update(int(entry, 16) for entry in cards["releases"])
+    roots.extend(method(entry) for entry in sorted(card_roots))
     graph = reachable([*roots, *handlers.values()], method)
     graph.update((record["entry"], method(int(record["entry"], 16))) for record in roots)
     used = {site for record in graph.values() for site in record["switches"]}
+    used.update(site for record in handlers.values() for site in record["switches"])
     return dict(sha256=SHA256, direct_calls=calls, rng_literals=rng, rng_stores=stores,
+                cards=cards,
                 switches={hex(pc): list(map(hex, targets)) for pc, targets in tables.items()
                           if hex(pc) in used},
                 rng_multiplier_sites=multipliers, roster=characters, tasks=tasks,

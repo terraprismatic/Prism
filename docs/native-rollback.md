@@ -45,12 +45,12 @@ attachment.
   to `methods["0xc380"]`, then use `direct_calls["0xd6b50"]` to
   check the allocator site. The local handler walk ends at the VM's
   shared continuation. The four nested selector tables are included.
-* `switches` maps each of 51 reachable bounded jump tables to an array
+* `switches` maps 51 method and four nested opcode jump sites to arrays
   of destination RVAs in normalized index order. Byte selectors have
   already been applied. Duplicate destinations preserve case numbering.
   Each method lists the jump sites it reaches. This covers all cases,
   including cases outside the stock script corpus.
-* `methods` contains 1,264 task, roster and direct callee entries. The
+* `methods` contains 1,355 task, roster, card and direct callee entries. The
   graph follows direct calls to exhaustion, treating the indexed heap
   and RNG primitives, 27A0 and 62F2D as leaves. Deduplicate cycles when
   traversing it. The shorter `tasks` witness lists retain a five-edge
@@ -61,9 +61,9 @@ attachment.
 
 This is a static candidate list. The walker takes both sides of branches
 and follows direct jumps. It records indirect calls as operands. There
-are unresolved stops in 12 method entries. The only stop at a method
+are unresolved stops in 14 method entries. The only stop at a method
 entry is 62A4A, a jump through import slot 17B094 (GetCurrentThreadId).
-The other sites include two import jumps, five virtual tail calls,
+The other sites include two import jumps, seven virtual tail calls,
 three copy routine branches and an indirect jump through EBX.
 The walker stops after calls to 627E2, which ends in INT3 at 62816.
 This avoids decoding the jump table at 13920C as instructions. There
@@ -88,6 +88,59 @@ allocation). A separate path through CC9DA, CCD47 and CBD3E reaches
 68FC (buffer release). Priority 42 has the corresponding paths through
 CCAA4 and CCE5A or CCE87. These are possible paths for both managers.
 Pairing an allocation with a release requires the runtime object address.
+
+### Ability card ownership and release
+
+The factory DEBA0 bounds the manager count at 256 and dispatches through
+DEBE6 to 40 cases. `cards.classes` indexes these by decimal ID. Cases 5
+and 6 use helpers 9760 and 97E0. The other 38 allocate inline. The audit
+checks all 40 D6B50 allocation sizes against the size passed to 6338C in
+the corresponding deleting destructor. There are 22 objects of size
+0x60 and 18 of size 0x64. The 39 selectable IDs match every class and
+size in [CARDS](../crates/th19/src/stage/replay/world.rs).
+
+ID 39 (0x27) uses class 1A739C and size 0x60. DE265 singles it out for
+removal. DF7F2 skips its category count and DDEDD skips its per-ID
+count during rebuild. This is outside Prism's selection range. Its
+presence on the captured list would violate the single selectable card
+assumption in capture_cards. There is no evidence here that it occurs
+in a supported match.
+
+DF798 stores the ID at +4. DF7A0 stores the side at +58 and DF7BE the
+side root at +5C. DF7ED writes a clamped value back to global 22BA94
+and DF7F6 copies it to +50. DF80D links the node at +C into the manager
+list at +1C. The manager head at +20 and the card bytes are separate
+snapshot obligations. The global's ownership across resets remains open.
+
+The 23 virtual slots per class yield 88 distinct entries. `forwarded`
+maps source byte offsets to targets for the same receiver through 8410
+(slot +30) and 8540 (slot +54). These cover 25 slot entries. Keep the
+two jumps unresolved in the general graph because the target depends
+on the class.
+
+| Manager operation | Entry | Call to slot +58 | Direct free via 633ED |
+| --- | --- | --- | --- |
+| Remove cards with bit 0 clear at +54 | DDDE0 | DDE93 | DDEBC |
+| Remove ID 39 | DE0E0 | DE275 | DE296 |
+| Clear list before optional rebuild | DE2F0 | DE312 | DE33B |
+
+Each call passes zero to the destructor. The manager performs the free
+separately. None of those three free sites appears in the indexed hooks.
+The sized delete branch therefore gives an incomplete picture of which
+addresses Prism can observe retiring.
+
+Priority 19 reaches DE2F0 via 116407 and 11680A. On this path owner
++160 is zero and +164 is at least 240 (116717–11672E). Priority 41
+reaches it via 112AF8 and 118F3B or 118F4A after the comparison with 6
+at 118F12. These callers pass (1, null) or (0, null). Both skip DE511
+because of DE494–DE4A0. The graph's path through DE511 to the factory
+is infeasible for these calls. E2C08 supplies a non-null list instead.
+
+To test exposure, correlate the three direct frees with frame, manager,
+card ID, allocation generation and oldest retained snapshot. Check
+whether a captured address survives in Prism's registry after a free
+before changing retirement behavior. Static reachability alone cannot
+establish that any card is released during a rollback window.
 
 ### RNG paths that bypass 2540
 
