@@ -16,6 +16,7 @@ BASE = 0x400000
 TARGETS = {0x18c0, 0x1960, 0x2540, 0x633bd, 0x633ed, 0x7a4d0, 0x7a4db, 0xd6b50, 0xd7440}
 # These helpers forward ECX to 2540. Keep walking through them for task paths.
 RNG_HELPERS = {0x2630, 0x42b0, 0x4b70, 0x4bd0, 0x4c40, 0x4c90}
+SIZED_DELETE = 0x6338c
 
 
 def source(name):
@@ -44,6 +45,9 @@ def hooks():
     for group in ("releases", "network_releases"):
         for site, name in re.findall(r'\((0x\w+), "(\w+)"\)', array(lab, "let " + group)):
             add(site, 0x633ed, name)
+    deletes = lab.split("let target = 0x6338c;", 1)[0].rsplit("for (rva, name) in [", 1)[1]
+    for site, name in re.findall(r'\((0x\w+), "(\w+)"\)', deletes):
+        add(site, SIZED_DELETE, name)
     for site in re.findall(r"0x\w+", array(lab, "let effects")):
         add(site, 0x7a4d0, "effect_allocate")
     for kind, site, name in re.findall(r'(alloc|free)\((0x\w+), "(\w+)"\)', array(lab, "let buffers")):
@@ -63,8 +67,8 @@ def disassemble(exe):
             addr, op, arg = match.groups()
             code[int(addr, 16) - BASE] = op, arg
     # Embedded tables end one byte into objdump's next linear instruction.
-    # Six direct call targets regain alignment after a three-byte prologue.
-    for entry in (0xc19c0, 0xd4dc0, 0xd6760, 0x10f1d0, 0x14e490, 0x14f020):
+    # Seven direct call targets regain alignment after a three-byte prologue.
+    for entry in (0xc19c0, 0xc5fa0, 0xd4dc0, 0xd6760, 0x10f1d0, 0x14e490, 0x14f020):
         offset = entry - 0xc00
         prefix = data[offset:offset + 3]
         if entry in code:
@@ -291,6 +295,97 @@ def card_lifetimes(data, code, following, tables, method, calls):
     return dict(classes=cards, releases=releases)
 
 
+def separate_frees(code, following, calls):
+    """Find short paths from indirect calls with a zero argument to free."""
+    result = {}
+    for pc, (op, arg) in code.items():
+        if op != "call" or "[" not in arg or code.get(pc - 2) != ("push", "0x0"):
+            continue
+        at = following[pc]
+        path = []
+        while at in following and len(path) < 16:
+            inst, operand = code[at]
+            path.append(hex(at))
+            if inst == "call":
+                target = direct(operand)
+                if target in (0x633ed, 0x7a4db, SIZED_DELETE):
+                    result[hex(pc)] = dict(operand=arg, free=hex(at), path=path,
+                                           hook=calls[hex(target)][hex(at)])
+                    break
+                if target != 0x6230c:  # Enter the allocator lock.
+                    break
+            if inst == "jmp":
+                at = direct(operand)
+            elif inst.startswith("ret") or inst in ("int3", "ud2"):
+                break
+            else:
+                # Stay on the normal fallthrough path for conditional checks.
+                at = following[at]
+    return result
+
+
+def projectile_pools(code, calls):
+    """Check fixed arrays against the tracked manager boundaries."""
+    managers = array(source("stage.rs"), "const MANAGERS:")
+    pools = {}
+    for priority, count_pc, stride_pc, base_pc, destroy, size_pc, release in (
+            (37, 0xdc98, 0xdc9d, 0xdca2, 0xdcaa, 0xdcbb, 0xdcc1),
+            (38, 0x14666, 0x1466b, 0x14670, 0x14674, 0x14685, 0x1468b)):
+        count, stride, size = (int(code[pc][1], 16) for pc in (count_pc, stride_pc, size_pc))
+        offset = int(re.fullmatch(r"eax,\[esi\+(0x\w+)\]", code[base_pc][1])[1], 16)
+        captured = int(re.search(rf", {priority}, 0x\w+, (0x\w+),", managers)[1], 16)
+        if (code[destroy] != ("call", "0x463474") or size != captured
+                or offset + count * stride > size):
+            raise ValueError(f"review projectile manager {priority}")
+        pools[priority] = dict(size=size, count=count, stride=stride, offset=offset,
+                               array_destructor=hex(destroy), sized_delete=hex(release),
+                               hook=calls[hex(SIZED_DELETE)][hex(release)])
+    return pools
+
+
+def laser_lifetimes(data, code, method, calls, tables, handlers):
+    """Follow the factory selectors, virtual initialization and separate owner frees."""
+    source_text = source("stage/replay/attacks.rs")
+    curve = re.search(r"const CURVE_CLASS: usize = (0x\w+)", source_text)[1]
+    layouts = {(int(vt, 16), int(size, 16)) for vt, size in re.findall(
+        r"\(Some\((0x\w+)\), (0x\w+)\) =>", source_text.replace("Some(CURVE_CLASS)", f"Some({curve})"))}
+    classes = []
+    # Opcode, call to manager, factory call, constructor size push and vptr store.
+    cases = [(702, 0x1033ed, 0x130e29, 0x160ed, 0x16120),
+             (703, 0x1036a0, 0x130e3b, 0x154ef, 0x15532),
+             (711, 0x103a81, 0x130e5f, 0x157cf, 0x15812),
+             (713, 0x103871, 0x130e4d, 0x1564f, 0x15692)]
+    for selector, (opcode, site, factory, push, store) in enumerate(cases):
+        arm = tables[0x130e21][selector]
+        target = method(0x130df0)["calls"][hex(factory)]
+        index = data[0x105560 - 0xc00 + opcode - 300]
+        entry = struct.unpack_from("<I", data, 0x10524c - 0xc00 + 4*index)[0] - BASE
+        if (not arm <= factory < arm + 12 or method(entry)["calls"].get(hex(site)) != "0x130df0"
+                or ("push", hex(selector)) not in [code.get(pc) for pc in range(site-6, site)]):
+            raise ValueError(f"review laser dispatch {opcode}")
+        size = int(code[push][1], 16)
+        vt = int(code[store][1].split(",")[1], 16) - BASE
+        slots = [addr - BASE for addr in struct.unpack_from("<35I", data, vt - 0x1a00)]
+        delete = method(slots[34])
+        sized = [pc for pc, dest in delete["calls"].items() if dest == hex(SIZED_DELETE)]
+        if len(sized) != 1 or "0x16260" not in delete["calls"].values():
+            raise ValueError(f"review laser destructor {opcode}")
+        free_pc = int(sized[0], 16)
+        if ("push", hex(size)) not in [code.get(i) for i in range(free_pc - 10, free_pc)]:
+            raise ValueError(f"review laser destructor {opcode}")
+        classes.append(dict(selector=selector, opcode=opcode, stock=opcode in handlers,
+                            site=hex(site), factory=target, size=size, vtable=hex(vt),
+                            captured_layout=(vt, size) in layouts, slots=list(map(hex, slots)),
+                            sized_delete=sized[0]))
+    releases = {}
+    for invoke, free in [(0x13473, 0x13497), (0xf9d07, 0xf9d33), (0x115b23, 0x115b4f),
+                         (0x115f72, 0x115f9e), (0x13083a, 0x1308c4), (0x1308a0, 0x1308c4)]:
+        if code[invoke-2] != ("push", "0x0") or code[invoke] != ("call", "DWORD PTR [eax+0x88]"):
+            raise ValueError(f"review laser release at {invoke:#x}")
+        releases[hex(invoke)] = dict(free=hex(free), hook=calls["0x633ed"][hex(free)])
+    return dict(classes=classes, releases=releases)
+
+
 def dispatch(data, code, following, literals, ecl, tables):
     """Decode the two compressed switches. Stop at the VM's common continuations."""
     sites = defaultdict(dict)
@@ -345,7 +440,7 @@ def reachable(roots, method):
 def native(exe, ecl):
     data, code = disassemble(exe)
     sites = hooks()
-    destinations = TARGETS | RNG_HELPERS
+    destinations = TARGETS | RNG_HELPERS | {SIZED_DELETE}
     calls = {hex(target): {} for target in sorted(destinations)}
     rng = defaultdict(list)
     stores = defaultdict(list)
@@ -396,12 +491,19 @@ def native(exe, ecl):
     card_roots = {int(slot, 16) for row in cards["classes"] for slot in row["slots"]}
     card_roots.update(int(entry, 16) for entry in cards["releases"])
     roots.extend(method(entry) for entry in sorted(card_roots))
+    lasers = laser_lifetimes(data, code, method, calls, tables, handlers)
+    laser_roots = {int(slot, 16) for row in lasers["classes"] for slot in row["slots"]}
+    roots.extend(method(entry) for entry in sorted(laser_roots | {0x133d0, 0xf9ac0}))
     graph = reachable([*roots, *handlers.values()], method)
     graph.update((record["entry"], method(int(record["entry"], 16))) for record in roots)
     used = {site for record in graph.values() for site in record["switches"]}
     used.update(site for record in handlers.values() for site in record["switches"])
+    pairs = separate_frees(code, following, calls)
+    for site, release in lasers["releases"].items():
+        if pairs[site]["free"] != release["free"]:
+            raise ValueError(f"review laser free after {site}")
     return dict(sha256=SHA256, direct_calls=calls, rng_literals=rng, rng_stores=stores,
-                cards=cards,
+                cards=cards, lasers=lasers, separate_frees=pairs, pools=projectile_pools(code, calls),
                 switches={hex(pc): list(map(hex, targets)) for pc, targets in tables.items()
                           if hex(pc) in used},
                 rng_multiplier_sites=multipliers, roster=characters, tasks=tasks,

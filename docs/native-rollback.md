@@ -45,12 +45,12 @@ attachment.
   to `methods["0xc380"]`, then use `direct_calls["0xd6b50"]` to
   check the allocator site. The local handler walk ends at the VM's
   shared continuation. The four nested selector tables are included.
-* `switches` maps 51 method and four nested opcode jump sites to arrays
+* `switches` maps 59 method and four nested opcode jump sites to arrays
   of destination RVAs in normalized index order. Byte selectors have
   already been applied. Duplicate destinations preserve case numbering.
   Each method lists the jump sites it reaches. This covers all cases,
   including cases outside the stock script corpus.
-* `methods` contains 1,355 task, roster, card and direct callee entries. The
+* `methods` contains 1,497 task, roster, card, laser and direct callee entries. The
   graph follows direct calls to exhaustion, treating the indexed heap
   and RNG primitives, 27A0 and 62F2D as leaves. Deduplicate cycles when
   traversing it. The shorter `tasks` witness lists retain a five-edge
@@ -73,8 +73,8 @@ parsed hook against the original E8 displacement as well as the listing.
 Its source readers expect the current Rust table syntax. Review them when
 changing those declarations.
 
-Starting objdump at C19C0, D4DC0, D6760, 10F1D0, 14E490 and 14F020
-recovers six prologues lost to linear decoding. All six rejoin the
+Starting objdump at C19C0, C5FA0, D4DC0, D6760, 10F1D0, 14E490 and 14F020
+recovers seven prologues lost to linear decoding. All seven rejoin the
 listing at entry +3. The audit checks the bytes before repairing them.
 This extends the paths from tasks 19, 41, 28 and setup. In particular,
 10F1D0 calls 2540 at 10F279 and 10F2C9, and 14E960 calls it at 14EBA5
@@ -577,6 +577,7 @@ sites. Individual runs enable subsets.
 | D6B50 | 229 | 0 | Object wrapper with internal hook D6BA2 |
 | D7440 | 34 | 0 | Array wrapper with internal hook D7464 |
 | 633BD | 19 | 1 | Object allocation |
+| 6338C | 256 | 12 | Sized delete forwarding to 633ED at 63392 |
 | 633ED | 169 | 36 | Release thunk jumping to 7A4DB |
 | 7A4D0 | 23 | 11 | Array allocation |
 | 7A4DB | 79 | 16 | Release |
@@ -588,6 +589,90 @@ would include thread support, runtime code and teardown. Conversely,
 [spawn recording](../crates/th19/src/stage/replay/spawns.rs) filters
 by size and allocation type. Seeing a birth at a hook does not establish
 that its bytes, links and retirement can be replayed.
+
+### Searching for separate destructor and free calls
+
+`separate_frees` records 118 candidate indirect calls leading to 117
+distinct release sites. Of those releases, 21 have a configured direct
+hook. The scan starts at a memory-indirect call immediately preceded by
+PUSH 0, follows up to 16 instructions including direct jumps, takes
+conditional fallthroughs and allows the lock call to 6230C. Each record
+includes the instruction path so the reviewer can check the receiver
+against the pointer passed to free. The scan cannot establish pointer
+identity, class, timing or whether a zero argument is a delete flag.
+It misses register calls, other argument sequences and longer paths.
+The 96 other releases include potential teardown and unrelated objects.
+
+### Fixed projectile pools
+
+`pools` checks both destructor array spans and sized deletes against
+[MANAGERS](../crates/th19/src/stage.rs). Counts are decimal.
+
+| Priority | Manager bytes | First slot | Count | Stride | Array teardown | Sized delete |
+| --- | --- | --- | ---: | --- | --- | --- |
+| 37 | 815728 | +60 | 2001 | 1088 | DCAA | DCC1 |
+| 38 | FF908 | +18 | 316 | CF0 | 14674 | 1468B |
+
+At F62E1–F62EF the reset clears 813708 bytes starting at +60, exactly
+2001 slots. F62FC passes index 2000 to D220, which scales it by 1088.
+F6313 sets that last slot's +1044 to 5. F634D–F636D caps the range at
+2000 despite D240 returning 2001. This agrees with the active slot
+bound in [world.rs](../crates/th19/src/stage/replay/world.rs). The
+manager snapshot includes the extra slot. The hook named `laser_delete`
+at 1468B covers the priority 38 manager. Individual priority 36 lasers
+have their own lifetime.
+
+### Dynamic lasers at priority 36
+
+130DF0 checks manager +38 against 512 and selects a factory at 130E21.
+130E7D calls slot +14. On a nonnegative result 130E86 calls 15DF0 to
+prepend the object's +8 node at manager +14. `lasers.classes` indexes
+the 35 slots per class and checks each +88 destructor's sized delete.
+
+| Selector | ECL | Call site | Factory | Class | Size | Init | Destructor | Captured |
+| ---: | ---: | --- | --- | --- | --- | --- | --- | --- |
+| 0 | 702 | 1033ED | 160C0 | 1A885C | 1F88 | 12FCA0 | 16030 | yes |
+| 1 | 703 | 1036A0 | 14B70 | 1A873C | 1978 | 12B8E0 | 158F0 | yes |
+| 2 | 711 | 103A81 | 14C50 | 1A87CC | 19B0 | 1286C0 | 149A0 | yes |
+| 3 | 713 | 103871 | 14BE0 | 1A86AC | 2320 | 123E50 | 15940 | no |
+
+All three stock layouts match [capture_lasers](../crates/th19/src/stage/replay/attacks.rs).
+The fourth handler exists in the executable but 713 is absent from the
+43 stock ECL files. The only other direct call to 130DF0, at 1255D8,
+passes 2 during a curve split. No other direct caller of 14BE0 was
+found. An indirect caller remains possible. A live 2320 object would
+fail the current size check. There is no stock reproduction for it.
+
+All four destructors call 16260. At 16286 it reads +868, releases
+through 162B4 and clears the pointer at 162C6. The curve allocates
+buffers at 1288F6 (+196C), 128914 (+1968) and 128F2B (collision
+storage). Its slot +24 can free the first two at 1284F6 and 12853A.
+The destructor has separate sites 14A2E and 14A72 and calls 14D30
+for linked segments (14D5A). These sites are present in the hook
+tables. A child release alone says nothing about the owner's lifetime.
+
+| Context | Slot +88 with flag zero | Owner free | Direct hook |
+| --- | --- | --- | --- |
+| Priority 36 update | 13083A or 1308A0 | 1308C4 | laser_free, network lab |
+| Manager cleanup 133D0 | 13473 | 13497 | none |
+| F9AC0 after slot +18 succeeds | F9D07 | F9D33 | none |
+| Priority 19 via 1168A7 | 115B23 | 115B4F | none |
+| Priority 19 via 11687E | 115F72 | 115F9E | none |
+
+The two priority 19 paths clear the bullet pool at 115A68 or 115EB3
+before walking lasers. When owner +14 is zero, 11687E enters 115D80.
+With global 1D1A38 zero, 115DE8 branches to immediate cleanup. Otherwise
+115E5A sets bit 1000 at owner +140 and the routine returns. When +14
+equals 30 decimal, 1168A7 enters 115A10, which requires that bit and
+clears it at 115A52. These routines also signal the loading animation
+at 1161FD and 115D03. A nonempty list is required to reach either free.
+
+The most useful live check is whether any retained snapshot still owns
+a laser at these four unhooked frees. Record the address, allocation
+generation, side, manager count and oldest retained frame. Separate
+round transitions from active play and check F9AC0's callers FA38B and
+FB39A for mode applicability. Static analysis alone cannot attribute
+a crash or a stale registry entry to these paths.
 
 ### Priority 41 has a concrete child to classify
 
