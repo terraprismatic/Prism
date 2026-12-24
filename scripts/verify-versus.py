@@ -39,8 +39,33 @@ def match_id(path, role):
     return key
 
 
+def trace_round(seat, seed, samples):
+    """Report distances consistent with uninterrupted draws, without requiring them."""
+    steps = {}
+    state = seed["seed"][2]
+    for count in range(1025):
+        steps.setdefault(state, count)
+        state = state * 48271 % 2147483647
+
+    changes = []
+    previous = None
+    for row in samples:
+        pair = row["global"][2:]
+        if pair != previous:
+            distance = steps.get(pair[0], "?") if pair[0] == pair[1] else "?"
+            changes.append(f"{row['tick']}/{row['phase']} +{distance}")
+            previous = pair
+    local, mirror = samples[-1]["local"]
+    total = steps.get(local)
+    copied = total - 256 if local == mirror and total is not None and total >= 256 else "?"
+    print(f"P{seat+1} round {seed['round']} RNG B   {', '.join(changes)}"
+          f"   inferred copy +{copied} assuming 256 local draws")
+
+
 def rounds(path, seat, pacing=False, *, allow_interrupted=False):
     start = reset = last = None
+    seed = None
+    samples = []
     selection = []
     with open_log(path, ("host", "guest")[seat]) as handle:
         for line in handle:
@@ -49,6 +74,14 @@ def rounds(path, seat, pacing=False, *, allow_interrupted=False):
             row = json.loads(line)
             last = row
             event = row["event"]
+            if pacing and event == "round_seed":
+                seed = row
+                samples = []
+            elif pacing and event == "round_trace" and seed is not None:
+                samples.append(row)
+                if row["frame"] == 90:
+                    trace_round(seat, seed, samples)
+                    seed = None
             if event == "network_error":
                 print(f"P{seat+1} stopped at native frame {row['frame']}   {row['reason']}")
             if event == "selection":

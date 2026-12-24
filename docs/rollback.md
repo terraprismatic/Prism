@@ -193,6 +193,13 @@ If only the second RNG pair differs on the initial comparison, check the
 wave table digest. Local trial replays log `round_trace` during rematches.
 Group these events by handoff and dispatcher update, since multiple
 updates can run while the native frame stays at zero.
+Run `scripts/verify-versus.py` with `--pacing` to see the second RNG
+at each change through frame 90. For a combined local archive, pass
+the same zip as both host and guest. Offsets count forward from the
+handoff seed assuming uninterrupted draws. The inferred copy subtracts
+256 wave-order draws from the final local offset. A question mark
+means the pair disagrees or the model found no match within 1024 steps.
+This diagnostic leaves the normal state comparison unchanged.
 
 ## Laser and scope collisions
 

@@ -146,6 +146,16 @@ The guest had already cleared the bit going into that update. Different
 loading durations can therefore coexist with agreement when both peers
 pass the same draw boundary.
 
+Repeat `404ab7021c351b77` matched all 16,898 finalized states between
+peers. In both rematches both sides reached +20 on update four and
+frame one on update five. This run tested a plausible four-update
+timer. Sprite callback 7 (BD733 dispatch through 196450 to DB170)
+tests the timer at +0x408 modulo four and can choose one of three
+calls to 2540. Temporary counters on the initializer DB038 and update
+sites DB1E0, DB250 and DB29A counted zero draws on 1C6638 from each
+handoff through frame 90 on both peers. This excludes those sites for
+the observed batches in this repeat. The counters were removed.
+
 [round_trace](../crates/th19/src/native/lab/round_trace.rs) samples
 dispatcher boundaries in local trial replays. Tick zero ends the reset
 update. Use after-update ticks for the table, since the first trace
