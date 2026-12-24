@@ -508,6 +508,77 @@ def reachable(roots, method):
     return graph
 
 
+def script_directories(data, code, ecl, characters, method):
+    """Reconstruct fresh versus managers, indexed by the opposing character pick."""
+    for pc, operand in [
+        (0x11886c, "eax,0x62b194"), (0x118aac, "DWORD PTR [ebp-0x30],0xc8"),
+        (0x1189b5, "eax,0x5"), (0x1189bf, "eax,DWORD PTR [eax+0x5c5c24]"),
+        (0x118a0c, "0x50bbd0"), (0x10bce9, "DWORD PTR [eax]"),
+        (0x10b91d, "0x56bcb0"), (0x16bdfb, "0x56be06"),
+        (0x36a77, "ecx,DWORD PTR [ecx+esi*8]"), (0x36adb, "DWORD PTR [eax+0x4],esi"),
+        (0x16b16c, "ebx,DWORD PTR [eax+ecx*8+0x4]"),
+    ]:
+        if code[pc][1] != operand:
+            raise ValueError(f"review script directory at {pc:#x}")
+    by_file = defaultdict(list)
+    for key in ecl["routines"]:
+        file, name = key.split(":", 1)
+        by_file[file].append(name)
+    attacks = {}
+    for slot, entry, push, call in [(0x14, 0x10d8a0, 0x10d91f, 0x10d926),
+                                    (0x18, 0x10d800, 0x10d87f, 0x10d886),
+                                    (0x1c, 0x10d740, 0x10d7e0, 0x10d7e7)]:
+        for name, row in characters.items():
+            vt = int(row["factory"]["vtable"], 16)
+            target, = struct.unpack_from("<I", data, vt + slot - 0x1a00)
+            if target != BASE + entry:
+                raise ValueError(f"review {name} controller slot {slot:#x}")
+        if code[push][0] != "push" or method(entry)["calls"].get(hex(call)) != "0x10d410":
+            raise ValueError(f"review enemy spawn at {entry:#x}")
+        pos = int(code[push][1], 16) - BASE - 0x1a00
+        routine = data[pos:data.index(b"\0", pos)].decode("ascii")
+        attacks[hex(slot)] = dict(entry=hex(entry), factory_call=hex(call), routine=routine)
+
+    directories = {}
+    for pick, character in enumerate(characters):
+        ptr, = struct.unpack_from("<I", data, 0x1c5c24 - 0x2800 + pick * 32)
+        offset = ptr - BASE - 0x1a00
+        root = data[offset:data.index(b"\0", offset)].decode("ascii")
+        if root != f"pl{pick:02}.ecl":
+            raise ValueError(f"review character {pick} script {root}")
+        pending = [root]
+        files = []
+        names = {}
+        while pending:
+            file = pending.pop()
+            if file in files:
+                continue
+            files.append(file)
+            pending.extend(reversed(ecl["imports"].get(file, [])))
+            # The first file is copied in directory order. Later files are
+            # inserted by name. Require unique names before using a sorted map.
+            if file == root and by_file[file] != sorted(by_file[file]):
+                raise ValueError(f"unsorted initial directory in {root}")
+            for name in by_file[file]:
+                if name in names:
+                    raise ValueError(f"duplicate {name} in {root} load tree")
+                names[name] = f"{file}:{name}"
+        missing = [file for file in files if file not in ecl["files"]]
+        row = dict(character=character, root=root, files=files, missing=missing)
+        if not missing:
+            row["slots"] = [names[name] for name in sorted(names)]
+            row["attacks"] = {slot: row["slots"].index(names[attack["routine"]])
+                              for slot, attack in attacks.items()}
+            row["unresolved"] = [
+                [key, ref["index"]] for key in row["slots"]
+                for ref in ecl["routines"][key]["references"]
+                if ref["candidates"][0].split(":", 1)[1] not in names]
+        directories[pick] = row
+    return dict(side_pick_rvas=["0x22b194", "0x22b0cc"], directories=directories, attacks=attacks,
+                resolver_calls=[hex(pc) for pc, (op, arg) in code.items()
+                                if op == "call" and direct(arg) == 0x36a40])
+
+
 def native(exe, ecl):
     data, code = disassemble(exe)
     sites = hooks()
@@ -569,6 +640,8 @@ def native(exe, ecl):
     enemies = enemy_lifetimes(data, code, method, calls, handlers, pairs)
     enemy_roots = {int(slot, 16) for row in enemies["classes"].values() for slot in row["slots"]}
     roots.extend(method(entry) for entry in sorted(enemy_roots | {0x10afb0, 0x10b440, 0x10b4c0}))
+    loader = script_directories(data, code, ecl, characters, method)
+    roots.extend(method(int(row["entry"], 16)) for row in loader["attacks"].values())
     graph = reachable([*roots, *handlers.values()], method)
     graph.update((record["entry"], method(int(record["entry"], 16))) for record in roots)
     used = {site for record in graph.values() for site in record["switches"]}
@@ -578,6 +651,7 @@ def native(exe, ecl):
             raise ValueError(f"review laser free after {site}")
     return dict(sha256=SHA256, direct_calls=calls, rng_literals=rng, rng_stores=stores,
                 cards=cards, lasers=lasers, enemies=enemies, separate_frees=pairs,
+                script_loader=loader,
                 pools=projectile_pools(code, calls),
                 switches={hex(pc): list(map(hex, targets)) for pc, targets in tables.items()
                           if hex(pc) in used},
@@ -622,12 +696,17 @@ def scripts(directory):
     edges = defaultdict(set)
     for key, ops in subs.items():
         refs = []
+        instructions = {}
+        offset = 0
         for index, (time, opcode, raw, _) in enumerate(ops):
+            instructions[offset] = [index, time, opcode]
+            offset += 16 + len(raw)
             for name in parser["references"](raw, known):
                 targets = by_name[name]
                 refs.append(dict(index=index, time=time, opcode=opcode, candidates=targets))
                 edges[key].update(targets)
-        routines[key] = dict(opcodes=Counter(op for _, op, _, _ in ops), references=refs)
+        routines[key] = dict(opcodes=Counter(op for _, op, _, _ in ops), references=refs,
+                             instructions=instructions)
 
     scopes = {name: closure(imports, name) for name in files}
     candidate_counts = Counter()

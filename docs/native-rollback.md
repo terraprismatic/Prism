@@ -50,7 +50,7 @@ attachment.
   already been applied. Duplicate destinations preserve case numbering.
   Each method lists the jump sites it reaches. This covers all cases,
   including cases outside the stock script corpus.
-* `methods` contains 1,524 task, roster, card, laser, enemy and direct callee entries. The
+* `methods` contains 1,527 task, roster, card, laser, enemy and direct callee entries. The
   graph follows direct calls to exhaustion, treating the indexed heap
   and RNG primitives, 27A0 and 62F2D as leaves. Deduplicate cycles when
   traversing it. The shorter `tasks` witness lists retain a five-edge
@@ -830,10 +830,89 @@ in 19 files. Each recursive count includes the root and deduplicates cycles.
 | ExAttack2 | 5 | 5 | 13 |
 
 The five imported BossAttack candidates are BossStartInit, BossEscape,
-BossDead, EffChargePoint2 and Ecl_EtBreak2_ni from default.ecl. The next
-check is which files each manager explicitly loads beyond ECLI and how
-it resolves duplicate names. These counts establish neither execution
-frequency nor the entry point for C2.
+BossDead, EffChargePoint2 and Ecl_EtBreak2_ni from default.ecl. These
+counts establish neither execution frequency nor the entry point for C2.
+
+### Selecting a script directory for a saved enemy
+
+The fresh versus manager on a given playfield loads the **opponent's**
+character file. The loop at 118862 starts with side zero and reads pick
+22B194. Each iteration advances the side pointer by 3C and subtracts C8
+from the pick address (118AAC–118ACB). Thus side one reads 22B0CC.
+These are the same two +C character fields written by Prism's trial
+selection code, in reverse order. At 1189BF the game selects a filename
+from 1C5C24 with stride 20 hex. The 19 playable rows point to pl00.ecl
+through pl18.ecl. Index 19 reaches world01.std outside that sequence.
+Exclude it from the playable directory model.
+
+118A0C passes the side and filename to 10BBD0. It installs the manager at
+1D1A68 + side × 3C and invokes script slot zero at 10BCE9. The loader
+checks manager +B8/+BC for previously loaded filenames before checking
+the global cache. A global hit at 10B89A still goes to 10B91D to register
+the shared buffer in this manager's own directory. The fresh path
+therefore has separate directories even for a mirror match.
+
+**Reuse matters across rounds.** Both 117411 and 1189B8 test mask 11 hex
+at 22B0AC. When either masked bit is set, cleanup takes the two bulk
+clears at 117433/11743E and setup takes 118A1E using the existing manager.
+In that case the current pick alone cannot prove the loaded directory.
+Track the last fresh load. A runtime check should log the mask, manager,
+script +20C directory and enemy list length on both sides of this boundary.
+
+#### Name lookup and cursor decoding
+
+16BCB0 copies the first file's names and ECLH pointers in file order.
+Later files insert before the first greater or equal name (16BDFB),
+shifting entries by eight bytes. 36A40 binary searches the resulting
+array using case-sensitive byte comparisons and writes the matching
+midpoint to active context +4, or FFFFFFFF on failure. Equal names would
+depend on the search midpoint. All 19 stock roots are sorted and none
+of the 25-file directories contains duplicate routine names. The audit
+requires these properties and omits numeric slots for incomplete trees.
+
+`script_loader.directories` is keyed by **character pick**, in decimal.
+Each row gives load order, zero-based slots, attack indices and unresolved
+recognized references. The 19 directories have 217–227 entries each.
+MainBossSpell's instruction 4 resolves Boss to slot zero for pl08–pl18.
+For pl00–pl07 it has no target. No other recognized reference misses in
+these trees. A static miss says nothing about whether that instruction runs.
+
+16BEF0 and 16B14A follow context +1018 to the owner, +1218 to scripts,
+and +20C to the directory. They use the ECLH pointer at slot × 8 + 4,
+skip the 10 hex header and add context +8 as a byte offset. Either
+cursor word equal to FFFFFFFF yields a null address. For example, given
+the parsed JSON index in `report`, decode a live cursor as follows.
+
+```python
+directory = report["script_loader"]["directories"]["12"]  # Yuuma
+routine = directory["slots"][4]  # pl12.ecl:BossAttack
+index, time, opcode = report["ecl"]["routines"][routine]["instructions"]["0"]
+assert (index, time, opcode) == (0, 0, 40)
+```
+
+Use decimal strings for byte offsets. Slot 4 under Reimu instead means
+pl00.ecl:Boss00Boss1H_at2. Prism's parallel cursor check hashes both
+words in dispatch order. Interpreting a matching cursor as the same
+instruction also requires matching directory contents for that playfield.
+
+#### Native attack entry points
+
+All 19 controller vtables in the roster share these slots. The entry
+checks bit 80000 at [1D1A54]+140, and skips the spawn when set.
+The manager address is 1D1AA4 minus controller +CC times 3C. This sends
+the attack to the opposite playfield, where the attacker's script is
+loaded. The factory passes the name to 36A40 at 10D5A7.
+
+| Controller offset | Method | Call to 10D410 | Name | Yuuma routine index (decimal) |
+| --- | --- | --- | --- | ---: |
+| +14 | 10D8A0 | 10D926 | ExtraAttack | 40 |
+| +18 | 10D800 | 10D886 | BossAttack | 4 |
+| +1C | 10D740 | 10D7E7 | BossAttack | 4 |
+
+The +1C variant also writes its argument to target manager +40 at
+10D7C7. A trace that logs only BossAttack cannot distinguish the two
+boss paths. Keep these spawns separate from the character-specific
+controller +28 factory in the [roster table](ecl-dispatch.md).
 
 For future audits, add a row of evidence per new owner with the creating
 call, pointer field, update priority, nested allocations, release paths
