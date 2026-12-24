@@ -747,14 +747,32 @@ def damage_collection(code, following, method):
         return result
 
     for pc, op, arg in [
+        (0x109ad1, "push", "0x1"),
+        (0x109c4b, "push", "0x0"),
+        (0x11f450, "dec", "eax"),
+        (0x11f451, "mov", "DWORD PTR [edi+0x7c],eax"),
+        (0x11f484, "mov", "DWORD PTR [edi+0xa4],0x1"),
+        (0x11f4a2, "mov", "DWORD PTR [edi+0xac],0x0"),
         (0x12052e, "mov", "DWORD PTR [edi+ecx*4+0x6428],eax"),
         (0x12054d, "mov", "DWORD PTR [ebp-0x4c],eax"),
         (0x120554, "mov", "eax,DWORD PTR [eax+0x4]"),
         (0x120557, "mov", "DWORD PTR [edi+ecx*4+0x6428],eax"),
         (0x12055e, "mov", "esi,DWORD PTR [edx]"),
+        (0x120560, "mov", "eax,DWORD PTR [esi+0x80]"),
+        (0x120566, "cmp", "eax,DWORD PTR [esi+0x7c]"),
+        (0x120569, "je", "0x52079e"),
+        (0x120570, "idiv", "DWORD PTR [esi+0xa4]"),
+        (0x12057e, "cmp", "DWORD PTR [esi+0xac],edx"),
+        (0x12058a, "cmp", "DWORD PTR [esi+0x98],edx"),
+        (0x1206d6, "cmp", "DWORD PTR [ebx+0x1c],0x0"),
+        (0x1206e0, "jne", "0x520731"),
         (0x120717, "push", "esi"),
+        (0x120718, "call", "eax"),
         (0x12071f, "cmovns", "edi,eax"),
+        (0x120722, "mov", "eax,DWORD PTR [esi+0x98]"),
         (0x120728, "add", "DWORD PTR [esi+0x9c],eax"),
+        (0x12075c, "test", "BYTE PTR [esi+0x14],0x20"),
+        (0x120778, "or", "DWORD PTR [eax+0x63a0],0x2000000"),
         (0x120788, "cmp", "eax,0x98967f"),
         (0x12079e, "mov", "edx,DWORD PTR [ebp-0x4c]"),
         (0x11ffc4, "mov", "DWORD PTR [ebx+0x647c],ecx"),
@@ -764,6 +782,10 @@ def damage_collection(code, following, method):
         (0x11f446, "mov", "DWORD PTR [edi+0x80],eax"),
         (0x11f47a, "mov", "DWORD PTR [edi+0xa0],0x98967f"),
         (0x120334, "je", "0x52042f"),
+        (0x1203fb, "test", "DWORD PTR [esi],eax"),
+        (0x12041c, "push", "esi"),
+        (0x14fc4c, "mov", "DWORD PTR [esi+0xdc],0x0"),
+        (0x14fc5e, "ret", ""),
     ]:
         if code.get(pc) != (op, arg):
             raise ValueError(f"review damage collection at {pc:#x}")

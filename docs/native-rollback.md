@@ -1118,6 +1118,29 @@ unwatched allocation can fall through to native free, including a
 record born and retired between captures. A snapshot-only census
 can therefore miss the relevant lifetime.
 
+**Can a new shot hit before capture?** Priority 28 can create a shot
+after the timer pass at priority 27. In 11F320 the remaining timer
+at +80 starts one higher than +7C. The interval +A4 is one and the
+cooldown +AC is zero. This passes the equality, remainder and cooldown
+checks at 120560..84 on the birth update. Damage +98 must be nonzero.
+Target filters and collision at 1205AC still apply. Of the two priority
+35 calls to 120450, 109B04 pushes one at 109AD1, skipping dispatch
+and the counter write via 1206D6..E0. 109C7D pushes zero at 109C4B,
+allowing both. There is no general one-update grace period here.
+
+The synthetic test
+`damage_storage_requires_a_capture_before_retirement_is_deferred`
+exercises both sides of the checkpoint boundary. A fresh unobserved
+0xC8 allocation falls through `retire::defer`. Unlike a recognized
+transient laser or ECL pair, its allocation and free fail
+`spawns::transition` with `unaccounted allocator event`. That check
+happens after the native update, too late to protect a hit callback's
+caller. Reusing the address for a later allocation and capturing it as
+`manager_27_overflow` arms deferral. Collection then waits until the
+last snapshot referencing the address expires. This test models
+allocator bookkeeping without accessing freed memory. It does not
+establish a same-update hit in a stock match.
+
 For a replay probe, correlate 11EBBB, 120718 and 12041D by allocation
 generation, record address and full ID. Record actual release versus
 deferral, callback slot, list order and the first divergent access.
@@ -1311,6 +1334,16 @@ caller assignments for a sampled ID across predictions. A full ID can
 repeat on rewind or counter wrap. The reported birth and retirement
 frames are sets of observations, not allocation generations.
 
+The extended trace saves the ID and callback before 120320 clears +90.
+While the native routine runs, `prism_free` matches the exact pointer
+on the same thread and records the live registry serial. On return,
+`damage_retire` reports `immediate`, `deferred` or `unobserved`.
+`damage_release` marks the handoff to native free in `release_retired`.
+Check each peer separately. Serial numbers are local. A rewind can
+repeat the decision for the same generation or cancel a retirement.
+A missing handoff alone does not establish a leak. Speculative records
+without a registry serial cannot be paired by this reader.
+
 **World effects own gameplay damage.** At 109ED0 nonpositive enemy
 health can lead to 10C1F0. Subject to enemy flags at +63A0, 10C436
 calls 11D4E0. Its other direct caller is Tsukasa's update at 1EA17.
@@ -1321,6 +1354,10 @@ that ID to update radius +18. Cleanup checks the lookup at 11C863,
 retires surviving damage at 11C86E and frees the object at 11C891.
 Prism captures the object and the priority 27 record separately.
 Restoring only one can leave a stale ID or a wrong radius.
+The flag also has a direct gameplay use. At 12075C the collector checks
+bit 0x20 and on a successful target lookup at 12076F sets bit 0x02000000
+at enemy +63A0 (120778). This is distinct from the 0x20000000 test
+at 10C3D9 controlling the effect creation path.
 
 Suika's bomb vtable +8 points to 25C80. Its active branch creates one
 radial record at 25FDB and two at 26071 using the same +108 position
@@ -1344,14 +1381,47 @@ All subsequent events here are local continuation. That ID and
 records born at 10172..10175 reached default hit retirement 14FC47
 at 10185, 10187 and 10189. None retired via hit 3 or hit 9. These
 are heap **damage** records. The owning shots can still be inline.
-The next check is whether 12041D actually defers each release through
-the collector's reads and writes at 120722..28. The retirement probe
-cannot establish physical release or a divergent access.
+The first version of this probe recorded retirement only.
 
 The native probes also saw eight Enoko world damage IDs 0x1000B95
 through 0x1000B9C born at 10292 and retired at 10332 via 11FB94.
 These events followed the last population capture (host 10268, guest
 10263) during transition. Keep them separate from the snapshot maxima.
+
+### Release timing under rollback
+
+The extended trace (`6c34d7a7ff9df6e4`) found **no premature free for
+the eight Suika shot hits**. On each peer each of the ten Suika
+damage allocations had a distinct registry serial, a deferred free
+and one later handoff to native free. These retirements are all in
+the local continuation. The original recording ended at first spill.
+
+| Damage IDs (hex) | Retirement path | Native frame | Native free |
+| --- | --- | ---: | ---: |
+| 1014298 | Default hit 14FC47 | 10185 | 10193 |
+| 101429C..101429F | Default hit 14FC47 | 10187 | 10195 |
+| 10142A7..10142A9 | Default hit 14FC47 | 10189 | 10197 |
+| 1014296 | Timer 11FB94 | 10201 | 10209 |
+| 10142A0 | Timer 11FB94 | 10213 | 10221 |
+| 1000B95..1000B9C (Enoko) | Timer 11FB94 | 10332 | Immediate |
+
+The eight-frame delay follows from `MAX_REWIND = 8` in this run.
+The normal capture path retains nine states including the current
+one. The last state before a retirement at F drops at F + 8.
+`retire::collect` validates the generation and excludes every address
+still present in that history. The actual criterion is checkpoint
+membership. Dropping a confirmed prefix, replacing a speculative
+suffix or ending a round can shorten the delay. The last row occurred
+after confirmed knockout cleared history and called `discard_retired`.
+Those timer retirements did not return through the hit collector.
+
+Corrections in the 10171..10221 window occurred at 10172 on the host
+and 10174..10175 on the guest. These covered births. Neither peer
+rewound a hit retirement in this window. The trace establishes storage
+lifetime through the synchronous callback return. It does not validate
+the values written by the collector. The remaining cases to exercise
+are a correction crossing 10185..10189 and a heap hit before the first
+capture of its damage record.
 
 ### Shared cards
 

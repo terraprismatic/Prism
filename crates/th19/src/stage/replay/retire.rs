@@ -775,6 +775,51 @@ mod tests {
     }
 
     #[test]
+    fn damage_storage_requires_a_capture_before_retirement_is_deferred() {
+        let mut live = Allocations::default();
+        let mut slot = [0u8; 0xc8];
+        let ptr = slot.as_mut_ptr();
+        let empty = stage();
+        capture(None, &empty, &live).unwrap();
+        // Simulate a priority 28 birth and priority 35 hit before the
+        // next checkpoint. No native free or post-release read in this test.
+        let prior = live.sequence();
+        // SAFETY: The test buffer outlives both registry generations.
+        unsafe {
+            live.register(ptr, slot.len());
+            spawns::record(ptr, slot.len(), live.sequence(), false);
+        }
+        assert!(!defer(ptr.addr(), &live).unwrap());
+        spawns::releasing(ptr.addr(), &live);
+        live.remove(ptr);
+        assert!(matches!(
+            spawns::transition(&empty, &empty, prior, &live, Mode::Late),
+            Err("unaccounted allocator event")
+        ));
+
+        // The same address in a later generation survives one snapshot.
+        let mut linked = stage();
+        unsafe { live.register(ptr, slot.len()) };
+        let serial = live.sequence();
+        linked
+            .insert(None, ptr.addr(), Kind::Core("manager_27_overflow"), &slot)
+            .unwrap();
+        capture(Some(&empty), &linked, &live).unwrap();
+        assert!(defer(ptr.addr(), &live).unwrap());
+        capture(Some(&linked), &empty, &live).unwrap();
+        let mut history = VecDeque::from([linked, empty]);
+        assert!(collect(&mut live, Some(&history)).unwrap().is_empty());
+        assert_eq!(live.born(ptr.addr()), Some(serial));
+        history.pop_front();
+        assert_eq!(
+            collect(&mut live, Some(&history)).unwrap(),
+            vec![Release::Object(ptr.addr())]
+        );
+        assert_eq!(live.born(ptr.addr()), None);
+        assert!(collect(&mut live, None).unwrap().is_empty());
+    }
+
+    #[test]
     fn stage_objects_replay_only_at_their_recorded_sizes_and_release_once() {
         let mut live = Allocations::default();
         for (kind, len) in [
