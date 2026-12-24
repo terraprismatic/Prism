@@ -387,6 +387,8 @@ struct DamageCounts {
     overflow: usize,
     #[cfg(feature = "trial-replay")]
     shot_callbacks: usize,
+    #[cfg(feature = "trial-replay")]
+    records: Vec<[u32; 3]>,
 }
 
 // Priority 27 has 128 inline slots (+0x10..+0x6410). At 0x11ebac
@@ -433,6 +435,14 @@ fn capture_overflow(
         #[cfg(feature = "trial-replay")]
         if word(stage, addr + 0xb8) == Some(1) {
             counts.shot_callbacks += 1;
+        }
+        #[cfg(feature = "trial-replay")]
+        if crate::native::tracing_damage() {
+            counts.records.push([
+                word(stage, addr + 0x90).ok_or("missing damage ID")?,
+                word(stage, addr + 0xb8).ok_or("missing damage callback")?,
+                word(stage, addr + 0x14).ok_or("missing damage flags")?,
+            ]);
         }
         prev = link;
         link = word(stage, link + 4).ok_or("missing priority 27 link")? as usize;
@@ -619,11 +629,14 @@ fn read_stage(
         let _counts = capture_overflow(&mut stage, prior, live, task.owner)?;
         #[cfg(feature = "trial-replay")]
         if crate::native::network_lab() {
-            report(
-                json!({"event":"damage_population","update":stage.update,"frame":stage.frame(),
+            let mut population = json!({"event":"damage_population","update":stage.update,"frame":stage.frame(),
                 "side":word(&stage, task.owner + 0x647c),"active":_counts.active,
-                "overflow":_counts.overflow,"shot_callbacks":_counts.shot_callbacks}),
-            );
+                "overflow":_counts.overflow,"shot_callbacks":_counts.shot_callbacks});
+            // Keep detailed samples near capacity and throughout heap lifetimes.
+            if !_counts.records.is_empty() && (_counts.active >= 96 || _counts.overflow > 0) {
+                population["records"] = json!(_counts.records);
+            }
+            report(population);
         }
     }
     // Priority 30 owns a separate character-specific field. Bullet

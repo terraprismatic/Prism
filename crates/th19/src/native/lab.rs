@@ -18,6 +18,8 @@ const STANDALONE: [u8; 28] = [
     0x1c, 0xd7, 0x94, 0x09, 0xd5, 0x68, 0xf2, 0x3b, 0x7c, 0xbf, 0xd3, 0x59,
 ];
 pub(super) static MODE: OnceLock<crate::stage::replay::Mode> = OnceLock::new();
+#[cfg(feature = "trial-replay")]
+pub(super) mod damage_trace;
 mod playback;
 #[cfg(feature = "trial-replay")]
 pub(super) mod round_trace;
@@ -456,6 +458,8 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         sites.push((round_trace::CHILD, round_trace::child as *const ()));
         #[cfg(feature = "trial-replay")]
         round_trace::experiment::install(&mut sites);
+        #[cfg(feature = "trial-replay")]
+        damage_trace::install(&mut sites);
     }
     if roster::SETTINGS.get().is_some() {
         sites.push((TRIAL_CHARACTER, trial_character as *const ()));

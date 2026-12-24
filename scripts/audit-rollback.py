@@ -810,6 +810,28 @@ def damage_records(data, code, following, method, calls):
             if op == "call":
                 break
 
+    # The replay probe reads the caller's return PC via the constructor's
+    # EBP. Check the entire prologue through the allocator call boundary.
+    constructors = {}
+    prefix = bytes.fromhex("558bec51538b5d08568bf1f30f115dfc578b86106400008903")
+    for site, flags in [(0x11f339, 1), (0x11f4f9, 5), (0x11f6b9, 9),
+                        (0x11f879, 7), (0x120109, 3)]:
+        entry = site - len(prefix)
+        if data[entry - 0xc00:site - 0xc00] != prefix:
+            raise ValueError(f"review damage constructor frame at {entry:#x}")
+        if (code[site + 0x3d] != ("or", f"eax,{flags:#x}") or
+                code[site + 0x40] != ("mov", "DWORD PTR [edi+0x14],eax")):
+            raise ValueError(f"review damage flags at {site:#x}")
+        callers = [hex(pc) for pc, (op, arg) in code.items()
+                   if op == "call" and direct(arg) == entry]
+        constructors[hex(site)] = dict(entry=hex(entry), flags=flags, callers=callers)
+    constructors["0x2d9f5"] = dict(entry=None, flags=9, callers=[])
+    if set(constructors) != set(sites["allocate"]):
+        raise ValueError("review damage allocator coverage")
+    bomb_update, = struct.unpack_from("<I", data, 0x1a94ec - 0x1a00)
+    if bomb_update - BASE != 0x25c80:
+        raise ValueError("review Suika bomb update")
+
     radial = {}
     for site in sites["radial"]:
         row = radial[site] = {}
@@ -833,6 +855,11 @@ def damage_records(data, code, following, method, calls):
 
     for entry, edges in [
         (0x1200f0, {0x120109: 0x11eac0}),
+        (0x11cc70, {0x11cd74: 0x1200f0, 0x11cd85: 0x120240}),
+        (0x11d4e0, {0x11d800: 0x11cc70}),
+        (0x1e750, {0x1ea17: 0x11d4e0}),
+        (0x10c1f0, {0x10c436: 0x11d4e0}),
+        (0x25c80, {0x25fdb: 0x1200f0, 0x26071: 0x1200f0}),
         (0x11eac0, {0x11ebbb: 0xd6b50, 0x11ebc4: 0x14160}),
         (0x11fa20, {0x11fb94: 0x120320}),
         (0x109980, {0x109b04: 0x120450, 0x109c7d: 0x120450}),
@@ -848,6 +875,18 @@ def damage_records(data, code, following, method, calls):
                 raise ValueError(f"review damage path at {pc:#x}")
     for pc, op, arg in [
         (0x120083, "mov", "DWORD PTR [ebx+0x6410],eax"),
+        (0x2da10, "or", "eax,0x9"),
+        (0x2da28, "mov", "DWORD PTR [esi+0x14],eax"),
+        (0x11cd8e, "or", "DWORD PTR [eax+0x14],0x20"),
+        (0x25fc6, "push", "0x1"),
+        (0x25ffd, "lea", "esi,[edi+0x108]"),
+        (0x26003, "mov", "ebx,0x2"),
+        (0x2605f, "push", "0x1"),
+        (0x2606c, "push", "esi"),
+        (0x26097, "sub", "ebx,0x1"),
+        (0x2609a, "jne", "0x426010"),
+        (0x1201aa, "mov", "eax,DWORD PTR [ebp+0x14]"),
+        (0x1201ad, "mov", "DWORD PTR [edi+0x80],eax"),
         (0x14181, "mov", "DWORD PTR [edx],0x1000000"),
         (0x11eb64, "mov", "DWORD PTR [esi+0x90],eax"),
         (0x11ec15, "or", "eax,DWORD PTR [esi]"),
@@ -894,7 +933,8 @@ def damage_records(data, code, following, method, calls):
                  overflow_free=calls["0x633ed"]["0x14f114"])
     tag_stores = {hex(pc): arg for pc, (op, arg) in code.items()
                   if op == "mov" and arg.startswith("DWORD PTR [") and arg.endswith(",0x1000000")}
-    return dict(sites=sites, radial=radial, overflow_free=hook, shots=shots, tag_stores=tag_stores)
+    return dict(sites=sites, constructors=constructors, radial=radial,
+                overflow_free=hook, shots=shots, tag_stores=tag_stores)
 
 
 def charge_paths(data, code, characters, method, handlers, lasers, loader):

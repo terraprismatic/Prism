@@ -49,6 +49,11 @@ pub(crate) mod hud;
 #[cfg(feature = "offline-lab")]
 mod lab;
 
+#[cfg(feature = "trial-replay")]
+pub(crate) fn tracing_damage() -> bool {
+    lab::damage_trace::ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(feature = "offline-lab")]
 pub(crate) fn lab_base() -> usize {
     CALLS.get().expect("initialized lab").base
