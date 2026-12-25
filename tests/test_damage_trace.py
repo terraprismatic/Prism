@@ -55,6 +55,30 @@ class DamageTrace(unittest.TestCase):
     def test_identical_passes(self):
         self.assertEqual(self.check_window(), {(0x1010001, 17)})
 
+    def test_collision_result_and_order_must_repeat(self):
+        query = dict(event="damage_collision", frame=95, id=self.hit["id"], hit=True)
+        self.original.insert(0, query)
+        self.replay = [*self.original, query, self.hit]
+        self.check_window()
+        for repeat in ([dict(query, hit=False), self.hit], [self.hit, query]):
+            self.replay = [*self.original, *repeat]
+            with self.assertRaisesRegex(ValueError, "collisions"):
+                self.check_window()
+
+    def test_birth_miss_is_distinct_from_preview_and_later_hit(self):
+        miss = dict(frame=94, preview=0, target=7, hit=False, position=[1, 2],
+                    target_position=[4, 6], radius=1, extents=None, size=[2, 2])
+        rows = [(True, miss), (True, dict(miss, preview=1, hit=True)),
+                (False, dict(miss, frame=95, hit=True))]
+        text = trace["collision_summary"](self.hit["id"], rows)
+        self.assertIn("distinct birth tests 1 overlaps 0 preview tests 1", text)
+        self.assertIn("overlap frames [95] nearest center 5.00", text)
+        self.assertIn("no observed tests", trace["collision_summary"](self.hit["id"], []))
+        group = {(fresh, json.dumps(r, sort_keys=True)): r for fresh, r in rows}
+        tests, report = trace["birth_report"]({self.hit["id"]: group})
+        self.assertEqual(tests, {json.dumps(r, sort_keys=True) for fresh, r in rows if fresh})
+        self.assertIn("dispatch-enabled 1 overlaps 0 preview 1 overlaps 1", report)
+
     def test_repeat_must_follow_first_pass_and_keep_generation(self):
         for rows in ([self.hit, self.hit, *self.pop],
                      [*self.original, dict(self.hit, serial=18)],

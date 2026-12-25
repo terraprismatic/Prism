@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter, defaultdict
 import json
+import math
 from pathlib import Path
 import runpy
 
@@ -75,8 +76,9 @@ def check_rewind(marker, correction, original, replay):
             or populations != events(replay, "damage_population")):
         raise ValueError("damage populations changed across rewind")
     hits = events(original, "damage_retire")
-    if not hits or replay != original + hits:
-        raise ValueError("heap retirements did not repeat in order on both passes")
+    repeat = [r for r in original if r["event"] != "damage_population"]
+    if not hits or replay != original + repeat:
+        raise ValueError("heap collisions or retirements did not repeat in order on both passes")
     if any(r.get("decision") != "deferred" or r.get("serial") is None for r in hits):
         raise ValueError("expected deferred retirements with known generations")
     generations = {(r["id"], r["serial"]) for r in hits}
@@ -85,7 +87,37 @@ def check_rewind(marker, correction, original, replay):
     return generations
 
 
-def summarize(lines, audit, frames, rewind_index=None, pressure=False):
+def collision_summary(key, rows):
+    """Keep nondispatching queries separate and count repeated predictions only once."""
+    if not rows:
+        return f"collision {key:#x} no observed tests"
+    birth = [r for fresh, r in rows if fresh and not r["preview"]]
+    preview = [r for fresh, r in rows if fresh and r["preview"]]
+    hits = sorted({r["frame"] for _, r in rows if r["hit"] and not r["preview"]})
+    summary = (f"collision {key:#x} distinct birth tests {len(birth)} "
+               f"overlaps {sum(r['hit'] for r in birth)} preview tests {len(preview)} "
+               f"dispatch-enabled overlap frames {hits}")
+    if birth:
+        def distance(r):
+            return math.dist(r["position"], r["target_position"])
+        nearest = min(birth, key=distance)
+        summary += (f" nearest center {distance(nearest):.2f} target {nearest['target']} "
+                    f"shot {nearest['position']} size {nearest['size']} "
+                    f"enemy {nearest['target_position']} radius {nearest['radius']} "
+                    f"extents {nearest['extents']}")
+    return summary
+
+
+def birth_report(queries):
+    rows = {encoded: row for group in queries.values()
+            for (fresh, encoded), row in group.items() if fresh}
+    counts = Counter((r["preview"], r["hit"]) for r in rows.values())
+    parts = [f"{name} {counts[i, False] + counts[i, True]} overlaps {counts[i, True]}"
+             for i, name in enumerate(("dispatch-enabled", "preview"))]
+    return set(rows), "distinct birth tests " + " ".join(parts)
+
+
+def summarize(lines, audit, frames, rewind_index=None, pressure=False, collisions=False):
     origins = defaultdict(set)
     births = defaultdict(set)
     releases = defaultdict(set)
@@ -105,6 +137,7 @@ def summarize(lines, audit, frames, rewind_index=None, pressure=False):
     marker = None
     replay = []
     repeated = set()
+    queries = defaultdict(dict)
     for line in lines:
         row = json.loads(line)
         event = row["event"]
@@ -120,7 +153,7 @@ def summarize(lines, audit, frames, rewind_index=None, pressure=False):
                 if marker:
                     repeated = check_rewind(marker, row, window, replay)
                 window.clear()
-            elif event in ("damage_retire", "damage_population") or (
+            elif event in ("damage_retire", "damage_population", "damage_collision") or (
                     event == "damage_birth" and row["id"] & HEAP):
                 (replay if marker else window).append(row)
         if event == "damage_population":
@@ -159,6 +192,14 @@ def summarize(lines, audit, frames, rewind_index=None, pressure=False):
             pending[(row["id"] >> 16) & 15][row["id"]] = row["frame"], caller, "-"
             if row["id"] & HEAP:
                 births[row["id"]].add(row["frame"])
+        elif event == "damage_collision":
+            key = row["id"]
+            if not key & HEAP or row["preview"] not in (0, 1) or type(row["hit"]) is not bool:
+                raise ValueError(f"invalid collision {row}")
+            if collisions:
+                birth = pending[(key >> 16) & 15].get(key)
+                fresh = birth is not None and birth[0] == row["frame"]
+                queries[key][fresh, json.dumps(row, sort_keys=True)] = row
         elif event in ("damage_retire", "damage_inline_retire"):
             site = hex(row["site"])
             heap = bool(row["id"] & HEAP)
@@ -218,6 +259,16 @@ def summarize(lines, audit, frames, rewind_index=None, pressure=False):
         raise ValueError("no matching detailed samples in first round")
     if pressure and not saw_inline_retire:
         raise ValueError("pressure requires a trace with inline retirements")
+    birth_tests = set()
+    if collisions:
+        if not queries:
+            raise ValueError("missing heap collision probes")
+        birth_tests, report = birth_report(queries)
+        print(report)
+        for key in sorted(births.keys() | queries.keys()):
+            if source(key) == "0x14ef4b":
+                rows = [(fresh, r) for (fresh, _), r in queries[key].items()]
+                print(collision_summary(key, rows))
     if rewind_index is not None:
         if not repeated or not repeated.issubset(handoffs):
             raise ValueError("missing audited rewind or delayed handoff")
@@ -255,10 +306,10 @@ def summarize(lines, audit, frames, rewind_index=None, pressure=False):
         damage_id, serial = key
         print(f"  {damage_id:#x} serial {serial} {decision} x{count} "
               f"handoff {handoffs.get(key, '-')}")
-    if rewind_index is not None:
-        # Serial numbers depend on each peer's earlier predictions.
-        return [(r["frame"], r["id"], r["site"], r["callback"])
-                for r in window if r["event"] == "damage_retire"]
+    # Serial numbers depend on each peer's earlier predictions.
+    hits = [(r["frame"], r["id"], r["site"], r["callback"])
+            for r in window if r["event"] == "damage_retire"]
+    return hits, birth_tests
 
 
 if __name__ == "__main__":
@@ -270,12 +321,21 @@ if __name__ == "__main__":
                         help="verify an isolated audited rewind of existing heap retirements")
     parser.add_argument("--pressure", action="store_true",
                         help="reconstruct inline occupancy (requires inline retirement probes)")
+    parser.add_argument("--collisions", action="store_true",
+                        help="show heap shot geometry tests from PRISM_DAMAGE_COLLISION")
     args = parser.parse_args()
     audit = json.loads(args.index.read_text(encoding="utf8"))["damage_records"]
     hits = {}
+    tests = {}
     for role in ("host", "guest"):
         print(role)
         with open_log(args.archive, role) as lines:
-            hits[role] = summarize(lines, audit, set(args.frames), args.rewind_index, args.pressure)
+            hits[role], tests[role] = summarize(
+                lines, audit, set(args.frames), args.rewind_index, args.pressure, args.collisions)
+    if args.collisions:
+        # Different speculative branches can legitimately add tests on one peer.
+        print(f"birth tests shared {len(tests['host'] & tests['guest'])} "
+              f"host only {len(tests['host'] - tests['guest'])} "
+              f"guest only {len(tests['guest'] - tests['host'])}")
     if hits["host"] != hits["guest"]:
         raise ValueError("peers rewound different heap retirements")

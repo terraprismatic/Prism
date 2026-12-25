@@ -1514,8 +1514,46 @@ opened slots before seven shots. The first three used those slots and
 the last four spilled. A world effect then spilled too. Three older
 inline records retired later, leaving 125 inline plus seven heap at
 capture. This explains why an active count over 128 does not establish
-that the next shot must spill. For a follow-up trial, target the last
-four shots of the 10173 burst and check the enemy geometry above.
+that the next shot must spill.
+
+#### Suika heap shot collision checks
+
+Add `PRISM_DAMAGE_COLLISION=1` to the paired replay settings above.
+The probe at `1205AC` records the native result from `11E670` for heap
+records with callback 1. A zero AL at `1205B1` skips to `12079E` before
+the group checks and callback dispatch. Preview queries from `109B04`
+cannot dispatch even on overlap. Keep them separate from `109C7D`.
+
+```text
+python scripts/damage-trace.py HOST.zip INDEX.json 10172 10173 10175 10187 --pressure --collisions --rewind-index 13922
+```
+
+Match `95790cc813dad7f5` (adapter prefix `c283e62d0507f938`, same
+source) agreed on 17,035 finalized states and delayed input pairs over
+three rounds. These shots occurred during local continuation after the
+recorded inputs ended. Both peers saw the same 1,070 distinct first-round
+birth queries. Identical predictions count once. All 896 preview and
+174 dispatch-enabled queries missed on the birth update.
+
+| Native birth frame | Heap shot IDs (hex) | Dispatch-enabled birth tests | Closest centers | First dispatch-enabled overlap |
+| --- | --- | ---: | ---: | ---: |
+| 10172 | 1014298 | 23 | 56.40 | 10185 |
+| 10173 | 101429C–101429F | 88 | 75.59 | 10187 |
+| 10175 | 10142A7–10142A9 | 63 | 75.70 | 10189 |
+
+The nearest birth pair was a 16×16 shot and enemy 72321 with radius 12.
+Even allowing the full half-diagonal of the shot leaves about 33.09
+units of clearance. All four 10173 shots first overlapped enemy 72027
+with dispatch enabled at 10187. The forced rewind from 10190 to 10182
+repeated collision order, results and eight deferred retirements on each
+peer. It covers hits on existing records. A heap shot born and retired
+before its first capture remains unverified.
+
+For the next input variation, try moving P2 right earlier to align the
+10173 burst with enemy 72371, roughly 83 units right of shot 101429C
+and within five units vertically in this run. Recheck occupancy and
+target positions after moving. Require a dispatch-enabled overlap and
+retirement of the same heap ID before the next population sample.
 
 ### Shared cards
 
