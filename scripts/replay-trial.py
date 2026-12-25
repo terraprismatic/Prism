@@ -12,9 +12,11 @@ verify = runpy.run_path(str(Path(__file__).with_name("verify-versus.py")))
 
 
 def prepare(host, guest):
+    print("Reading source archives (stop messages below describe the recording)", flush=True)
     match = verify["match_id"](host, "host")
     if not match or match != verify["match_id"](guest, "guest"):
         raise ValueError("Choose host and guest archives from the same match")
+    print(f"Source match {match}", flush=True)
     sides = [list(verify["rounds"](p, i, allow_interrupted=True))
              for i, p in enumerate((host, guest))]
     if not sides[0] or len(sides[0]) != len(sides[1]):
@@ -65,7 +67,7 @@ def run(game, picks, tape, loading_test=None):
         subprocess.run(["cargo", "build", "--locked", "--release", "--target-dir", target,
                         *options], cwd=root, check=True)
     out = Path(tempfile.mkdtemp(dir=target, prefix="trial-replay-"))
-    print(f"Replay directory {out}", flush=True)
+    print(f"Local replay directory {out}", flush=True)
     exe = out / "prism-versus.exe"
     shutil.copyfile(target / "x86_64-pc-windows-msvc/release/prism-versus.exe", exe)
     shutil.copyfile(target / "i686-pc-windows-msvc/release/prism_th19.dll", out / "th19_prism.dll")

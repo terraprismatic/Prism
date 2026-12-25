@@ -52,6 +52,19 @@ fn check_clock(previous: u32, current: u32, logical: u32, recording: bool) -> Re
 
 static START: std::sync::OnceLock<[u32; 4]> = std::sync::OnceLock::new();
 
+#[cfg(feature = "trial-replay")]
+fn damage_rewind_index() -> Result<Option<usize>> {
+    static INDEX: std::sync::OnceLock<Result<Option<usize>>> = std::sync::OnceLock::new();
+    *INDEX.get_or_init(|| match std::env::var("PRISM_DAMAGE_REWIND") {
+        Ok(value) => value
+            .parse()
+            .map(Some)
+            .map_err(|_| "invalid damage rewind index"),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err("invalid damage rewind index"),
+    })
+}
+
 // Only the developer adapter can substitute an archived trial for both bots.
 #[cfg(feature = "trial-replay")]
 #[derive(serde::Deserialize)]
@@ -1046,17 +1059,49 @@ impl Run {
                 pages::discard(self.history.frames.pop_front().unwrap());
                 self.births.pop_front();
             }
+        }
+        // Exercise retirement and adoption without changing GGRS confirmation
+        // or attributing a synthetic correction to either network peer.
+        let (words, repeat) = (plan.redo.as_slice(), audit);
+        #[cfg(feature = "trial-replay")]
+        let synthetic;
+        #[cfg(feature = "trial-replay")]
+        let (words, repeat) = if archived.is_some()
+            && self.score.round() == 1
+            && crate::native::tracing_damage()
+            && damage_rewind_index()? == Some(plan.frame)
+        {
+            if depth != 0 || self.history.frames.len() != MAX_REWIND + 1 {
+                return Err("damage rewind needs a full window without network correction");
+            }
+            synthetic = self
+                .history
+                .frames
+                .iter()
+                .skip(1)
+                .map(|s| s.round.inputs)
+                .collect::<Vec<_>>();
+            report(
+                json!({"event":"damage_rewind","index":plan.frame,"frame":frame,
+                "native_frame":now.frame,"from":self.history.checkpoint(MAX_REWIND)?.frame(),
+                "depth":MAX_REWIND}),
+            );
+            (synthetic.as_slice(), true)
+        } else {
+            (words, repeat)
+        };
+        if !words.is_empty() {
             let mut live = registry.lock().map_err(|_| "registry unavailable")?;
             let expired = retire::collect(&mut live, Some(&self.history.frames))?;
             self.generation = live.sequence();
             // SAFETY: Only unlinked, destroyed objects outside the suffix.
             unsafe { crate::native::release_retired(expired) };
-            let first = self.history.checkpoint(depth)?;
+            let first = self.history.checkpoint(words.len())?;
             let mut poll = capture(first, base, first.round, self.tasks[1].owner)
                 .and_then(|s| s.poll())
                 .ok_or("missing network checkpoint inputs")?;
             let mut previous_frame = first.frame();
-            for (prior, words) in self.history.frames.iter().skip(1).zip(&plan.redo) {
+            for (prior, words) in self.history.frames.iter().skip(1).zip(words) {
                 if prior.round.inputs[seat] != words[seat] {
                     return Err("correction changed local input");
                 }
@@ -1092,8 +1137,8 @@ impl Run {
                 registry,
                 capture_start,
                 late::Inputs::Link {
-                    words: &plan.redo,
-                    audit,
+                    words,
+                    audit: repeat,
                 },
             )?;
         }

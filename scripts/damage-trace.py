@@ -9,7 +9,42 @@ open_log = runpy.run_path(str(Path(__file__).with_name("verify-versus.py")))["op
 HEAP = 0x1000000
 
 
-def summarize(lines, audit, frames):
+def check_rewind(marker, correction, original, replay):
+    """Check a hit window with no intervening corrections or new heap births."""
+    depth = marker["depth"]
+    if (depth <= 0 or marker["native_frame"] - marker["from"] != depth
+            or correction["frame"] != marker["frame"]
+            or correction["native_frame"] != marker["native_frame"]
+            or len(correction["applied"]) != depth
+            or correction["applied"] != correction["predicted"]
+            or not correction["matched_bytes"]
+            or correction["matched_bytes"] != correction["checkpoint_bytes"]):
+        raise ValueError("missing identical-input audited correction")
+    # Only the first pass takes snapshots. The second verifies those pages.
+    def events(rows, name):
+        return [r for r in rows if r["event"] == name]
+
+    if events(original, "damage_birth") or events(replay, "damage_birth"):
+        raise ValueError("new heap birth inside retirement window")
+    populations = events(original, "damage_population")
+    expected = {(marker["frame"] - i, marker["native_frame"] - i, side)
+                for i in range(depth) for side in (0, 1)}
+    if (len(populations) != 2 * depth
+            or {(r["update"], r["frame"], r["side"]) for r in populations} != expected
+            or populations != events(replay, "damage_population")):
+        raise ValueError("damage populations changed across rewind")
+    hits = events(original, "damage_retire")
+    if not hits or replay != original + hits:
+        raise ValueError("heap retirements did not repeat in order on both passes")
+    if any(r.get("decision") != "deferred" or r.get("serial") is None for r in hits):
+        raise ValueError("expected deferred retirements with known generations")
+    generations = {(r["id"], r["serial"]) for r in hits}
+    if len(generations) != len(hits):
+        raise ValueError("repeated generation in original retirement window")
+    return generations
+
+
+def summarize(lines, audit, frames, rewind_index=None):
     origins = defaultdict(set)
     births = defaultdict(set)
     releases = defaultdict(set)
@@ -18,13 +53,42 @@ def summarize(lines, audit, frames):
     handoffs = {}
     samples = Counter()
     last_capture = None
+    pending = defaultdict(dict)
+    before_capture = defaultdict(set)
+    missing = defaultdict(set)
+    window = []
+    marker = None
+    replay = []
+    repeated = set()
     for line in lines:
         row = json.loads(line)
         event = row["event"]
         if event in ("round_reset", "round_seed") and row.get("round", 1) > 1:
             break
+        if rewind_index is not None and (not repeated or event == "damage_rewind"):
+            if event == "damage_rewind":
+                if marker or row["index"] != rewind_index:
+                    raise ValueError("unexpected damage rewind")
+                marker = row
+                window = [r for r in window if marker["from"] < r["frame"] <= marker["native_frame"]]
+            elif event == "network_corrected":
+                if marker:
+                    repeated = check_rewind(marker, row, window, replay)
+                window.clear()
+            elif event in ("damage_retire", "damage_population") or (
+                    event == "damage_birth" and row["id"] & HEAP):
+                (replay if marker else window).append(row)
         if event == "damage_population":
             last_capture = row["frame"]
+            batch = pending.pop(row["side"], {})
+            if row.get("records"):
+                live = {r[0] for r in row["records"]}
+                for key, (frame, caller, path) in batch.items():
+                    if frame == last_capture and key not in live:
+                        missing[caller, path].add((frame, key))
+        if event in ("network_tick", "network_corrected", "damage_rewind"):
+            # The independent audit pass takes no population snapshots.
+            pending.clear()
         if event == "damage_birth":
             site = hex(row["site"])
             constructor = audit["constructors"][site]
@@ -35,12 +99,21 @@ def summarize(lines, audit, frames):
                 if caller not in constructor["callers"]:
                     raise ValueError(f"unknown constructor caller {caller} at {site}")
             origins[row["id"]].add(caller)
+            pending[(row["id"] >> 16) & 15][row["id"]] = row["frame"], caller, "-"
             if row["id"] & HEAP:
                 births[row["id"]].add(row["frame"])
-        elif event == "damage_retire":
+        elif event in ("damage_retire", "damage_inline_retire"):
             site = hex(row["site"])
-            if site not in audit["sites"]["retire"] or not row["id"] & HEAP:
-                raise ValueError(f"invalid heap retirement {row}")
+            heap = bool(row["id"] & HEAP)
+            if site not in audit["sites"]["retire"] or heap != (event == "damage_retire"):
+                raise ValueError(f"invalid retirement {row}")
+            side = (row["id"] >> 16) & 15
+            birth = pending[side].get(row["id"])
+            if birth and birth[0] == row["frame"]:
+                pending[side][row["id"]] = birth[0], birth[1], site
+                before_capture[heap, birth[1], site, row["callback"]].add((row["frame"], row["id"]))
+            if not heap:
+                continue
             releases[row["id"]].add((row["frame"], site, row["callback"]))
             if "decision" in row:
                 key = row["id"], row["serial"]
@@ -54,6 +127,10 @@ def summarize(lines, audit, frames):
                 decisions[key, decision] += 1
         elif event == "damage_release":
             key = row["id"], row["serial"]
+            if marker and not repeated and any(
+                    r["event"] == "damage_retire" and (r["id"], r["serial"]) == key
+                    for r in window):
+                raise ValueError("generation released before rewind adoption")
             if key[1] is None:
                 # Speculative storage may have no live registry entry.
                 continue
@@ -79,6 +156,20 @@ def summarize(lines, audit, frames):
 
     if not origins or not samples:
         raise ValueError("no matching detailed samples in first round")
+    if rewind_index is not None:
+        if not repeated or not repeated.issubset(handoffs):
+            raise ValueError("missing audited rewind or delayed handoff")
+        print(f"rewind {rewind_index} matched {len(repeated)} deferred generations on both passes")
+    def path_name(site):
+        label = audit.get("retire_paths", {}).get(site)
+        return f"{site} ({label})" if label else site
+
+    for (heap, caller, site, callback), pairs in sorted(before_capture.items()):
+        print(f"same-frame heap {heap} caller {caller} retirement {path_name(site)} callback {callback} "
+              f"distinct frame/ID pairs {len(pairs)}")
+    for (caller, path), pairs in sorted(missing.items()):
+        print(f"absent at detailed capture caller {caller} retirement {path_name(path)} "
+              f"distinct frame/ID pairs {len(pairs)} frames {sorted({f for f, _ in pairs})}")
     for (frame, side, records), repeats in sorted(samples.items()):
         groups = Counter((source(key), callback, flags & 63, bool(key & HEAP))
                          for key, callback, flags in records)
@@ -95,6 +186,10 @@ def summarize(lines, audit, frames):
         damage_id, serial = key
         print(f"  {damage_id:#x} serial {serial} {decision} x{count} "
               f"handoff {handoffs.get(key, '-')}")
+    if rewind_index is not None:
+        # Serial numbers depend on each peer's earlier predictions.
+        return [(r["frame"], r["id"], r["site"], r["callback"])
+                for r in window if r["event"] == "damage_retire"]
 
 
 if __name__ == "__main__":
@@ -102,9 +197,14 @@ if __name__ == "__main__":
     parser.add_argument("archive", type=Path)
     parser.add_argument("index", type=Path)
     parser.add_argument("frames", nargs="+", type=int)
+    parser.add_argument("--rewind-index", type=int,
+                        help="verify an isolated audited rewind of existing heap retirements")
     args = parser.parse_args()
     audit = json.loads(args.index.read_text(encoding="utf8"))["damage_records"]
+    hits = {}
     for role in ("host", "guest"):
         print(role)
         with open_log(args.archive, role) as lines:
-            summarize(lines, audit, set(args.frames))
+            hits[role] = summarize(lines, audit, set(args.frames), args.rewind_index)
+    if hits["host"] != hits["guest"]:
+        raise ValueError("peers rewound different heap retirements")
