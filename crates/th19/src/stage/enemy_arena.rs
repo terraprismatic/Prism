@@ -27,6 +27,7 @@ impl Arena {
         true
     }
 
+    #[cfg(feature = "trial-replay")]
     pub(crate) fn capacity(&self) -> usize {
         self.slots.len()
     }

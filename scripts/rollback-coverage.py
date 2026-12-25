@@ -444,7 +444,7 @@ class DetachedStorage:
             group = groups[item['family']]
             group['count'] += 1
             group['bytes'] += item['size']
-            group['image_bytes'] += item['size'] if item['image'] else 0
+            group['image_bytes'] += item['size'] if item['image'] and not item.get('shared_zero') else 0
         self.samples.append(dict(round=row['round'], phase=row['phase'], families=dict(groups)))
 
     def summary(self):

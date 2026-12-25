@@ -27,6 +27,14 @@ The trial uses Lunatic, two lives, 300 seconds per round and first to
 two wins. The roster unlock and rules apply to this session. For a
 rematch, create a new room.
 
+## Experimental arena builds
+
+A build ID ending in `-arena` uses a 512-slot enemy pool (about 13 MiB
+per game), with native allocation when full. It compares checkpoint pages
+in place and shares the zeroed starting image of arena enemies. No setup
+flags are needed. Use the same ZIP on both PCs. If a match stops, keep
+both logs. A loading-animation RNG mismatch can still interrupt rematches.
+
 ## Optional 4 GB copy
 
 With stock standalone v1.10c selected, choose **4 GB copy** and pick a

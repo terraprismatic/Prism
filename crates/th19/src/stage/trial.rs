@@ -9,7 +9,7 @@ use std::ptr;
 pub(crate) struct Allocations {
     #[cfg(all(feature = "trial-replay", windows, target_arch = "x86"))]
     pub(crate) damage: damage_arena::Arena,
-    #[cfg(all(feature = "trial-replay", windows, target_arch = "x86"))]
+    #[cfg(all(feature = "enemy-arena", windows, target_arch = "x86"))]
     pub(crate) enemy: enemy_arena::Arena,
     #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
     pub(crate) pools: BTreeMap<usize, watch::Pool>,
@@ -112,7 +112,7 @@ impl Allocations {
     }
 
     // The original bulk free bypasses the gameplay allocation sequence.
-    #[cfg(all(feature = "trial-replay", windows, target_arch = "x86"))]
+    #[cfg(all(feature = "enemy-arena", windows, target_arch = "x86"))]
     pub(super) fn forget_bulk_enemy(&mut self, addr: usize) {
         self.live.remove(&addr);
     }
@@ -127,7 +127,7 @@ impl Allocations {
             return None;
         }
         let next = self.sequence.checked_add(1)?;
-        #[cfg(feature = "trial-replay")]
+        #[cfg(feature = "enemy-arena")]
         self.enemy.rebind(addr, old, next)?;
         self.sequence = next;
         entry.2 = self.sequence;

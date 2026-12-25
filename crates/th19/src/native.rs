@@ -63,15 +63,15 @@ pub(crate) fn tracing_storage() -> bool {
         })
 }
 
-#[cfg(feature = "trial-replay")]
+#[cfg(feature = "enemy-arena")]
 thread_local! {static ENEMY_FACTORY_ACTIVE: Cell<bool> = const { Cell::new(false) };}
 
-#[cfg(feature = "trial-replay")]
+#[cfg(feature = "enemy-arena")]
 pub(crate) fn creating_enemy() -> bool {
     ENEMY_FACTORY_ACTIVE.get()
 }
 
-#[cfg(feature = "trial-replay")]
+#[cfg(feature = "enemy-arena")]
 fn release_enemy_now(addr: usize, live: &mut Allocations, bulk: bool) -> bool {
     crate::stage::replay::retire::release_enemy_now(addr, live, bulk).unwrap_or_else(|reason| {
         report(json!({"event":"replay_end","result":{"Err":reason}}));
@@ -517,10 +517,11 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
     {
         return address.cast();
     }
-    #[cfg(feature = "trial-replay")]
+    #[cfg(feature = "enemy-arena")]
     if size == crate::stage::ENEMY_LEN && creating_enemy() {
         let mut live = TRACKED.get().unwrap().lock().unwrap();
         if let Some(ptr) = live.allocate_enemy() {
+            #[cfg(feature = "trial-replay")]
             if tracing_storage() {
                 report(
                     json!({"event":"storage_enemy_allocate","serial":live.sequence(),
@@ -529,7 +530,7 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
             }
             if track_births() {
                 // SAFETY: the registry owns the slot and no constructor has run.
-                unsafe { crate::stage::replay::spawns::record(ptr, size, live.sequence(), false) };
+                unsafe { crate::stage::replay::spawns::record_zeroed_enemy(ptr, live.sequence()) };
             }
             count(|activity| {
                 activity.allocations += 1;
@@ -675,7 +676,7 @@ pub unsafe extern "C" fn prism_free(address: *mut c_void) {
                     "immediate",
                 );
             }
-            #[cfg(feature = "trial-replay")]
+            #[cfg(feature = "enemy-arena")]
             if release_enemy_now(address.addr(), &mut registry, false) {
                 count(|activity| activity.frees += 1);
                 return;
@@ -754,7 +755,7 @@ pub(crate) unsafe fn release_retired(addresses: Vec<crate::stage::replay::retire
         // registration. Its original free was deferred exactly once.
         unsafe {
             match address {
-                #[cfg(feature = "trial-replay")]
+                #[cfg(feature = "enemy-arena")]
                 Release::Enemy => (),
                 #[cfg(feature = "trial-replay")]
                 Release::Damage(ptr) => lab::damage_trace::releasing(ptr, true),

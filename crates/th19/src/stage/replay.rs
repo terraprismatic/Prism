@@ -544,6 +544,14 @@ fn read_stage(
         prior,
         scratch,
         |stage, addr, kind, len| {
+            if matches!(kind, Kind::Enemy(..)) {
+                #[cfg(not(feature = "enemy-arena"))]
+                return Ok(false);
+                #[cfg(feature = "enemy-arena")]
+                if live.enemy_owner(addr)?.is_none() {
+                    return Ok(false);
+                }
+            }
             let Some(old) = prior.and_then(|s| s.regions.get(&addr)) else {
                 return Ok(false);
             };

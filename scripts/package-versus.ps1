@@ -1,5 +1,5 @@
 # Package the experimental v1.10c trial separately from the public preview.
-param([string]$LoaderSource = 'target/juno-ref')
+param([string]$LoaderSource = 'target/juno-ref', [switch]$EnemyArena)
 $ErrorActionPreference = 'Stop'
 $stage = $null
 Push-Location -LiteralPath (Split-Path -Parent $PSScriptRoot)
@@ -13,6 +13,11 @@ try {
         $buildId += '-dirty'
     }
 
+    $adapterFeature = 'offline-lab'
+    if ($EnemyArena) {
+        $adapterFeature = 'enemy-arena'
+        $buildId += '-arena'
+    }
     $revision = 'db097d8898623283d48a820acc121303cd60f8dc'
     $source = (Get-Item -LiteralPath $LoaderSource).FullName
     if ((git -C $source rev-parse HEAD) -ne $revision -or (git -C $source status --porcelain --untracked-files=no)) {
@@ -24,7 +29,7 @@ try {
     }
     cargo build --locked --release --target x86_64-pc-windows-msvc -p prism-netplay --bin prism-versus
     if ($LASTEXITCODE) { throw 'Trial launcher build failed' }
-    cargo build --locked --release --target i686-pc-windows-msvc -p prism-th19 --features offline-lab
+    cargo build --locked --release --target i686-pc-windows-msvc -p prism-th19 --features $adapterFeature
     if ($LASTEXITCODE) { throw 'Trial module build failed' }
     $stageRoot = (Get-Item -LiteralPath 'target').FullName
     $stage = (New-Item -ItemType Directory -Path (Join-Path $stageRoot ('versus-package-' + [guid]::NewGuid()))).FullName
@@ -41,6 +46,7 @@ try {
     @(
         $buildId
         "Prism revision $prismRevision"
+        "Adapter feature $adapterFeature"
     ) | Set-Content -LiteralPath "$stage/BUILD.txt" -Encoding ascii
     Compress-Archive -LiteralPath (Get-ChildItem -LiteralPath $stage -File).FullName -DestinationPath $package -Force
     Get-FileHash -LiteralPath $package

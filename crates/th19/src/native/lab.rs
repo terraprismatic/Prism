@@ -63,7 +63,7 @@ const TRIAL_RESET: layout::CallSite = layout::CallSite {
     target: 0x116cf0,
     target_prefix: &[0x56, 0x8b, 0x35],
 };
-#[cfg(feature = "trial-replay")]
+#[cfg(feature = "enemy-arena")]
 const ENEMY_FACTORY: layout::CallSite = layout::CallSite {
     name: "trial_enemy_factory",
     rva: 0x10d453,
@@ -72,7 +72,7 @@ const ENEMY_FACTORY: layout::CallSite = layout::CallSite {
     target_prefix: &[0x55, 0x8b, 0xec, 0x6a, 0xff],
 };
 
-#[cfg(feature = "trial-replay")]
+#[cfg(feature = "enemy-arena")]
 unsafe extern "thiscall" fn enemy_factory(
     this: *mut c_void,
     len: usize,
@@ -90,13 +90,14 @@ unsafe extern "thiscall" fn enemy_factory(
     ptr
 }
 
-#[cfg(feature = "trial-replay")]
+#[cfg(feature = "enemy-arena")]
 unsafe extern "C" fn bulk_enemy(ptr: *mut c_void) {
     let Some(native) = CALLS.get() else {
         std::process::abort()
     };
     {
         let mut live = TRACKED.get().unwrap().lock().unwrap();
+        #[cfg(feature = "trial-replay")]
         if tracing_storage() {
             crate::stage::replay::retire::trace_enemy_free(ptr.addr(), &live, "bulk");
         }
@@ -112,7 +113,7 @@ unsafe extern "C" fn trial_reset() {
     let base = lab_base();
     // SAFETY: The verified teardown has no parameters or return value.
     unsafe { std::mem::transmute::<usize, unsafe extern "C" fn()>(base + TRIAL_RESET.target)() };
-    #[cfg(feature = "trial-replay")]
+    #[cfg(feature = "enemy-arena")]
     TRACKED.get().unwrap().lock().unwrap().enemy.after_reset();
     if let Some(settings) = MODE.get().and_then(|m| m.network()) {
         crate::stage::replay::network::prepare_next_round(base, settings);
@@ -495,9 +496,14 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         (layout::FREE, prism_free as *const ()),
     ];
     #[cfg(feature = "trial-replay")]
-    let enemy_arena = config.bridge.is_some()
-        && network_lab()
-        && std::env::var_os("PRISM_ENEMY_ARENA").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let (enabled, observe_bulk) = (
+        std::env::var_os("PRISM_ENEMY_ARENA").as_deref() == Some(std::ffi::OsStr::new("1")),
+        tracing_storage(),
+    );
+    #[cfg(all(feature = "enemy-arena", not(feature = "trial-replay")))]
+    let (enabled, observe_bulk) = (true, false);
+    #[cfg(feature = "enemy-arena")]
+    let enemy_arena = config.bridge.is_some() && network_lab() && enabled;
     if config.bridge.is_some() {
         scope::register(&mut sites);
         sites.push((hud::TEXT_PASS, hud::draw as *const ()));
@@ -511,12 +517,12 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         round_trace::experiment::install(&mut sites);
         #[cfg(feature = "trial-replay")]
         damage_trace::install(&mut sites);
-        #[cfg(feature = "trial-replay")]
+        #[cfg(feature = "enemy-arena")]
         if enemy_arena {
             sites.push((ENEMY_FACTORY, enemy_factory as *const ()));
         }
-        #[cfg(feature = "trial-replay")]
-        if tracing_storage() || enemy_arena {
+        #[cfg(feature = "enemy-arena")]
+        if observe_bulk || enemy_arena {
             sites.push((
                 layout::CallSite {
                     name: "trial_bulk_enemy",
@@ -763,8 +769,11 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         return false;
     }
     let _registry = TRACKED.get_or_init(|| Mutex::new(Allocations::default()));
-    #[cfg(feature = "trial-replay")]
+    #[cfg(feature = "enemy-arena")]
     if enemy_arena {
+        #[cfg(not(feature = "trial-replay"))]
+        let capacity = 512;
+        #[cfg(feature = "trial-replay")]
         let capacity =
             std::env::var("PRISM_ENEMY_CAPACITY").map_or(512, |v| v.parse().unwrap_or(0));
         if !_registry.lock().unwrap().enemy.configure(capacity) {

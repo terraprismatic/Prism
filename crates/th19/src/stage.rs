@@ -14,7 +14,7 @@ use std::time::Instant;
 
 #[cfg(all(feature = "trial-replay", windows, target_arch = "x86"))]
 pub(crate) mod damage_arena;
-#[cfg(all(feature = "trial-replay", windows, target_arch = "x86"))]
+#[cfg(all(feature = "enemy-arena", windows, target_arch = "x86"))]
 pub(crate) mod enemy_arena;
 #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
 pub(crate) mod replay;
@@ -371,6 +371,7 @@ fn capture_enemies(
     side: usize,
     manager: usize,
     buffer: &mut [u8],
+    capture_pages: &mut impl FnMut(&mut Stage, usize, Kind, usize) -> Result<bool>,
 ) -> Result<()> {
     let root = base + ROOT + side * STRIDE;
     let mut previous = manager + 0x4b4c;
@@ -381,20 +382,34 @@ fn capture_enemies(
         if stage.enemies[side] >= MAX_ENEMIES {
             return Err("enemy count exceeded per-side rollback limit");
         }
-        if !memory.read(enemy, data) {
-            return Err("unreadable enemy allocation");
+        let captured = if let Some(old) = prior.and_then(|s| s.regions.get(&enemy))
+            && matches!(old.kind, Kind::Enemy(owner, _) if owner == side)
+        {
+            capture_pages(stage, enemy, old.kind, ENEMY_LEN)?
+        } else {
+            false
+        };
+        if !captured {
+            if !memory.read(enemy, data) {
+                return Err("unreadable enemy allocation");
+            }
+            stage.insert(prior, enemy, Kind::Enemy(side, u32_at(data, 0x6858)), data)?;
         }
-        if u32_at(data, ENEMY_NODE) != enemy || u32_at(data, ENEMY_NODE + 8) != previous {
+        // Validate the actual checkpoint, including all fields on the short final page.
+        let region = &stage.regions[&enemy];
+        let read = |offset: usize| u32_at(&region.pages[offset / PAGE], offset % PAGE);
+        if read(ENEMY_NODE) != enemy || read(ENEMY_NODE + 8) != previous {
             return Err("inconsistent enemy list links");
         }
-        if u32_at(data, 0x68dc) != side || u32_at(data, 0x68e0) != root {
+        if read(0x68dc) != side || read(0x68e0) != root {
             return Err("inconsistent enemy side or owner");
         }
-        let generation = u32_at(data, 0x6858);
-        stage.insert(prior, enemy, Kind::Enemy(side, generation), data)?;
+        if region.kind != Kind::Enemy(side, read(0x6858)) {
+            return Err("pinned enemy generation changed");
+        }
         stage.enemies[side] += 1;
         previous = node;
-        node = u32_at(data, ENEMY_NODE + 4);
+        node = read(ENEMY_NODE + 4);
     }
     Ok(())
 }
@@ -405,7 +420,7 @@ fn capture_stage(
     round: Round,
     prior: Option<&Stage>,
     buffer: &mut Vec<u8>,
-    mut capture_pool: impl FnMut(&mut Stage, usize, Kind, usize) -> Result<bool>,
+    mut capture_pages: impl FnMut(&mut Stage, usize, Kind, usize) -> Result<bool>,
 ) -> Result<Stage> {
     let app = word(memory, base + layout::APP_ROOT).ok_or("no application")? as usize;
     let tasks = update_tasks(memory, app).ok_or("no task list")?;
@@ -455,7 +470,7 @@ fn capture_stage(
                 buffer.resize(len.max(ENEMY_LEN), 0);
             }
             let kind = Kind::Manager(side, priority);
-            if !matches!(priority, 37 | 38) || !capture_pool(&mut stage, address, kind, len)? {
+            if !matches!(priority, 37 | 38) || !capture_pages(&mut stage, address, kind, len)? {
                 let data = &mut buffer[..len];
                 if !memory.read(address, data) {
                     return Err("unreadable manager");
@@ -473,7 +488,9 @@ fn capture_stage(
                 stage.bullets[side] = count_bullets(address, read)?;
             }
             if priority == 35 {
-                capture_enemies(&mut stage, prior, memory, base, side, address, buffer)?;
+                capture_enemies(
+                    &mut stage, prior, memory, base, side, address, buffer, &mut capture_pages,
+                )?;
             }
         }
     }

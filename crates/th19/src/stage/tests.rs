@@ -109,6 +109,7 @@ fn dense_enemy_lists_keep_owner_link_and_count_guards() {
             0,
             MANAGER,
             &mut vec![0; ENEMY_LEN],
+            &mut |_, _, _, _| Ok(false),
         )?;
         Ok(stage.enemies[0])
     };

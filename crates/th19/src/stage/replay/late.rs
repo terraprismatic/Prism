@@ -136,7 +136,10 @@ fn roster(
             if word(memory, base + ROOT + side * STRIDE + 8) != Some(addr as u32) {
                 return Err("corrected enemy manager replaced");
             }
-            capture_enemies(&mut out, Some(first), memory, base, side, addr, buffer)?;
+            capture_enemies(
+                &mut out, Some(first), memory, base, side, addr, buffer,
+                &mut |_, _, _, _| Ok(false),
+            )?;
         }
     }
     ecl::capture(&mut out, Some(first), memory, live)?;

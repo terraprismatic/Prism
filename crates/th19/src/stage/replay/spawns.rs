@@ -18,11 +18,11 @@ struct Birth {
     array: bool,
     #[cfg(feature = "trial-replay")]
     damage: bool,
-    #[cfg(feature = "trial-replay")]
+    #[cfg(feature = "enemy-arena")]
     enemy: bool,
     // Only ever copied back into the same allocation before construction.
     // Padding and freshly allocated storage need not be initialized.
-    bytes: Box<[MaybeUninit<u8>]>,
+    bytes: std::borrow::Cow<'static, [MaybeUninit<u8>]>,
 }
 #[derive(Default)]
 struct Tape {
@@ -277,7 +277,8 @@ pub(super) fn quarantine_from(
                 let region = &stage.regions[&addr];
                 report(json!({"event":"storage_detach","serial":live.born(addr),
                     "family":storage_family(region.kind),"size":region.len,
-                    "array":live.is_array(addr),"image":image.is_some()}));
+                    "array":live.is_array(addr),"image":image.is_some(),
+                    "shared_zero":image.is_some_and(|i| matches!(t.entries[i].bytes, std::borrow::Cow::Borrowed(_)))}));
             }
             if let Some(index) = image {
                 let b = t.entries.remove(index).unwrap();
@@ -300,7 +301,7 @@ pub(super) fn quarantine_from(
     })
 }
 
-#[cfg(feature = "trial-replay")]
+#[cfg(feature = "enemy-arena")]
 pub(super) fn enemy_release_safe(addr: usize) -> bool {
     TAPE.with_borrow(|t| {
         !t.predicting
@@ -337,10 +338,14 @@ impl Tape {
             return None;
         }
         let index = self.rewindable.iter().rposition(|b| {
-            #[cfg(feature = "trial-replay")]
+            #[cfg(feature = "enemy-arena")]
             if b.enemy != (len == ENEMY_LEN && !array && crate::native::creating_enemy())
                 || (!b.enemy && live.enemy.contains(b.ptr.addr()))
-                || b.damage != crate::native::creating_damage()
+            {
+                return false;
+            }
+            #[cfg(feature = "trial-replay")]
+            if b.damage != crate::native::creating_damage()
                 || (!b.damage && live.damage.index(b.ptr.addr()).is_some())
             {
                 return false;
@@ -489,6 +494,18 @@ fn tracked_size(len: usize) -> bool {
 /// # Safety
 /// This must be a fresh allocation with exactly len bytes of storage.
 pub(crate) unsafe fn record(ptr: *mut u8, len: usize, serial: u64, array: bool) {
+    // SAFETY: the caller owns this fresh allocation until registration completes.
+    unsafe { record_birth(ptr, len, serial, array, false) };
+}
+
+/// # Safety
+/// Only immediately after allocate_enemy, before the native wrapper resumes.
+#[cfg(feature = "enemy-arena")]
+pub(crate) unsafe fn record_zeroed_enemy(ptr: *mut u8, serial: u64) {
+    unsafe { record_birth(ptr, ENEMY_LEN, serial, false, true) };
+}
+
+unsafe fn record_birth(ptr: *mut u8, len: usize, serial: u64, array: bool, zeroed: bool) {
     if !(tracked_size(len) || array && laser_array_size(len)) {
         return;
     }
@@ -504,14 +521,19 @@ pub(crate) unsafe fn record(ptr: *mut u8, len: usize, serial: u64, array: bool) 
             );
             return;
         }
-        let mut bytes = Box::<[u8]>::new_uninit_slice(len);
-        // SAFETY: The allocator owns the full source. Preserve the original
-        // representation without ever interpreting uninitialized bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(ptr.cast(), bytes.as_mut_ptr(), len);
-        }
+        let bytes = if zeroed {
+            // Arena slots start byte-identical, including padding. Native fallback
+            // storage always needs its own exact, potentially uninitialized image.
+            static ZERO: [MaybeUninit<u8>; ENEMY_LEN] = [MaybeUninit::new(0); ENEMY_LEN];
+            std::borrow::Cow::Borrowed(&ZERO[..])
+        } else {
+            let mut bytes = Box::<[u8]>::new_uninit_slice(len);
+            // SAFETY: copy without interpreting the fresh allocation's padding.
+            unsafe { std::ptr::copy_nonoverlapping(ptr.cast(), bytes.as_mut_ptr(), len) };
+            std::borrow::Cow::Owned(bytes.into_vec())
+        };
         t.remember(Birth {
-            #[cfg(feature = "trial-replay")]
+            #[cfg(feature = "enemy-arena")]
             enemy: !array && len == ENEMY_LEN && crate::native::creating_enemy(),
             #[cfg(feature = "trial-replay")]
             damage: !array
@@ -714,11 +736,15 @@ pub(crate) fn take(len: usize, registry: &Mutex<Allocations>, array: bool) -> Op
         let serial = *t.pending.as_ref()?.front()?;
         let b = t.entries.iter().find(|b| b.serial == serial)?;
         let live = registry.lock().ok()?;
-        #[cfg(feature = "trial-replay")]
+        #[cfg(feature = "enemy-arena")]
         if b.enemy != (len == ENEMY_LEN && !array && crate::native::creating_enemy())
             || (!b.enemy && live.enemy.contains(b.ptr.addr()))
             || live.enemy_owner(b.ptr.addr()).is_err()
-            || b.damage != crate::native::creating_damage()
+        {
+            return None;
+        }
+        #[cfg(feature = "trial-replay")]
+        if b.damage != crate::native::creating_damage()
             || (!b.damage && live.damage.index(b.ptr.addr()).is_some())
         {
             return None;
@@ -1024,7 +1050,7 @@ mod tests {
                 array: false,
                 damage: true,
                 enemy: false,
-                bytes: Box::<[u8]>::new_uninit_slice(LEN),
+                bytes: std::borrow::Cow::Owned(Box::<[u8]>::new_uninit_slice(LEN).into_vec()),
             })
         });
         quarantine(BTreeSet::from([ptr.addr()]), live).unwrap();
@@ -1135,7 +1161,34 @@ mod tests {
         assert_eq!(reclaim_damage(&mut live).unwrap().len(), 2);
     }
 
-    #[cfg(feature = "trial-replay")]
+    #[cfg(feature = "enemy-arena")]
+    #[test]
+    fn arena_births_share_only_the_zero_image() {
+        let mut live = Allocations::default();
+        assert!(live.enemy.configure(2));
+        let first = live.allocate_enemy().unwrap();
+        // SAFETY: both slots are freshly zeroed and the native buffer stays live.
+        unsafe { record_zeroed_enemy(first, live.sequence()) };
+        let second = live.allocate_enemy().unwrap();
+        unsafe { record_zeroed_enemy(second, live.sequence()) };
+        let mut native = vec![0xabu8; ENEMY_LEN];
+        unsafe {
+            live.register(native.as_mut_ptr(), ENEMY_LEN);
+            record(native.as_mut_ptr(), ENEMY_LEN, live.sequence(), false);
+            first.write_bytes(0xff, ENEMY_LEN);
+        }
+        native.fill(0);
+        TAPE.with_borrow(|t| {
+            let (a, b, c) = (&t.entries[0], &t.entries[1], &t.entries[2]);
+            assert_eq!(a.bytes.as_ptr(), b.bytes.as_ptr());
+            assert_ne!(a.bytes.as_ptr(), c.bytes.as_ptr());
+            // SAFETY: the shared image and this synthetic native image are fully initialized.
+            assert!(a.bytes.iter().all(|v| unsafe { v.assume_init() } == 0));
+            assert!(c.bytes.iter().all(|v| unsafe { v.assume_init() } == 0xab));
+        });
+    }
+
+    #[cfg(feature = "enemy-arena")]
     #[test]
     fn enemy_slot_rejects_unrelated_repeat_and_reconstruction() {
         let mut live = Allocations::default();

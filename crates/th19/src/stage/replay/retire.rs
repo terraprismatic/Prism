@@ -179,7 +179,7 @@ pub(super) fn removed(before: &Stage, after: &Stage) -> Result<BTreeSet<usize>> 
     Ok(lost)
 }
 
-#[cfg(feature = "trial-replay")]
+#[cfg(feature = "enemy-arena")]
 pub(crate) fn release_enemy_now(addr: usize, live: &mut Allocations, bulk: bool) -> Result<bool> {
     if live.enemy_owner(addr)?.is_none() {
         return Ok(false);
@@ -222,13 +222,13 @@ pub(super) fn capture(prior: Option<&Stage>, current: &Stage, live: &Allocations
 pub(crate) enum Release {
     #[cfg(feature = "trial-replay")]
     Damage(usize),
-    #[cfg(feature = "trial-replay")]
+    #[cfg(feature = "enemy-arena")]
     Enemy,
     Object(usize),
     Array(usize),
 }
 
-#[cfg(feature = "trial-replay")]
+#[cfg(feature = "enemy-arena")]
 pub(super) fn idle() -> bool {
     STATE.with_borrow(|s| {
         !s.replaying
@@ -263,7 +263,7 @@ pub(crate) fn collect(
                 {
                     return Err("retained enemy is still active");
                 }
-                #[cfg(feature = "trial-replay")]
+                #[cfg(feature = "enemy-arena")]
                 live.enemy_owner(addr)?;
                 addresses.push(addr);
             }
@@ -292,7 +292,7 @@ pub(crate) fn collect(
                     "route":"collected","size":len,"slot":live.enemy.index(addr)}),
                 );
             }
-            #[cfg(feature = "trial-replay")]
+            #[cfg(feature = "enemy-arena")]
             if live.enemy.contains(addr) {
                 live.retire_enemy(addr, true, false)?;
                 releases.push(Release::Enemy);
@@ -780,7 +780,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "trial-replay")]
+    #[cfg(feature = "enemy-arena")]
     #[test]
     fn arena_enemy_stays_pinned_until_its_last_checkpoint_expires() {
         let mut live = Allocations::default();

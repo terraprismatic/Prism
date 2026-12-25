@@ -1105,6 +1105,36 @@ counts were 54/5 and 57/4 (bulk/immediate). No early reuse was observed.
 Keep detached generations pinned: this evidence only covers native frees. The loading RNG discrepancy
 remains separate and unresolved.
 
+#### Playable arena trial and capture cost
+
+`scripts/package-versus.ps1 -EnemyArena` selects `enemy-arena` without
+`trial-replay`. This bridge uses 512 slots, no replay injection, no damage
+experiments and no trace hooks. The default package remains `offline-lab`.
+Only a fresh zeroed arena allocation borrows a single immutable 26,852-byte
+constructor image. Native fallback still copies the exact allocation. For
+pinned enemies compare each page under the registry lock, copy changed
+pages directly, and check links, side, root and generation on the result.
+New enemies and native storage retain the full-read path.
+
+Paired standalone replay of `384e6f4c86f094bc`, zero delay, 75 ms extra
+one-way latency, full logs, no synthetic damage or storage tracing:
+
+| Run | Replay adapter | Match | R1 Hz host/guest | R1 p95 ms | Capture µs per corrected tick |
+| --- | --- | --- | --- | --- | --- |
+| Previous, native heap | `96edd6e62ae8cdad` | `35166bfe1d5afd3e` | 48.85/48.84 | 44.26/45.62 | 3657/3510 |
+| Arena | `0d82af68f967d97e` | `5c1132efe32edbc6` | 49.27/49.26 | 43.29/44.58 | 3538/3458 |
+
+All 17,035 finalized worlds per peer matched across runs. Capture time is
+sum of `network_corrected.stage_us` divided by total applied inputs in R1.
+The sample is small, and correction depths vary. Worst guest interval rose
+from 234.86 to 245.94 ms. An earlier run `33b51498d53c85fb` matched the
+13,994 R1 states but stopped before R2 input. Equal seeds, only initial B
+different (2135589394 vs 1702655079); guest ANM slot 2 drew ten more at
+tick four. Mixed 128-slot stress `a5182a42cb26530b` (adapter
+`84af5f981e988a3a`) matched all R1 states, ten reconstructed births and
+eight deferred generations on each peer, then hit the same R2 setup issue.
+Do not infer an overall reliability improvement from this test.
+
 #### Shared generation counter
 
 10D538 reads 1D1A48 and copies it to enemy +6858 and 1D1A44. The factory
