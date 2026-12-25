@@ -77,6 +77,29 @@ class DamageEvidence(unittest.TestCase):
         self.assertEqual(observed['releases'], [10193])
         self.assertEqual(result['issues'], [])
 
+    def test_arena_reconstruction_follows_slot_and_serial_not_damage_id(self):
+        birth = dict(self.birth, arena_slot=0, serial=7)
+        quarantine = dict(event='damage_quarantine', arena_slot=0, serial=7)
+        reuse = dict(quarantine, event='damage_reconstruct', next_serial=9)
+        result = self.trace(birth, quarantine, reuse, dict(birth, serial=9),
+                            dict(quarantine, serial=8))
+        old, new = result['heap_lifetimes']
+        self.assertTrue(old['quarantined'])
+        self.assertEqual(old['next_serial'], new['serial'])
+        self.assertNotIn('quarantined', new)
+        self.assertEqual([r['reason'] for r in result['issues']], ['unknown arena generation'])
+
+    def test_arena_reuse_requires_release_or_reconstruction(self):
+        birth = dict(self.birth, arena_slot=0, serial=7)
+        retire = dict(self.retire, serial=7, decision='deferred')
+        release = dict(event='damage_release', frame=10193, id=birth['id'], serial=7)
+        reuse = dict(birth, serial=8, frame=10292)
+        result = self.trace(birth, retire, release, reuse)
+        self.assertEqual(result['issues'], [])
+        self.assertEqual(result['heap_lifetimes'][1]['reused_after_release'], 7)
+        early = self.trace(birth, retire, reuse)
+        self.assertEqual(early['issues'][0]['reason'], 'arena reuse without release or reconstruction')
+
     def test_legacy_probes_do_not_imply_generation_identity(self):
         capture = dict(event='damage_population', side=1, overflow=1)
         result = self.trace(self.birth, capture, dict(self.retire, serial=None))

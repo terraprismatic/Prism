@@ -644,8 +644,41 @@ world generations retired immediately without a population capture.
 The guest also captured ten generations without a recorded retirement.
 For example, ID 0x1014298 had five captures under serial 88530 and no
 retirement, then 15 under 88649 with three retirement observations.
-Next trace the discard or reconstruction of the first generation before
-classifying it as released or leaked. No same-update heap hit was observed.
+That archive does not identify the fate of the first generation. No
+same-update heap hit was observed.
+
+### Experimental damage arena
+
+For the same local paired replay only, add `PRISM_DAMAGE_ARENA=1` to
+`PRISM_DAMAGE_TRACE=1`, `PRISM_DAMAGE_COLLISION=1` and
+`PRISM_DAMAGE_REWIND=13922`. Omit the arena variable for native storage.
+Run `rollback-coverage.py` and the independent rewind check above. This
+is not enabled in normal play.
+
+The [arena](../crates/th19/src/stage/damage_arena.rs) lazily reserves
+512 aligned slots per process. Only 0xC8 scalar allocations within the
+traced 11EAC0 constructor are eligible. Recorded births take precedence.
+Exhaustion falls back to the native heap (`arena_slot: null`). A slot
+index is local to one peer, never a gameplay identity. Priority 27 still
+captures the live records individually. The arena free list is not rewound:
+checkpoint membership pins deferred storage until collection. For these
+slots `damage_release` marks return to the arena, not a CRT free. Immediate
+frees are not recycled. Rejected births stay quarantined unless the spawn
+tape reconstructs their original bytes in another damage construction.
+
+Source `384e6f4c86f094bc`, adapter `acc5736c8c31bcbb`, match
+`fb834f237f92076b`: the 13,994 + 1,150 + 1,891 finalized host worlds
+matched the native-storage replay `a9b39c8508a7a6f3` field for field.
+Both peers passed the eight-hit rewind and shared all 1,070 birth tests.
+The host had 19 arena generations and the guest 28. Each had ten deferred
+returns and eight immediate retirements. The remaining one host and ten
+guest generations were explicitly quarantined. Both reused eight returned
+slots at 10292, with no fallback or reconstruction. This does not prove
+what happened in the earlier uninstrumented quarantine path.
+
+Next force a later correction to reconstruct a quarantined damage slot and
+verify its serial and constructor image on the audit repeat. Same-update
+heap hit safety, long-run capacity and other allocation classes remain open.
 
 ## What the allocator hooks actually cover
 

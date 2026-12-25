@@ -196,6 +196,8 @@ pub(super) fn capture(prior: Option<&Stage>, current: &Stage, live: &Allocations
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Release {
+    #[cfg(feature = "trial-replay")]
+    Damage(usize),
     Object(usize),
     Array(usize),
 }
@@ -223,22 +225,31 @@ pub(crate) fn collect(
                 {
                     return Err("retained enemy is still active");
                 }
-                addresses.push(if live.is_array(addr) {
-                    Release::Array(addr)
-                } else {
-                    Release::Object(addr)
-                });
+                addresses.push(addr);
             }
         }
-        for &(Release::Array(addr) | Release::Object(addr)) in &addresses {
+        let mut releases = Vec::with_capacity(addresses.len());
+        for addr in addresses {
             let (_, len) = s.held.remove(&addr).ok_or("missing retained allocation")?;
             s.held_bytes -= len;
+            let array = live.is_array(addr);
             live.remove(addr as *mut u8);
+            #[cfg(feature = "trial-replay")]
+            if let Some(index) = live.damage.index(addr) {
+                live.damage.collected(index);
+                releases.push(Release::Damage(addr));
+                continue;
+            }
+            releases.push(if array {
+                Release::Array(addr)
+            } else {
+                Release::Object(addr)
+            });
         }
         if history.is_none() {
             *s = Retirements::default();
         }
-        Ok(addresses)
+        Ok(releases)
     })
 }
 
@@ -772,6 +783,45 @@ mod tests {
         STATE.with_borrow(|s| assert_eq!(s.held_bytes, 0));
         assert!(check_budget(1, 33 * 1024 * 1024).is_err());
         assert!(check_budget(8193, 8193).is_err());
+    }
+
+    #[cfg(feature = "trial-replay")]
+    #[test]
+    fn damage_arena_reuses_only_after_the_last_retaining_checkpoint() {
+        let mut live = Allocations::default();
+        let empty = stage();
+        capture(None, &empty, &live).unwrap();
+        let immediate = live.damage.allocate().unwrap();
+        // SAFETY: the arena owns both slots until the registry drops.
+        unsafe { live.register(immediate, 0xc8) };
+        assert!(!defer(immediate.addr(), &live).unwrap());
+        live.remove(immediate);
+        let ptr = live.damage.allocate().unwrap();
+        assert_ne!(ptr, immediate);
+        unsafe { live.register(ptr, 0xc8) };
+        let mut linked = stage();
+        linked
+            .insert(
+                None,
+                ptr.addr(),
+                Kind::Core("manager_27_overflow"),
+                &[0; 0xc8],
+            )
+            .unwrap();
+        capture(Some(&empty), &linked, &live).unwrap();
+        assert!(defer(ptr.addr(), &live).unwrap());
+        capture(Some(&linked), &empty, &live).unwrap();
+        let mut history = VecDeque::from([linked, empty]);
+        assert!(collect(&mut live, Some(&history)).unwrap().is_empty());
+        assert_ne!(live.damage.allocate(), Some(ptr));
+        history.pop_front();
+        assert_eq!(
+            collect(&mut live, Some(&history)).unwrap(),
+            vec![Release::Damage(ptr.addr())]
+        );
+        assert!(live.born(ptr.addr()).is_none());
+        assert_eq!(live.damage.allocate(), Some(ptr));
+        assert!(collect(&mut live, None).unwrap().is_empty());
     }
 
     #[test]

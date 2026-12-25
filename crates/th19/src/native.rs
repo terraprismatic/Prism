@@ -54,6 +54,11 @@ pub(crate) fn tracing_damage() -> bool {
     lab::damage_trace::ENABLED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(feature = "trial-replay")]
+pub(crate) fn creating_damage() -> bool {
+    lab::damage_trace::CREATING.get()
+}
+
 #[cfg(feature = "offline-lab")]
 pub(crate) fn lab_base() -> usize {
     CALLS.get().expect("initialized lab").base
@@ -487,6 +492,25 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
     {
         return address.cast();
     }
+    // Consume a recorded birth first. Only fresh overflow slots enter the arena.
+    #[cfg(feature = "trial-replay")]
+    if size == crate::stage::damage_arena::LEN
+        && creating_damage()
+        && let Some(registry) = TRACKED.get()
+        && let Ok(mut live) = registry.lock()
+        && let Some(ptr) = live.damage.allocate()
+    {
+        // SAFETY: the registry owns the stable slot through deferred release.
+        unsafe {
+            live.register(ptr, size);
+            crate::stage::replay::spawns::record(ptr, size, live.sequence(), false);
+        }
+        count(|activity| {
+            activity.allocations += 1;
+            activity.allocated_bytes = activity.allocated_bytes.saturating_add(size);
+        });
+        return ptr.cast();
+    }
     // SAFETY: This forwards the original allocation call's size argument.
     let address = unsafe { (native.allocate)(size) };
     if !address.is_null() {
@@ -572,6 +596,12 @@ pub unsafe extern "C" fn prism_free(address: *mut c_void) {
             if tracing_damage() {
                 lab::damage_trace::decision(address.addr(), &registry, false);
             }
+            #[cfg(feature = "trial-replay")]
+            if registry.damage.index(address.addr()).is_some() {
+                registry.remove(address.cast());
+                count(|activity| activity.frees += 1);
+                return;
+            }
             registry.remove(address.cast());
         }
         count(|activity| activity.frees += 1)
@@ -610,6 +640,8 @@ pub(crate) unsafe fn release_retired(addresses: Vec<crate::stage::replay::retire
         // registration. Its original free was deferred exactly once.
         unsafe {
             match address {
+                #[cfg(feature = "trial-replay")]
+                Release::Damage(ptr) => lab::damage_trace::releasing(ptr),
                 Release::Object(ptr) => (native.free)(std::ptr::with_exposed_provenance_mut(ptr)),
                 Release::Array(ptr) => {
                     lab::release_array(std::ptr::with_exposed_provenance_mut(ptr))

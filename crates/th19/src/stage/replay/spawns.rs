@@ -106,6 +106,13 @@ pub(super) fn quarantine(addresses: BTreeSet<usize>, live: &Allocations) -> Resu
                 t.rewindable.push(b);
             }
         }
+        #[cfg(feature = "trial-replay")]
+        for &addr in &addresses {
+            if let Some(index) = live.damage.index(addr) {
+                report(json!({"event":"damage_quarantine","arena_slot":index,
+                    "serial":live.born(addr)}));
+            }
+        }
         t.discarded_bytes = bytes;
         t.discarded.extend(addresses);
         Ok(())
@@ -134,16 +141,24 @@ impl Tape {
         {
             return None;
         }
-        let index = self
-            .rewindable
-            .iter()
-            .rposition(|b| b.bytes.len() == len && b.array == array)?;
+        let index = self.rewindable.iter().rposition(|b| {
+            #[cfg(feature = "trial-replay")]
+            if live.damage.index(b.ptr.addr()).is_some() && !crate::native::creating_damage() {
+                return false;
+            }
+            b.bytes.len() == len && b.array == array
+        })?;
         let slot = &self.rewindable[index];
         let addr = slot.ptr.addr();
         if !self.discarded.contains(&addr) || live.is_array(addr) != array {
             return None;
         }
         let serial = live.reconstruct(addr, len, slot.serial)?;
+        #[cfg(feature = "trial-replay")]
+        if let Some(index) = live.damage.index(addr) {
+            report(json!({"event":"damage_reconstruct","arena_slot":index,
+                "serial":slot.serial,"next_serial":serial}));
+        }
         let mut birth = self.rewindable.swap_remove(index);
         birth.serial = serial;
         self.discarded.remove(&addr);
@@ -476,6 +491,10 @@ pub(crate) fn take(len: usize, registry: &Mutex<Allocations>, array: bool) -> Op
         let serial = *t.pending.as_ref()?.front()?;
         let b = t.entries.iter().find(|b| b.serial == serial)?;
         let live = registry.lock().ok()?;
+        #[cfg(feature = "trial-replay")]
+        if live.damage.index(b.ptr.addr()).is_some() && !crate::native::creating_damage() {
+            return None;
+        }
         if b.released.is_some()
             || b.bytes.len() != len
             || b.array != array
@@ -758,6 +777,30 @@ mod tests {
         live.remove(slots[3].as_mut_ptr());
         assert!(transient_groups(0, &live, &[3, 4]).is_none());
     }
+    #[cfg(feature = "trial-replay")]
+    #[test]
+    fn damage_arena_rejects_unrelated_same_size_constructors() {
+        let mut live = Allocations::default();
+        let ptr = live.damage.allocate().unwrap();
+        // SAFETY: the registry retains this arena throughout both passes.
+        unsafe {
+            live.register(ptr, 0xc8);
+            record(ptr, 0xc8, live.sequence(), false);
+        }
+        let serial = live.sequence();
+        let registry = Mutex::new(live);
+        begin(&[serial]).unwrap();
+        assert!(take(0xc8, &registry, false).is_none());
+        assert!(finish().is_err());
+        quarantine(BTreeSet::from([ptr.addr()]), &registry.lock().unwrap()).unwrap();
+        start_fresh(serial, true).unwrap();
+        begin(&[]).unwrap();
+        assert!(take(0xc8, &registry, false).is_none());
+        finish().unwrap();
+        finish_fresh(serial).unwrap();
+        assert!(discarded(ptr.addr()));
+    }
+
     #[test]
     fn a_dense_correction_can_reuse_more_than_64_discarded_slots() {
         let mut live = Allocations::default();

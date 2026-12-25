@@ -85,6 +85,8 @@ class HeapLifetimes:
     """Per-peer registry generations, not an inferred timeline across branches."""
     def __init__(self):
         self.generations = {}
+        self.arena = {}
+        self.latest = {}
         self.unlinked = Counter()
         self.issues = []
 
@@ -97,6 +99,17 @@ class HeapLifetimes:
 
     def record(self, row, caller=None):
         event = row['event']
+        if event in ('damage_quarantine', 'damage_reconstruct'):
+            item = self.arena.get((row['arena_slot'], row['serial']))
+            if item is None:
+                self.issues.append(dict(reason='unknown arena generation', event=row))
+            elif event == 'damage_quarantine':
+                item['quarantined'] = True
+            elif not item.get('quarantined') or 'next_serial' in item:
+                self.issues.append(dict(reason='unexpected arena reconstruction', event=row))
+            else:
+                item['next_serial'] = row['next_serial']
+            return
         if event == 'damage_population':
             if 'heap_generations' not in row:
                 if row.get('overflow'):
@@ -123,6 +136,19 @@ class HeapLifetimes:
             self.issues.append(dict(reason='event after heap release', event=row))
         if event == 'damage_birth':
             item['births'].append(dict(frame=row['frame'], caller=caller, size=row.get('size')))
+            if 'arena_slot' in row:
+                item['arena_slot'] = row['arena_slot']
+                slot = row['arena_slot']
+                if slot is not None:
+                    previous = self.latest.get(slot)
+                    if previous is not None and previous is not item:
+                        if previous['releases']:
+                            item['reused_after_release'] = previous['serial']
+                        elif previous.get('next_serial') != row['serial']:
+                            self.issues.append(dict(reason='arena reuse without release or reconstruction',
+                                                    event=row))
+                    self.latest[slot] = item
+                    self.arena[slot, row['serial']] = item
         elif event == 'damage_retire':
             item['retirements'].append(dict(frame=row['frame'], site=hex(row['site']),
                                             callback=row['callback'], decision=row.get('decision')))
@@ -154,7 +180,8 @@ def observe(lines, constructors):
         if not event.startswith('damage_'):
             continue
         probes[event] += 1
-        if event in ('damage_population', 'damage_retire', 'damage_release'):
+        if event in ('damage_population', 'damage_retire', 'damage_release',
+                     'damage_quarantine', 'damage_reconstruct'):
             heap_trace.record(row)
         if event == 'damage_population':
             pending.pop(row['side'], None)
@@ -244,6 +271,13 @@ def summary(report):
                         for field in ('births', 'captures', 'retirements', 'releases')}
             print(f"    generations {len(lifetimes)}: {evidence}, "
                   f"unlinked samples {dict(peer['unlinked_heap_samples'])}")
+            arena = [g for g in lifetimes if 'arena_slot' in g]
+            if arena:
+                print(f"    arena generations {sum(g['arena_slot'] is not None for g in arena)}, "
+                      f"native fallback {sum(g['arena_slot'] is None for g in arena)}, "
+                      f"reused after release {sum('reused_after_release' in g for g in arena)}, "
+                      f"quarantined {sum('quarantined' in g for g in arena)}, "
+                      f"reconstructed {sum('next_serial' in g for g in arena)}")
             for row in peer['damage']:
                 if row['storage'] == 'heap':
                     print(f"    P{row['side']+1} {row['caller']} heap births {row['births']} "

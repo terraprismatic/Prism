@@ -9,6 +9,10 @@ const RETIRE: usize = 0x120320;
 const COLLISION: usize = 0x11e670;
 const TEST_SITE: usize = 0x1205ac;
 pub(crate) static ENABLED: AtomicBool = AtomicBool::new(false);
+static ARENA: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    pub(in crate::native) static CREATING: Cell<bool> = const { Cell::new(false) };
+}
 
 pub(super) fn install(sites: &mut Vec<(layout::CallSite, *const ())>) {
     if std::env::var_os("PRISM_TRIAL_REPLAY").is_none()
@@ -16,7 +20,11 @@ pub(super) fn install(sites: &mut Vec<(layout::CallSite, *const ())>) {
     {
         return;
     }
-    ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
+    ENABLED.store(true, Ordering::Relaxed);
+    ARENA.store(
+        std::env::var_os("PRISM_DAMAGE_ARENA").as_deref() == Some(std::ffi::OsStr::new("1")),
+        Ordering::Relaxed,
+    );
     let mut add = |rva: usize, target: usize, hook: *const ()| {
         let mut instruction = [0xe8; 5];
         instruction[1..].copy_from_slice(&(target as i32 - rva as i32 - 5).to_le_bytes());
@@ -130,7 +138,10 @@ unsafe extern "fastcall" fn birth<const SITE: usize>(manager: usize, pc: usize) 
     // SAFETY: 11EAC0 takes only ECX and returns the initialized slot in EAX.
     let original: unsafe extern "thiscall" fn(usize) -> usize =
         unsafe { std::mem::transmute(base + CREATE) };
+    // The checked 11EAC0 routine has one scalar allocation, at 11EBBB.
+    let previous = CREATING.replace(ARENA.load(Ordering::Relaxed) && network_lab());
     let slot = unsafe { original(manager) };
+    CREATING.set(previous);
     if slot != 0 {
         let id = word(&LocalMemory, slot + 0x90);
         let mut event = json!({"event":"damage_birth","frame":frame(base),"site":SITE,
@@ -142,6 +153,9 @@ unsafe extern "fastcall" fn birth<const SITE: usize>(manager: usize, pc: usize) 
         {
             event["serial"] = json!(live.born(slot));
             event["size"] = json!(live.size(slot));
+            if ARENA.load(Ordering::Relaxed) {
+                event["arena_slot"] = json!(live.damage.index(slot));
+            }
         }
         report(event);
     }

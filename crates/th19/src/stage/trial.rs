@@ -7,6 +7,8 @@ use std::ptr;
 
 #[derive(Default)]
 pub(crate) struct Allocations {
+    #[cfg(all(feature = "trial-replay", windows, target_arch = "x86"))]
+    pub(crate) damage: damage_arena::Arena,
     #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
     pub(crate) pools: BTreeMap<usize, watch::Pool>,
     live: std::collections::HashMap<usize, (usize, usize, u64)>,
