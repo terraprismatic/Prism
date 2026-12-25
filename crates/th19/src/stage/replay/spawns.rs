@@ -16,6 +16,8 @@ struct Birth {
     released: Option<u64>,
     ptr: *mut u8,
     array: bool,
+    #[cfg(feature = "trial-replay")]
+    damage: bool,
     // Only ever copied back into the same allocation before construction.
     // Padding and freshly allocated storage need not be initialized.
     bytes: Box<[MaybeUninit<u8>]>,
@@ -103,14 +105,14 @@ pub(super) fn quarantine(addresses: BTreeSet<usize>, live: &Allocations) -> Resu
                 if live.size(addr) != Some(b.bytes.len()) || live.is_array(addr) != b.array {
                     return Err("wrong discarded allocation kind");
                 }
+                #[cfg(feature = "trial-replay")]
+                if b.damage {
+                    report(
+                        json!({"event":"damage_quarantine","arena_slot":live.damage.index(addr),
+                        "serial":b.serial}),
+                    );
+                }
                 t.rewindable.push(b);
-            }
-        }
-        #[cfg(feature = "trial-replay")]
-        for &addr in &addresses {
-            if let Some(index) = live.damage.index(addr) {
-                report(json!({"event":"damage_quarantine","arena_slot":index,
-                    "serial":live.born(addr)}));
             }
         }
         t.discarded_bytes = bytes;
@@ -143,7 +145,9 @@ impl Tape {
         }
         let index = self.rewindable.iter().rposition(|b| {
             #[cfg(feature = "trial-replay")]
-            if live.damage.index(b.ptr.addr()).is_some() && !crate::native::creating_damage() {
+            if b.damage != crate::native::creating_damage()
+                || (!b.damage && live.damage.index(b.ptr.addr()).is_some())
+            {
                 return false;
             }
             b.bytes.len() == len && b.array == array
@@ -170,9 +174,10 @@ impl Tape {
             std::ptr::copy_nonoverlapping(birth.bytes.as_ptr(), ptr.cast(), len);
         }
         #[cfg(feature = "trial-replay")]
-        if let Some(index) = live.damage.index(addr) {
-            report(json!({"event":"damage_reconstruct","arena_slot":index,
-                "serial":previous,"next_serial":serial,"zeroed":zeroed_damage(live, addr)}));
+        if birth.damage {
+            let slot = live.damage.index(addr);
+            report(json!({"event":"damage_reconstruct","arena_slot":slot,
+                "serial":previous,"next_serial":serial,"zeroed":slot.map(|_| zeroed_damage(live, addr))}));
         }
         self.remember(birth);
         Some(ptr)
@@ -306,6 +311,10 @@ pub(crate) unsafe fn record(ptr: *mut u8, len: usize, serial: u64, array: bool) 
             std::ptr::copy_nonoverlapping(ptr.cast(), bytes.as_mut_ptr(), len);
         }
         t.remember(Birth {
+            #[cfg(feature = "trial-replay")]
+            damage: !array
+                && len == crate::stage::damage_arena::LEN
+                && crate::native::creating_damage(),
             serial,
             released: None,
             ptr,
@@ -504,7 +513,9 @@ pub(crate) fn take(len: usize, registry: &Mutex<Allocations>, array: bool) -> Op
         let b = t.entries.iter().find(|b| b.serial == serial)?;
         let live = registry.lock().ok()?;
         #[cfg(feature = "trial-replay")]
-        if live.damage.index(b.ptr.addr()).is_some() && !crate::native::creating_damage() {
+        if b.damage != crate::native::creating_damage()
+            || (!b.damage && live.damage.index(b.ptr.addr()).is_some())
+        {
             return None;
         }
         if b.released.is_some()
@@ -526,9 +537,10 @@ pub(crate) fn take(len: usize, registry: &Mutex<Allocations>, array: bool) -> Op
             std::ptr::copy_nonoverlapping(b.bytes.as_ptr(), b.ptr.cast(), len);
         }
         #[cfg(feature = "trial-replay")]
-        if let Some(index) = live.damage.index(b.ptr.addr()) {
-            report(json!({"event":"damage_repeat","arena_slot":index,
-                "serial":serial,"zeroed":zeroed_damage(&live, b.ptr.addr())}));
+        if b.damage {
+            let slot = live.damage.index(b.ptr.addr());
+            report(json!({"event":"damage_repeat","arena_slot":slot,
+                "serial":serial,"zeroed":slot.map(|_| zeroed_damage(&live, b.ptr.addr()))}));
         }
         Some(b.ptr)
     })

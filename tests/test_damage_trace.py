@@ -99,6 +99,20 @@ class DamageTrace(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'two birth corrections'):
             check(windows[:1])
 
+    def test_fallback_reconstruction_tracks_serial_without_assuming_zeroes(self):
+        windows = self.birth_windows()
+        for _, rows, _ in windows:
+            for row in rows:
+                if 'arena_slot' in row:
+                    row['arena_slot'] = None
+                    row['arena_capacity'] = 1
+                if 'zeroed' in row:
+                    row['zeroed'] = None
+        self.assertEqual(len(trace['check_reconstruction'](windows)), 1)
+        windows[1][1][0]['arena_slot'] = 0
+        with self.assertRaises(ValueError):
+            trace['check_reconstruction'](windows)
+
     def test_identical_passes(self):
         self.assertEqual(self.check_window(), {(0x1010001, 17)})
 

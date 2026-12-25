@@ -87,6 +87,7 @@ class HeapLifetimes:
         self.generations = {}
         self.arena = {}
         self.latest = {}
+        self.capacity = None
         self.unlinked = Counter()
         self.issues = []
 
@@ -138,11 +139,25 @@ class HeapLifetimes:
             return
         if item['releases']:
             self.issues.append(dict(reason='event after heap release', event=row))
+        if 'arena_slot' in item and row.get('arena') is not None:
+            if row['arena'] != (item['arena_slot'] is not None):
+                self.issues.append(dict(reason='damage release allocator mismatch', event=row))
+            if event == 'damage_release' or row.get('decision') == 'immediate':
+                item['release_allocator'] = 'arena' if row['arena'] else 'native'
         if event == 'damage_birth':
             item['births'].append(dict(frame=row['frame'], caller=caller, size=row.get('size')))
             if 'arena_slot' in row:
-                item['arena_slot'] = row['arena_slot']
                 slot = row['arena_slot']
+                if item.get('arena_slot', slot) != slot:
+                    self.issues.append(dict(reason='damage generation changed storage', event=row))
+                item['arena_slot'] = slot
+                if 'arena_capacity' in row:
+                    if self.capacity is None:
+                        self.capacity = row['arena_capacity']
+                    if (row['arena_capacity'] != self.capacity or not 1 <= self.capacity <= 512
+                            or slot is not None and not 0 <= slot < self.capacity):
+                        self.issues.append(dict(reason='invalid arena capacity or slot', event=row))
+                self.arena[slot, row['serial']] = item
                 if slot is not None:
                     previous = self.latest.get(slot)
                     if previous is not None and previous is not item:
@@ -152,7 +167,6 @@ class HeapLifetimes:
                             self.issues.append(dict(reason='arena reuse without release or reconstruction',
                                                     event=row))
                     self.latest[slot] = item
-                    self.arena[slot, row['serial']] = item
         elif event == 'damage_retire':
             item['retirements'].append(dict(frame=row['frame'], site=hex(row['site']),
                                             callback=row['callback'], decision=row.get('decision')))
@@ -226,6 +240,7 @@ def observe(lines, constructors):
     for group, pairs in distinct.items():
         counts[group]['distinct_birth_pairs'] = len(pairs)
     return dict(picks=picks, probes=probes, issues=issues + heap_trace.issues,
+                arena_capacity=heap_trace.capacity,
                 heap_lifetimes=list(heap_trace.generations.values()),
                 unlinked_heap_samples=heap_trace.unlinked,
                 damage=[dict(side=side, caller=caller, storage=storage, **events)
@@ -241,6 +256,43 @@ def paired(path, index):
         with verify['open_log'](path, role) as lines:
             peers[role] = observe(lines, index['damage_records']['constructors'])
     return dict(match=ids[0], round=1, peers=peers)
+
+
+def completed_worlds(path, seat):
+    rounds = []
+    for _, worlds, _, finish in verify['rounds'](path, seat):
+        if not finish or not worlds:
+            raise ValueError(f'incomplete baseline comparison: {path} round {len(rounds)+1}')
+        rounds.append(worlds)
+    if not rounds:
+        raise ValueError(f'no complete rounds in {path}')
+    return rounds
+
+
+def check_capacity(trial, path, baseline):
+    """Require complete fixture evidence; do not accept matching prefixes."""
+    capacities = {p['arena_capacity'] for p in trial['peers'].values()}
+    if len(capacities) != 1 or None in capacities:
+        raise ValueError(f"{trial['match']}: missing or different arena capacities")
+    for seat, role in enumerate(('host', 'guest')):
+        peer = trial['peers'][role]
+        label = f"{trial['match']} {role}"
+        if peer['issues'] or peer['unlinked_heap_samples']:
+            raise ValueError(f'{label}: inconsistent or unlinked damage evidence')
+        for item in peer['heap_lifetimes']:
+            if ('arena_slot' not in item or not item['births']
+                    or bool(item.get('quarantined')) == bool(item.get('release_allocator'))):
+                raise ValueError(f"{label}: unresolved damage generation {item['serial']}")
+        actual = completed_worlds(path, seat)
+        if len(actual) != len(baseline):
+            raise ValueError(f'{label}: round count differs from baseline')
+        for number, (expected, observed) in enumerate(zip(baseline, actual), 1):
+            if len(expected) != len(observed):
+                raise ValueError(f'{label}: round {number} finalized length differs from baseline')
+            for update, (a, b) in enumerate(zip(expected, observed), 1):
+                if a != b:
+                    raise ValueError(f'{label}: round {number} update {update} differs from baseline')
+    trial['matched_worlds_per_peer'] = list(map(len, baseline))
 
 
 def summary(report):
@@ -268,6 +320,8 @@ def summary(report):
         print(f"  {name}: {', '.join(sites) or '-'}")
     for trial in report['trials']:
         print(f"Match {trial['match']} round 1 (samples include resimulation)")
+        if 'matched_worlds_per_peer' in trial:
+            print(f"  baseline worlds matched per peer by round: {trial['matched_worlds_per_peer']}")
         for role, peer in trial['peers'].items():
             print(f"  {role}: {len(peer['issues'])} issues, {dict(peer['probes'])}")
             lifetimes = peer['heap_lifetimes']
@@ -277,6 +331,9 @@ def summary(report):
                   f"unlinked samples {dict(peer['unlinked_heap_samples'])}")
             arena = [g for g in lifetimes if 'arena_slot' in g]
             if arena:
+                if peer['arena_capacity'] is not None:
+                    routes = Counter(g['release_allocator'] for g in arena if 'release_allocator' in g)
+                    print(f"    capacity {peer['arena_capacity']}, release paths {dict(routes)}")
                 print(f"    arena generations {sum(g['arena_slot'] is not None for g in arena)}, "
                       f"native fallback {sum(g['arena_slot'] is None for g in arena)}, "
                       f"reused after release {sum('reused_after_release' in g for g in arena)}, "
@@ -295,11 +352,20 @@ if __name__ == '__main__':
     parser.add_argument('index', type=Path)
     parser.add_argument('archives', nargs='*', type=Path, help='paired trial ZIPs')
     parser.add_argument('--json', type=Path, help='write a new detailed report')
+    parser.add_argument('--arena-baseline', type=Path,
+                        help='require complete damage lifetimes and compare both peers to this host ZIP')
     args = parser.parse_args()
+    if args.arena_baseline and not args.archives:
+        parser.error('--arena-baseline requires paired trial archives')
     try:
         index = json.loads(args.index.read_text(encoding='utf8'))
         report = inventory(index)
         report['trials'] = [paired(path, index) for path in args.archives]
+        if args.arena_baseline:
+            report['baseline_match'] = verify['match_id'](args.arena_baseline, 'host')
+            baseline = completed_worlds(args.arena_baseline, 0)
+            for trial, path in zip(report['trials'], args.archives):
+                check_capacity(trial, path, baseline)
         if args.json:
             with args.json.open('x', encoding='utf8') as out:
                 json.dump(report, out, indent=2)

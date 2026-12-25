@@ -111,9 +111,10 @@ def check_reconstruction(windows):
         for row in rows:
             event = row['event']
             if event in ('damage_reconstruct', 'damage_repeat'):
-                if row.get('zeroed') is not True or pending is not None:
-                    raise ValueError('missing clean constructor image')
                 slot, serial = row['arena_slot'], row['serial']
+                # Native fallback restores opaque allocator bytes, not a zero image.
+                if pending is not None or (slot is not None and row.get('zeroed') is not True):
+                    raise ValueError('missing clean constructor image')
                 if event == 'damage_reconstruct':
                     if auditing or row['next_serial'] <= serial:
                         raise ValueError('invalid reconstruction serial or order')
@@ -125,7 +126,8 @@ def check_reconstruction(windows):
             elif event == 'damage_birth' and row['id'] & HEAP:
                 identity = row.get('arena_slot'), row.get('serial')
                 needs_image = pending is not None or auditing or number == 2
-                if (None in identity or row.get('size') != 0xc8 or discarded
+                if ('arena_slot' not in row or identity[1] is None or row.get('size') != 0xc8 or discarded
+                        or (identity[0] is None and not row.get('arena_capacity'))
                         or not marker['from'] < row['frame'] <= marker['native_frame']
                         or (needs_image and pending != identity)):
                     raise ValueError('arena birth does not match constructor image')
@@ -149,7 +151,8 @@ def check_reconstruction(windows):
             raise ValueError('second correction did not reconstruct the quarantined births')
         adopted = {(r['arena_slot'], r['serial']) for r in births}
         if (len(discarded) != len(births) or len(adopted) != len(births)
-                or {slot for slot, _ in discarded} & {slot for slot, _ in adopted}):
+                or discarded & adopted
+                or {s for s, _ in discarded if s is not None} & {s for s, _ in adopted if s is not None}):
             raise ValueError('incomplete birth quarantine')
         prior, logical = discarded, current
     return logical
@@ -363,7 +366,7 @@ def summarize(lines, audit, frames, rewind_index=None, pressure=False, collision
         if birth_marker:
             raise ValueError('unfinished birth correction')
         reconstructed = check_reconstruction(birth_windows)
-        print(f'rewind {reconstruct_index} reconstructed and repeated {len(reconstructed)} arena births')
+        print(f'rewind {reconstruct_index} reconstructed and repeated {len(reconstructed)} overflow births')
     if rewind_index is not None:
         if not repeated or not repeated.issubset(handoffs):
             raise ValueError("missing audited rewind or delayed handoff")

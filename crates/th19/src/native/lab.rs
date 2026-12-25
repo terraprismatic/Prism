@@ -695,7 +695,11 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
     {
         return false;
     }
-    TRACKED.get_or_init(|| Mutex::new(Allocations::default()));
+    let _registry = TRACKED.get_or_init(|| Mutex::new(Allocations::default()));
+    #[cfg(feature = "trial-replay")]
+    if !damage_trace::configure_arena(_registry) {
+        return false;
+    }
     #[cfg(feature = "scope-audit")]
     let scope_test = config.bridge.map(|_| scope::audit::reference());
     // Only change the destination of these existing game calls during

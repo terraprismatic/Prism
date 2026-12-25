@@ -634,14 +634,14 @@ pub(crate) unsafe fn release_retired(addresses: Vec<crate::stage::replay::retire
         if tracing_damage()
             && let Release::Object(ptr) = &address
         {
-            lab::damage_trace::releasing(*ptr);
+            lab::damage_trace::releasing(*ptr, false);
         }
         // SAFETY: The registry exposed this allocation's provenance on
         // registration. Its original free was deferred exactly once.
         unsafe {
             match address {
                 #[cfg(feature = "trial-replay")]
-                Release::Damage(ptr) => lab::damage_trace::releasing(ptr),
+                Release::Damage(ptr) => lab::damage_trace::releasing(ptr, true),
                 Release::Object(ptr) => (native.free)(std::ptr::with_exposed_provenance_mut(ptr)),
                 Release::Array(ptr) => {
                     lab::release_array(std::ptr::with_exposed_provenance_mut(ptr))

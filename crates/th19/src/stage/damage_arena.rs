@@ -16,11 +16,23 @@ pub(crate) struct Arena {
 }
 
 impl Arena {
+    pub(crate) fn configure(&mut self, capacity: usize) -> bool {
+        if !(1..=CAPACITY).contains(&capacity) || !self.slots.is_empty() {
+            return false;
+        }
+        self.slots = (0..capacity)
+            .map(|_| Slot(UnsafeCell::new([0; LEN])))
+            .collect();
+        true
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+
     pub(crate) fn allocate(&mut self) -> Option<*mut u8> {
         if self.slots.is_empty() {
-            self.slots = (0..CAPACITY)
-                .map(|_| Slot(UnsafeCell::new([0; LEN])))
-                .collect();
+            self.configure(CAPACITY);
         }
         let index = if let Some(index) = self.ready.pop() {
             index
@@ -51,6 +63,26 @@ impl Arena {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trial_limits_are_fixed_and_exhaustion_does_not_move_slots() {
+        for capacity in [1, 4, 8, 10, 16, 32, CAPACITY] {
+            let mut arena = Arena::default();
+            assert!(!arena.configure(0));
+            assert!(!arena.configure(CAPACITY + 1));
+            assert!(arena.configure(capacity));
+            let first = arena.allocate().unwrap();
+            assert!(!arena.configure(CAPACITY));
+            for _ in 1..capacity {
+                assert!(arena.allocate().is_some());
+            }
+            assert!(arena.allocate().is_none());
+            assert_eq!(arena.capacity(), capacity);
+            arena.collected(0);
+            assert_eq!(arena.allocate(), Some(first));
+            assert!(arena.allocate().is_none());
+        }
+    }
 
     #[test]
     fn slots_are_aligned_bounded_and_cleared_only_on_reuse() {

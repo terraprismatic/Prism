@@ -14,6 +14,24 @@ thread_local! {
     pub(in crate::native) static CREATING: Cell<bool> = const { Cell::new(false) };
 }
 
+pub(super) fn configure_arena(registry: &Mutex<Allocations>) -> bool {
+    if !ARENA.load(Ordering::Relaxed) {
+        return true;
+    }
+    let Some(value) = std::env::var_os("PRISM_DAMAGE_CAPACITY") else {
+        return true;
+    };
+    let capacity = value.to_str().and_then(|text| text.parse::<usize>().ok());
+    if let Some(limit) = capacity
+        && let Ok(mut live) = registry.lock()
+        && live.damage.configure(limit)
+    {
+        return true;
+    }
+    report(json!({"event":"invalid_damage_capacity","capacity":capacity}));
+    false
+}
+
 pub(super) fn install(sites: &mut Vec<(layout::CallSite, *const ())>) {
     if std::env::var_os("PRISM_TRIAL_REPLAY").is_none()
         || std::env::var_os("PRISM_DAMAGE_TRACE").is_none()
@@ -155,6 +173,7 @@ unsafe extern "fastcall" fn birth<const SITE: usize>(manager: usize, pc: usize) 
             event["size"] = json!(live.size(slot));
             if ARENA.load(Ordering::Relaxed) {
                 event["arena_slot"] = json!(live.damage.index(slot));
+                event["arena_capacity"] = json!(live.damage.capacity());
             }
         }
         report(event);
@@ -167,6 +186,7 @@ struct Pending {
     slot: usize,
     id: u32,
     serial: Option<u64>,
+    arena: Option<bool>,
     decision: &'static str,
 }
 
@@ -186,6 +206,7 @@ pub(in crate::native) fn decision(slot: usize, live: &Allocations, deferred: boo
         return;
     };
     item.serial = live.born(slot);
+    item.arena = Some(live.damage.index(slot).is_some());
     item.decision = if deferred { "deferred" } else { "immediate" };
     CURRENT.set(Some(item));
     HELD.with_borrow_mut(|held| {
@@ -197,10 +218,10 @@ pub(in crate::native) fn decision(slot: usize, live: &Allocations, deferred: boo
     });
 }
 
-pub(in crate::native) fn releasing(slot: usize) {
+pub(in crate::native) fn releasing(slot: usize, arena: bool) {
     if let Some(item) = HELD.with_borrow_mut(|held| held.remove(&slot)) {
         report(json!({"event":"damage_release","frame":frame(lab_base()),
-            "id":item.id,"serial":item.serial}));
+            "id":item.id,"serial":item.serial,"arena":arena}));
     }
 }
 
@@ -213,6 +234,7 @@ fn later_unrelated_free_cancels_rejected_damage_attribution() {
     // SAFETY: The buffer remains live through both simulated releases.
     unsafe { live.register(ptr, data.len()) };
     CURRENT.set(Some(Pending {
+        arena: None,
         slot,
         id: 0x1014298,
         serial: None,
@@ -245,6 +267,7 @@ unsafe extern "thiscall" fn retire<const SITE: usize>(slot: usize) {
         return unsafe { original(slot) };
     }
     let previous = CURRENT.replace(Some(Pending {
+        arena: None,
         slot,
         id,
         serial: None,
@@ -254,7 +277,7 @@ unsafe extern "thiscall" fn retire<const SITE: usize>(slot: usize) {
     if let Some(item) = CURRENT.replace(previous) {
         report(
             json!({"event":"damage_retire","frame":frame(base),"site":SITE,
-            "id":id,"callback":callback,"decision":item.decision,"serial":item.serial}),
+            "id":id,"callback":callback,"decision":item.decision,"serial":item.serial,"arena":item.arena}),
         );
     }
 }

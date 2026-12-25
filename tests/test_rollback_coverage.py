@@ -2,8 +2,26 @@ import json
 from pathlib import Path
 import runpy
 import unittest
+from unittest.mock import patch
 
 coverage = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/rollback-coverage.py'))
+
+
+class CapacityComparison(unittest.TestCase):
+    def test_rejects_unfinished_or_different_guest_worlds(self):
+        lifetime = dict(arena_slot=None, births=[{'size': 200}], release_allocator='native', serial=1)
+        peer = dict(arena_capacity=1, issues=[], unlinked_heap_samples={}, heap_lifetimes=[lifetime])
+        trial = dict(match='fixture', peers=dict(host=peer, guest=peer))
+        worlds = [{'frame': 1}, {'frame': 2}]
+        complete = [(None, worlds, None, {'matched': 2})]
+        for guest in ([(None, worlds, None, None)], [(None, worlds[:1], None, {'matched': 1})],
+                      [(None, worlds[::-1], None, {'matched': 2})], complete * 2):
+            with patch.dict(coverage['verify'], rounds=lambda path, seat: guest if seat else complete):
+                with self.assertRaises(ValueError):
+                    coverage['check_capacity'](trial, None, [worlds])
+        with patch.dict(coverage['verify'], rounds=lambda path, seat: complete):
+            coverage['check_capacity'](trial, None, [worlds])
+            self.assertEqual(trial['matched_worlds_per_peer'], [2])
 
 
 class Inventory(unittest.TestCase):
@@ -99,6 +117,22 @@ class DamageEvidence(unittest.TestCase):
         self.assertEqual(result['heap_lifetimes'][1]['reused_after_release'], 7)
         early = self.trace(birth, retire, reuse)
         self.assertEqual(early['issues'][0]['reason'], 'arena reuse without release or reconstruction')
+
+    def test_native_fallback_serials_and_release_ownership(self):
+        birth = dict(self.birth, arena_slot=None, arena_capacity=1, serial=7)
+        retire = dict(self.retire, serial=7, decision='deferred', arena=False)
+        release = dict(event='damage_release', frame=10193, id=retire['id'], serial=7, arena=False)
+        trace = self.trace(birth, dict(event='damage_repeat', arena_slot=None, serial=7, zeroed=None),
+                           retire, release)
+        self.assertEqual(trace['issues'], [])
+        self.assertEqual(trace['arena_capacity'], 1)
+        self.assertEqual(trace['heap_lifetimes'][0]['release_allocator'], 'native')
+        self.assertEqual(trace['heap_lifetimes'][0]['repeat_samples'], 1)
+        for slot, route in [(None, True), (0, False)]:
+            trace = self.trace(dict(birth, arena_slot=slot), dict(retire, arena=not route),
+                               dict(release, arena=route))
+            self.assertEqual(trace['issues'][0]['reason'], 'damage release allocator mismatch')
+        self.assertTrue(self.trace(dict(birth, arena_slot=1))['issues'])
 
     def test_legacy_probes_do_not_imply_generation_identity(self):
         capture = dict(event='damage_population', side=1, overflow=1)

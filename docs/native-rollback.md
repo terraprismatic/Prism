@@ -715,9 +715,60 @@ addresses, slot indices or serials, must match between peers.
   peer fell back to native allocation. Both matched the finalized host
   worlds of `a9b39c8508a7a6f3` across all three rounds (17,035 each).
 
-Next stress bounded capacity and fallback with simultaneous retained and
-quarantined slots. No same-update heap hit or long-run reclamation was
-verified by the reconstruction probe.
+#### Damage capacity and native fallback
+
+With the reconstruction settings above, set `PRISM_DAMAGE_CAPACITY` to
+an integer from 1 through 512 before launching the paired trial. An explicit
+limit allocates that many slots at startup and cannot be changed once set.
+Invalid limits fail arena initialization. Unset uses the lazy 512-slot
+arena. Without the traced trial arena the limit has no effect.
+
+Run the reconstruction and retirement verifier above on each archive, then
+compare complete runs to a full-log native-heap host archive:
+
+```text
+python scripts/rollback-coverage.py INDEX.json PAIRED.zip --arena-baseline BASELINE.zip --json REPORT.json
+```
+
+Additional paired ZIPs can follow the first one. The comparison requires
+first-round damage generations to have a birth and either a quarantine or
+an observed release route. It checks both peers' entire finalized world
+sequences against the baseline host, including round and update counts.
+A null `arena_slot` under an explicit `arena_capacity` denotes native
+storage. Track this by serial, never by the null slot. Native constructor
+bytes are opaque, not necessarily zero. The audit repeat must still match
+constructor identity, captured generations and checkpoint bytes. The
+release route is recorded at the immediate decision or deferred handoff.
+
+Source `384e6f4c86f094bc`, adapter `20fd91ab230c9146`, baseline
+`a9b39c8508a7a6f3`. Counts below are first-round native-backed generations,
+including reconstruction and rejected predictions, not simultaneous demand.
+
+| Slots | Match | Host native | Guest native |
+| ---: | --- | ---: | ---: |
+| 1 | `1dfcdcbdbf9039b3` | 43 | 51 |
+| 4 | `68fef799a0a7ae87` | 37 | 36 |
+| 8 | `163529f7f8efc5d9` | 28 | 22 |
+| 10 | `840d87d9f4eabfe2` | 12 | 20 |
+| 16 | `c169dd13a00b8e3d` | 4 | 8 |
+| 32 | `b72cfeec13127cbe` | 0 | 0 |
+| 512 | `6b1375710a41cf6c` | 0 | 0 |
+
+Both peers in every row matched all 13,994 + 1,150 + 1,891 finalized
+worlds. Each reconstructed ten overflow births at 13910 and repeated eight
+deferred hits at 13922. No observed release crossed allocators. In the
+four-slot run all 403 host-only birth collision queries came from later
+quarantined generations (135 at 10172 and 268 at 10173). The first
+16-slot attempt `720329ba78ae8a5f` matched round one but stopped at round
+two setup: equal seeds, RNG B 2135589394 vs 1702655079, ten draws apart.
+The retry above does not resolve this rematch discrepancy.
+
+The 32- and 512-slot trials used 20 distinct slots per peer. Ten live
+records alone do not bound demand during correction. Every run had ten
+quarantined generations per peer without a subsequent reconstruction in
+round one. Next measure retained storage across repeated bursts and resets
+before deciding when to reclaim it. This fixture does not establish a
+production capacity or safe reclamation for same-update heap hits.
 
 ## What the allocator hooks actually cover
 
