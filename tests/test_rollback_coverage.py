@@ -1,0 +1,77 @@
+import json
+from pathlib import Path
+import runpy
+import unittest
+
+coverage = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/rollback-coverage.py'))
+
+
+class Inventory(unittest.TestCase):
+    def test_wrappers_and_named_tasks(self):
+        calls = {target: {} for target in coverage['OPERATIONS']}
+        calls['0xd6b50']['0x10'] = None
+        calls['0x633bd'] = {'0xd6ba2': 'ALLOCATE', '0x11': None}
+        tasks = {'reset': {'witnesses': {'0x10': []}}, '19': {'witnesses': {'0x11': []}}}
+        sites = coverage['memory_sites'](dict(direct_calls=calls, tasks=tasks))
+        self.assertEqual(sites['0x10']['tasks'], ['reset'])
+        self.assertEqual(sites['0x10']['wrapper_hook'], '0xd6ba2')
+        self.assertIsNone(sites['0x10']['hook'])
+        self.assertNotIn('wrapper_hook', sites['0x11'])
+        self.assertEqual(sites['0x11']['tasks'], ['19'])
+
+    def test_recursive_calls_stop_at_system_boundaries(self):
+        methods = {'a': {'calls': {'1': 'b', '2': '0x2540'}},
+                   'b': {'calls': {'3': 'a', '4': 'c', '5': 'DWORD PTR [eax]'}},
+                   'c': {'calls': {'6': '0x2540'}}}
+        damage = dict(sites=dict(allocate=[], collect=[], retire=[], shot_allocate=[]),
+                      constructors={'site': {'callers': ['4']}})
+        result = coverage['systems'](dict(methods=methods, damage_records=damage), {}, 'a')
+        self.assertEqual(result, {'rng': ['2'], 'damage_birth': ['4']})
+
+
+class DamageEvidence(unittest.TestCase):
+    birth = dict(event='damage_birth', frame=10172, id=0x1014298, site=0x11f339,
+                 return_rva=0x14ef50)
+    collision = dict(event='damage_collision', frame=10172, id=0x1014298, preview=0, hit=True)
+    retire = dict(event='damage_retire', frame=10172, id=0x1014298, site=0x14fc47, callback=1)
+
+    def trace(self, *rows):
+        constructors = {'0x11f339': dict(entry='0x11f320', callers=['0x14ef4b'])}
+        return coverage['observe'](map(json.dumps, rows), constructors)
+
+    def test_overlap_and_retirement_on_one_branch(self):
+        other = dict(event='damage_population', side=0)
+        row, = self.trace(self.birth, other, self.collision, self.retire)['damage']
+        self.assertEqual(row, dict(side=1, storage='heap', caller='0x14ef4b', births=1,
+                                   distinct_birth_pairs=1, same_update_retirements=1,
+                                   overlap_then_default_hit=1))
+
+    def test_resimulation_repeats_samples_not_distinct_pairs(self):
+        row, = self.trace(self.birth, self.collision, dict(event='network_corrected'),
+                          self.birth, self.retire)['damage']
+        self.assertEqual(row['births'], 2)
+        self.assertEqual(row['distinct_birth_pairs'], 1)
+        self.assertNotIn('overlap_then_default_hit', row)
+
+    def test_cannot_join_branches_or_captures(self):
+        for event in ('network_tick', 'network_corrected', 'damage_rewind', 'damage_population'):
+            with self.subTest(event=event):
+                row, = self.trace(self.birth, self.collision, dict(event=event, side=1), self.retire)['damage']
+                self.assertNotIn('same_update_retirements', row)
+
+    def test_preview_or_miss_is_not_a_dispatch_overlap(self):
+        for test in (dict(self.collision, preview=1), dict(self.collision, hit=False)):
+            row, = self.trace(self.birth, test, self.retire)['damage']
+            self.assertNotIn('overlap_then_default_hit', row)
+            self.assertEqual(row['same_update_retirements'], 1)
+
+    def test_unknown_caller_and_unsupported_class_are_reported(self):
+        unknown = dict(self.birth, return_rva=5)
+        unsupported = dict(event='unsupported_attack', class_rva=1)
+        result = self.trace(unknown, unsupported, dict(event='round_reset', round=2), self.birth)
+        self.assertEqual(result['issues'], [unknown, unsupported])
+        self.assertEqual(result['damage'], [])
+
+
+if __name__ == '__main__':
+    unittest.main()

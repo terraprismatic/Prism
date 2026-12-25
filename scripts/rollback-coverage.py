@@ -1,0 +1,208 @@
+"""Report static TH19 snapshot evidence and optional paired trial observations."""
+import argparse
+from collections import Counter, defaultdict
+import json
+from pathlib import Path
+import runpy
+import zipfile
+
+scripts = Path(__file__).parent
+audit = runpy.run_path(str(scripts / 'audit-rollback.py'))
+verify = runpy.run_path(str(scripts / 'verify-versus.py'))
+HEAP = 0x1000000
+OPERATIONS = {'0xd6b50': 'object', '0xd7440': 'array', '0x633bd': 'object',
+              '0x7a4d0': 'array', '0x6338c': 'delete', '0x633ed': 'free', '0x7a4db': 'free'}
+WRAPPERS = {'0xd6b50': '0xd6ba2', '0xd7440': '0xd7464'}
+
+
+def memory_sites(index):
+    sites = {}
+    for target, operation in OPERATIONS.items():
+        for site, hook in index['direct_calls'][target].items():
+            sites[site] = dict(target=target, operation=operation, hook=hook, tasks=[])
+    for priority, task in index['tasks'].items():
+        for site in sites.keys() & task['witnesses'].keys():
+            sites[site]['tasks'].append(priority)
+    for row in sites.values():
+        row['tasks'].sort()
+        inner = WRAPPERS.get(row['target'])
+        if inner and sites[inner]['hook']:
+            row['wrapper_hook'] = inner
+    return sites
+
+
+def systems(index, sites, root):
+    # Stop at management boundaries: e.g. a delete forwarding to free is one edge.
+    damage = index['damage_records']['sites']
+    kinds = {site: 'damage_' + kind for kind in ('allocate', 'collect', 'retire', 'shot_allocate')
+             for site in damage[kind]}
+    kinds.update({pc: 'damage_birth' for ctor in index['damage_records']['constructors'].values()
+                  for pc in ctor['callers']})
+    rng = {hex(pc) for pc in audit['RNG_HELPERS']} | {'0x2540'}
+    found = defaultdict(set)
+    pending, seen = [root], set()
+    while pending:
+        entry = pending.pop()
+        if entry in seen:
+            continue
+        seen.add(entry)
+        for site, target in index['methods'][entry]['calls'].items():
+            if site in sites:
+                found[sites[site]['operation']].add(site)
+            elif target in rng:
+                found['rng'].add(site)
+            elif site in kinds:
+                found[kinds[site]].add(site)
+            elif target in index['methods']:
+                pending.append(target)
+    return {kind: sorted(values) for kind, values in sorted(found.items())}
+
+
+def inventory(index):
+    if index['sha256'] != audit['SHA256']:
+        raise ValueError('expected a stock TH19 v1.10c audit index')
+    sites = memory_sites(index)
+    classes = []
+    for family, key in [('cards', 'id'), ('lasers', 'opcode')]:
+        for row in index[family]['classes']:
+            classes.append(dict(family=family, key=row[key], vtable=row['vtable'], size=row['size'],
+                                layout='matched' if row['captured_layout'] else 'absent',
+                                stock_opcode=row.get('stock'), delete=row['sized_delete']))
+    characters = {}
+    for name, slots in index['roster'].items():
+        roots = dict(index['charges']['controllers'][name])
+        for kind, row in slots.items():
+            roots[kind] = row['entry']
+            if 'release_hook' in row:
+                classes.append(dict(family=kind, key=name, vtable=row['vtable'], size=row['size'],
+                                    layout='declared', release_hook=row['release_hook']))
+        characters[name] = {role: dict(entry=entry, sites=systems(index, sites, entry))
+                            for role, entry in roots.items()}
+    return dict(sha256=index['sha256'], classes=classes, characters=characters, memory_sites=sites)
+
+
+def observe(lines, constructors):
+    counts = defaultdict(Counter)
+    distinct = defaultdict(set)
+    issues = []
+    pending = defaultdict(dict)
+    picks = []
+    probes = Counter()
+    for line in lines:
+        row = json.loads(line)
+        event = row['event']
+        if event in ('round_seed', 'round_reset', 'network_start') and row.get('round', 1) > 1:
+            break
+        if event == 'network_start':
+            picks = row.get('picks', [])
+        if event.startswith('unsupported_') or event == 'unaccounted':
+            issues.append(row)
+        if event in ('network_tick', 'network_corrected', 'damage_rewind'):
+            pending.clear()
+        if not event.startswith('damage_'):
+            continue
+        probes[event] += 1
+        if event == 'damage_population':
+            pending.pop(row['side'], None)
+        elif event in ('damage_birth', 'damage_retire', 'damage_inline_retire', 'damage_collision'):
+            key = row['id']
+            side = (key >> 16) & 15
+            heap = bool(key & HEAP)
+            if event == 'damage_birth':
+                site = hex(row['site'])
+                ctor = constructors.get(site)
+                caller = site if ctor and ctor['entry'] is None else hex(row['return_rva'] - 5)
+                if not ctor or (ctor['entry'] is not None and caller not in ctor['callers']):
+                    issues.append(row)
+                    pending[side].pop(key, None)
+                    continue
+                group = side, caller, 'heap' if heap else 'inline'
+                distinct[group].add((row['frame'], key))
+                bucket = counts[group]
+                bucket['births'] += 1
+                pending[side][key] = (row['frame'], bucket, False)
+                continue
+            birth = pending[side].get(key)
+            if not birth or birth[0] != row['frame']:
+                continue
+            frame, bucket, overlap = birth
+            if event == 'damage_collision':
+                if row['preview'] == 0 and row['hit'] is True:
+                    pending[side][key] = frame, bucket, True
+            else:
+                if heap != (event == 'damage_retire'):
+                    raise ValueError('damage storage tag disagrees with retirement probe')
+                pending[side].pop(key)
+                bucket['same_update_retirements'] += 1
+                if overlap and row['site'] == 0x14fc47 and row['callback'] == 1:
+                    bucket['overlap_then_default_hit'] += 1
+    for group, pairs in distinct.items():
+        counts[group]['distinct_birth_pairs'] = len(pairs)
+    return dict(picks=picks, probes=probes, issues=issues,
+                damage=[dict(side=side, caller=caller, storage=storage, **events)
+                        for (side, caller, storage), events in sorted(counts.items())])
+
+
+def paired(path, index):
+    ids = [verify['match_id'](path, role) for role in ('host', 'guest')]
+    if not ids[0] or ids[0] != ids[1]:
+        raise ValueError('expected paired logs from the same match')
+    peers = {}
+    for role in ('host', 'guest'):
+        with verify['open_log'](path, role) as lines:
+            peers[role] = observe(lines, index['damage_records']['constructors'])
+    return dict(match=ids[0], round=1, peers=peers)
+
+
+def summary(report):
+    print('Snapshot layouts:', dict(Counter(r['layout'] for r in report['classes'])))
+    for row in report['classes']:
+        if row['layout'] == 'absent':
+            print('  absent:', row['family'], row['key'], row['vtable'], row['size'], 'bytes',
+                  '(not a stock opcode)' if row['stock_opcode'] is False else '')
+    groups = Counter()
+    for row in report['memory_sites'].values():
+        status = 'direct' if row['hook'] else 'wrapper' if 'wrapper_hook' in row else 'review'
+        groups[row['operation'], status] += 1
+    print('Call sites (configured hooks, not restore verification):')
+    for op in sorted(set(OPERATIONS.values())):
+        print(f"  {op}: {groups[op, 'direct']} direct, {groups[op, 'wrapper']} via wrapper, "
+              f"{groups[op, 'review']} review")
+    print('Allocation review candidates with task witnesses:')
+    for site, row in report['memory_sites'].items():
+        if (row['operation'] in ('object', 'array') and row['tasks']
+                and not row['hook'] and 'wrapper_hook' not in row):
+            print(f"  {site} -> {row['target']} from {', '.join(row['tasks'])}")
+    print('Character controller update paths (static; see JSON for other roles):')
+    for name, roles in report['characters'].items():
+        sites = roles['update']['sites']
+        print(f"  {name}: {', '.join(sites) or '-'}")
+    for trial in report['trials']:
+        print(f"Match {trial['match']} round 1 (samples include resimulation)")
+        for role, peer in trial['peers'].items():
+            print(f"  {role}: {len(peer['issues'])} issues, {dict(peer['probes'])}")
+            for row in peer['damage']:
+                if row['storage'] == 'heap':
+                    print(f"    P{row['side']+1} {row['caller']} heap births {row['births']} "
+                          f"({row['distinct_birth_pairs']} distinct frame/ID pairs), "
+                          f"same-update retirements {row.get('same_update_retirements', 0)}, "
+                          f"overlap then default hit {row.get('overlap_then_default_hit', 0)}")
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('index', type=Path)
+    parser.add_argument('archives', nargs='*', type=Path, help='paired trial ZIPs')
+    parser.add_argument('--json', type=Path, help='write a new detailed report')
+    args = parser.parse_args()
+    try:
+        index = json.loads(args.index.read_text(encoding='utf8'))
+        report = inventory(index)
+        report['trials'] = [paired(path, index) for path in args.archives]
+        if args.json:
+            with args.json.open('x', encoding='utf8') as out:
+                json.dump(report, out, indent=2)
+                out.write('\n')
+        summary(report)
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile) as error:
+        parser.exit(1, f'Coverage report failed: {error}\n')

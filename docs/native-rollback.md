@@ -581,6 +581,42 @@ for projectile rollback during play. Compare the branch decisions and
 draw counts alongside the projectile pool, even if the visible result
 looks cosmetic.
 
+## Phase 2 coverage report
+
+Generate a fresh index as above after changing snapshot tables or hooks.
+The report reads the index, not the running adapter. Run the first command
+for static coverage only or the second with one or more paired trial ZIPs
+(each containing both peer logs). Use a new output path for each report.
+
+```powershell
+python scripts/rollback-coverage.py target/rollback-index.json
+python scripts/rollback-coverage.py target/rollback-index.json PAIRED.zip --json target/coverage.json
+```
+
+* `classes`: card and laser constructors are compared to snapshot layouts.
+  Attack and bomb rows are **declared** by Prism, not an independent native
+  census. The two absent layouts are card 39 (outside selection) and laser
+  opcode 713 (absent from stock ECL). Neither is a confirmed stock failure.
+* `memory_sites`: look up a call RVA for its destination, direct hook,
+  wrapper hook site and bounded task witnesses. Follow the task's `witnesses`
+  in the input index for the path. Review candidates include runtime helpers
+  and setup work such as 12F0E, not just missing gameplay hooks. A hook does
+  not prove the allocation passes the spawn filters or survives a rewind.
+* `characters`: per-role direct call paths to allocator, RNG and damage
+  boundaries. `attack`, `secondary` and `bomb` are release slots; `lower`,
+  `level2`, `update` and `child` are charge/controller entries. These are
+  possible paths, not observations. Indirect calls and branch feasibility
+  limit both positive and negative conclusions.
+* `trials`: first round only. Keep picks and `unsupported_*`, `unaccounted`
+  and unknown damage births per peer. Use `PRISM_DAMAGE_TRACE=1` and
+  `PRISM_DAMAGE_COLLISION=1` for lifetime evidence. Missing probes mean
+  unknown, not zero coverage. Samples include predictions and resimulation;
+  distinct frame/ID pairs within a side, caller and storage kind are not
+  unique native allocations. A dispatch-enabled overlap followed by a
+  callback-one default retirement must occur before capture on one branch.
+  Check any candidate with `damage-trace.py` and verify agreement separately
+  with `verify-versus.py`. The report does not certify restoration.
+
 ## What the allocator hooks actually cover
 
 The counts below include the entire executable. The hook column combines
