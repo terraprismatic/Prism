@@ -4,6 +4,21 @@ Start with the two original [private trial](private-trial.md) ZIPs. The first
 confirmed difference and the event that stopped the game can have separate
 causes. Record both, including the round.
 
+## Offline triage
+
+Run `python -B scripts/triage-versus.py HOST.zip GUEST.zip` (omit the guest
+argument for a combined ZIP). Add `--json` for selections, seeds, depth
+histograms, correction costs, nearby worlds and per-seat stop evidence.
+Exit zero requires successful verification. A matching prefix excludes the
+first bad world or delayed input; it does not establish a completed match.
+Missing session metadata is unknown, not evidence of matching binaries.
+Categories describe observations, not proof of root cause. In particular,
+different initial RNG values do not identify the consumer.
+
+Timing fields are independent sums divided by the number of applied ticks
+in corrections logging that field. Do not add overlapping timers. Compare
+only like workloads. Pacing uses positive poll intervals after the first poll.
+
 ## Compare a match
 
 From the repository root in PowerShell, substitute the shared ID and log folder.

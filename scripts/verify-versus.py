@@ -77,7 +77,7 @@ def trace_round(seat, seed, samples, children):
             print(f"{label}   RNG B +{start} to +{stop}")
 
 
-def rounds(path, seat, pacing=False, *, allow_interrupted=False):
+def rounds(path, seat, pacing=False, *, allow_interrupted=False, observe=None):
     start = reset = last = None
     seed = None
     samples = []
@@ -92,6 +92,8 @@ def rounds(path, seat, pacing=False, *, allow_interrupted=False):
                 break
             row = json.loads(line)
             last = row
+            if observe is not None:
+                observe(row)
             event = row["event"]
             if pacing and event == "damage_population":
                 totals = damage.setdefault(row["side"], dict(samples=0, active=-1, heap=0, shots=0))
@@ -238,7 +240,7 @@ def summary(seat, start, worlds, inputs, depth, finish):
     return start, worlds, inputs, finish
 
 
-def verify_round(host, guest, score):
+def verify_round(host, guest, score, *, evidence=None):
     a, left, p1, one = host
     b, right, p2, two = guest
     for start in (a, b):
@@ -279,6 +281,8 @@ def verify_round(host, guest, score):
             different = ({k: v for k, v in left[i].items() if k != "combat"} !=
                          {k: v for k, v in right[i].items() if k != "combat"})
         if different and not differences:
+            if evidence is not None:
+                evidence["first_difference"] = i + 1
             fields = sorted(left[i].keys() | right[i].keys())
             diff = [f"{key}   host {left[i].get(key)}   guest {right[i].get(key)}"
                     for key in fields if left[i].get(key) != right[i].get(key)]
@@ -292,7 +296,12 @@ def verify_round(host, guest, score):
             raise ValueError(f"Missing submission at update {i+1}")
         expected = [0, 0] if j < 0 else [p1[j], p2[j]]
         if left[i]["inputs"] != expected or right[i]["inputs"] != expected:
+            if evidence is not None:
+                evidence["input_error"] = dict(update=i + 1, expected=expected,
+                                               host=left[i]["inputs"], guest=right[i]["inputs"])
             raise ValueError(f"Incorrect confirmed controls at update {i+1}")
+        if evidence is not None and not differences:
+            evidence["matching_prefix"] = i + 1
     if differences:
         print(f"{differences} of {matched} compared states disagree")
     else:
@@ -323,13 +332,17 @@ def verify(host, guest, export, pacing=False):
         raise ValueError("Different match IDs. Select the host and guest files with the same ID.")
     if key:
         print(f"Match {key}")
+    verify_match(rounds(host, 0, pacing), rounds(guest, 1, pacing), export)
+
+
+def verify_match(host_rounds, guest_rounds, export=None, *, compare=verify_round):
     score, traces = [0, 0], []
     finished = False
     mismatches = 0
-    for a, b in zip_longest(rounds(host, 0, pacing), rounds(guest, 1, pacing)):
+    for a, b in zip_longest(host_rounds, guest_rounds):
         if not a or not b or finished:
             raise ValueError("Unexpected or missing round")
-        trace, complete, differences = verify_round(a, b, score)
+        trace, complete, differences = compare(a, b, score)
         mismatches += differences
         traces.append(trace)
         if not complete:
