@@ -151,7 +151,7 @@ def rounds(path, seat, pacing=False, *, allow_interrupted=False):
                             # Native effects can create and retire damage while
                             # the winner moves after the last rollback capture.
                             while motion and motion.get("event") in (
-                                    "script_shake", "damage_birth", "damage_inline_retire",
+                                    "script_shake", "damage_birth", "damage_collision", "damage_inline_retire",
                                     "damage_retire", "damage_release"):
                                 motion = json.loads(next(handle, "null"))
                             if (not motion or motion.get("event") != "victory_input"

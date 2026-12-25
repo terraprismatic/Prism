@@ -6,6 +6,8 @@ use std::collections::HashMap;
 
 const CREATE: usize = 0x11eac0;
 const RETIRE: usize = 0x120320;
+const COLLISION: usize = 0x11e670;
+const TEST_SITE: usize = 0x1205ac;
 pub(crate) static ENABLED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn install(sites: &mut Vec<(layout::CallSite, *const ())>) {
@@ -20,6 +22,8 @@ pub(super) fn install(sites: &mut Vec<(layout::CallSite, *const ())>) {
         instruction[1..].copy_from_slice(&(target as i32 - rva as i32 - 5).to_le_bytes());
         let (name, target_prefix) = if target == CREATE {
             ("damage_create", &[0x55, 0x8b, 0xec, 0x6a, 0xff, 0x68])
+        } else if target == COLLISION {
+            ("damage_collision", &[0x55, 0x8b, 0xec, 0x8b, 0x41, 0x14])
         } else {
             ("damage_retire", &[0x55, 0x8b, 0xec, 0x83, 0xec, 0x0c])
         };
@@ -40,6 +44,9 @@ pub(super) fn install(sites: &mut Vec<(layout::CallSite, *const ())>) {
         }
     }
     add(0x2d9f5, CREATE, inline_create as *const ());
+    if std::env::var_os("PRISM_DAMAGE_COLLISION").is_some() {
+        add(TEST_SITE, COLLISION, collision as *const ());
+    }
     hooks!(
         CREATE, create, 0x11f339, 0x11f4f9, 0x11f6b9, 0x11f879, 0x120109
     );
@@ -47,6 +54,59 @@ pub(super) fn install(sites: &mut Vec<(layout::CallSite, *const ())>) {
         RETIRE, retire, 0x1434e, 0x11c86e, 0x11fb94, 0x11ff07, 0x120799, 0x140521, 0x14a8da,
         0x14c3da, 0x14c71a, 0x14cca8, 0x14d917, 0x14f068, 0x14fc47
     );
+}
+
+// 1205AC passes the record in ECX and the target angle in XMM3.
+// Derive the original target from the verified call's return PC. Tail-call
+// for ordinary records. For heap shots pass copies of the three stack
+// arguments (callee cleanup), then observe AL before 1205B1 tests it.
+#[unsafe(naked)]
+unsafe extern "C" fn collision() {
+    core::arch::naked_asm!(
+        "mov eax, [esp]",
+        "sub eax, {delta}",
+        "test dword ptr [ecx + 0x90], 0x1000000",
+        "jz 2f",
+        "cmp dword ptr [ecx + 0xb8], 1",
+        "jne 2f",
+        "push dword ptr [esp + 12]",
+        "push dword ptr [esp + 12]",
+        "push dword ptr [esp + 12]",
+        "call eax",
+        "movzx eax, al",
+        "push eax",
+        "push ebx",
+        "push esi",
+        "call {observe}",
+        "add esp, 12",
+        "ret 12",
+        "2: jmp eax",
+        delta = const TEST_SITE + 5 - COLLISION,
+        observe = sym observe_collision,
+    );
+}
+
+extern "C" fn observe_collision(slot: usize, collector: usize, hit: u32) -> u32 {
+    // ESI still points to the live record. EBX is the collector's argument
+    // frame. Read only values, never write native pointers to the log.
+    let read = |addr| word(&LocalMemory, addr);
+    let pair = |addr: usize| {
+        [
+            read(addr).map(f32::from_bits),
+            read(addr + 4).map(f32::from_bits),
+        ]
+    };
+    let vector = |offset| {
+        read(collector + offset)
+            .filter(|v| *v != 0)
+            .map(|p| pair(p as usize))
+    };
+    report(json!({"event":"damage_collision","frame":frame(lab_base()),
+        "id":read(slot+0x90),"hit":hit != 0,"target":read(collector+0x20),
+        "preview":read(collector+0x1c),"position":pair(slot+0x34),
+        "size":pair(slot+0x2c),"target_position":vector(8),"extents":vector(12),
+        "radius":read(collector+0x10).map(f32::from_bits)}));
+    hit
 }
 
 // All five constructors establish an EBP frame before calling 11EAC0.
