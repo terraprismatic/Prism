@@ -24,6 +24,50 @@ class CapacityComparison(unittest.TestCase):
             self.assertEqual(trial['matched_worlds_per_peer'], [2])
 
 
+class RematchReuse(unittest.TestCase):
+    def test_requires_new_generation_capture_and_release_after_transfer(self):
+        before = dict(round=1, phase='after_teardown', capacity=4, registered=1,
+                      ready=0, immediate=1, timers=[[1, 5]], arena=[[0, 7]],
+                      discarded=1, discarded_bytes=200)
+        after = dict(before, phase='after_reclaim', registered=0, ready=2,
+                     immediate=0, timers=[], arena=[], discarded=0, discarded_bytes=0)
+        key = 0x1010001
+        birth = dict(event='damage_birth', id=key, frame=323, serial=9, size=200,
+                     arena_slot=1, arena_capacity=4)
+        capture = dict(event='damage_population', side=1, overflow=1, frame=323, update=324,
+                       records=[[key, 0, 0]], heap_generations=[[key, 9]])
+        retire = dict(event='damage_retire', id=key, frame=343, serial=9, site=0x11fb94,
+                      callback=0, decision='deferred', arena=True)
+        release = dict(event='damage_release', id=key, frame=350, serial=9, arena=True)
+
+        def evidence(rows, boundaries=(before, after)):
+            trace = coverage['HeapLifetimes']()
+            for row in rows:
+                trace.record(row, 'stress')
+            return coverage['rematch_evidence'](trace, boundaries)
+
+        rows = [birth, capture, retire, release]
+        result = evidence(rows)
+        self.assertEqual(result['reused'], [dict(slot=1, source='timers', old=5, new=9, released=True)])
+        self.assertEqual(result['effects'], [(323, key)])
+        for bad in (rows[:-1], [birth, retire, release], [dict(birth, arena_slot=2), *rows[1:]],
+                    [*rows[:-1], dict(release, arena=False)]):
+            with self.assertRaises(ValueError):
+                evidence(bad)
+        for boundaries in ([], [dict(before, timers=[[1, 9]]), after], [before, dict(after, ready=1)]):
+            with self.assertRaises(ValueError):
+                evidence(rows, boundaries)
+
+    def test_carried_fallback_requires_exact_reconstruction_target(self):
+        trace = coverage['HeapLifetimes']()
+        trace.arena[None, 17] = dict(quarantined=True, carried=True)
+        trace.record(dict(event='damage_reconstruct', arena_slot=None, serial=16, next_serial=18))
+        self.assertTrue(trace.issues)
+        self.assertNotIn('next_serial', trace.arena[None, 17])
+        trace.record(dict(event='damage_reconstruct', arena_slot=None, serial=17, next_serial=19))
+        self.assertEqual(trace.arena[None, 17]['next_serial'], 19)
+
+
 class Inventory(unittest.TestCase):
     def test_wrappers_and_named_tasks(self):
         calls = {target: {} for target in coverage['OPERATIONS']}

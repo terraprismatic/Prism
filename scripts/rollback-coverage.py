@@ -192,8 +192,63 @@ def valid_reclaim(before, after):
     return after == expected
 
 
-def observe(lines, constructors):
+def rematch_evidence(trace, boundaries, *, native=False):
+    """Compare logical releases across peers, but follow physical slots only locally."""
+    if trace.issues or trace.unlinked or not trace.generations:
+        raise ValueError('missing or inconsistent round-two overflow evidence')
+    sources = {}
+    if not native:
+        pairs = [(a, b) for a, b in zip(boundaries, boundaries[1:])
+                 if b['round'] == 1 and b['phase'] == 'after_reclaim']
+        if len(pairs) != 1 or not valid_reclaim(*pairs[0]):
+            raise ValueError('missing round-one reclamation')
+        before, _ = pairs[0]
+        if trace.capacity != before['capacity']:
+            raise ValueError('arena capacity changed across rounds')
+        for kind in ('arena', 'timers'):
+            for slot, serial in before.get(kind, []):
+                sources[slot] = (kind, serial)
+    carried = []
+    for (slot, serial), item in trace.arena.items():
+        if 'next_serial' in item:
+            new = item['next_serial']
+            if new <= serial or (slot, new) not in trace.arena:
+                raise ValueError('missing rematch reconstruction target')
+            if item.get('carried'):
+                carried.append((serial, new))
+    reused = []
+    effects = []
+    for item in trace.generations.values():
+        births = item['births']
+        if (not births or not item['captures'] or any(b['caller'] != 'stress' or b['size'] != 200
+                                                     for b in births)):
+            raise ValueError('missing round-two stress birth or checkpoint')
+        slot = item.get('arena_slot')
+        if native and 'arena_slot' in item:
+            raise ValueError('rematch control must use the native heap')
+        if not native and ('arena_slot' not in item or
+                           bool(item.get('quarantined')) == bool(item['releases'])):
+            raise ValueError('unresolved round-two arena generation')
+        if slot in sources:
+            source, old = sources.pop(slot)
+            if item['serial'] <= old:
+                raise ValueError('stale damage generation across rounds')
+            reused.append(dict(slot=slot, source=source, old=old, new=item['serial'],
+                               released=bool(item['releases'])))
+        if item['releases']:
+            if not native and item.get('release_allocator') != ('arena' if slot is not None else 'native'):
+                raise ValueError('missing rematch release route')
+            effects.append((births[0]['frame'], item['id']))
+    if not effects or not native and not any(entry['released'] for entry in reused):
+        raise ValueError('no reclaimed generation captured and released in round two')
+    return dict(reused=reused, effects=sorted(effects), generations=len(trace.generations),
+                native_reconstructions=carried)
+
+
+def observe(lines, constructors, *, rematch=False, native=False):
     heap_trace = HeapLifetimes()
+    second = HeapLifetimes()
+    in_second = False
     counts = defaultdict(Counter)
     distinct = defaultdict(set)
     issues = []
@@ -242,8 +297,29 @@ def observe(lines, constructors):
                     or len(serials) * 200 > row['discarded_bytes']
                     or (row['phase'] == 'after_reclaim' and not valid_reclaim(previous, row))):
                 issues.append(row)
+            elif rematch and row['round'] == 1 and row['phase'] == 'after_reclaim':
+                # Native fallback images survive teardown. Import only proven
+                # detached serials, never old gameplay IDs or returned slots.
+                for serial in row['native']:
+                    old = heap_trace.arena.get((None, serial))
+                    if not old or not old.get('quarantined') or 'next_serial' in old:
+                        raise ValueError('unverified native generation across rounds')
+                    second.arena[None, serial] = dict(quarantined=True, carried=True)
             continue
-        # Gameplay IDs and frame numbers restart; only storage evidence spans rounds.
+        if rematch and not first_round:
+            if event == 'network_start':
+                in_second = row['round'] == 2
+            elif event == 'confirmed_knockout':
+                in_second = False
+            elif in_second and event == 'damage_birth' and row['id'] & HEAP:
+                if (not row.get('rematch_stress') or row['site'] != 0x120109
+                        or row['return_rva'] != 0x11cd79 or not 320 <= row['frame'] <= 470):
+                    raise ValueError('unexpected round-two heap birth')
+                second.record(row, 'stress')
+            elif in_second and event in ('damage_population', 'damage_retire', 'damage_release',
+                                         'damage_quarantine', 'damage_reconstruct', 'damage_repeat'):
+                second.record(row)
+        # Gameplay IDs and frame numbers restart; use separate generation ledgers.
         if not first_round:
             continue
         if event == 'network_start':
@@ -298,20 +374,21 @@ def observe(lines, constructors):
         counts[group]['distinct_birth_pairs'] = len(pairs)
     return dict(picks=picks, probes=probes, issues=issues + heap_trace.issues,
                 arena_capacity=heap_trace.capacity, arena_boundaries=boundaries,
+                rematch=rematch_evidence(second, boundaries, native=native) if rematch else None,
                 heap_lifetimes=list(heap_trace.generations.values()),
                 unlinked_heap_samples=heap_trace.unlinked,
                 damage=[dict(side=side, caller=caller, storage=storage, **events)
                         for (side, caller, storage), events in sorted(counts.items())])
 
 
-def paired(path, index):
+def paired(path, index, *, rematch=False):
     ids = [verify['match_id'](path, role) for role in ('host', 'guest')]
     if not ids[0] or ids[0] != ids[1]:
         raise ValueError('expected paired logs from the same match')
     peers = {}
     for role in ('host', 'guest'):
         with verify['open_log'](path, role) as lines:
-            peers[role] = observe(lines, index['damage_records']['constructors'])
+            peers[role] = observe(lines, index['damage_records']['constructors'], rematch=rematch)
     return dict(match=ids[0], round=1, peers=peers)
 
 
@@ -387,6 +464,12 @@ def summary(report):
                       f"{b['immediate']} immediate ({len(b.get('timers', []))} timers), "
                       f"quarantined {len(b['arena'])} arena / "
                       f"{len(b['native'])} native, {b['discarded_bytes']} B detached total")
+            if peer.get('rematch'):
+                result = peer['rematch']
+                sources = Counter(item['source'] for item in result['reused'])
+                print(f"    R2 first reuse by source {dict(sources)}, "
+                      f"{result['generations']} generations, {len(result['effects'])} effects released, "
+                      f"{len(result['native_reconstructions'])} prior native images reconstructed")
             lifetimes = peer['heap_lifetimes']
             evidence = {field: sum(bool(g[field]) for g in lifetimes)
                         for field in ('births', 'captures', 'retirements', 'releases')}
@@ -417,18 +500,31 @@ if __name__ == '__main__':
     parser.add_argument('--json', type=Path, help='write a new detailed report')
     parser.add_argument('--arena-baseline', type=Path,
                         help='require complete damage lifetimes and compare both peers to this host ZIP')
+    parser.add_argument('--require-rematch-reuse', action='store_true',
+                        help='require reclaimed slot reuse against a native PRISM_DAMAGE_REMATCH control')
     args = parser.parse_args()
+    if args.require_rematch_reuse and not args.arena_baseline:
+        parser.error('--require-rematch-reuse requires --arena-baseline')
     if args.arena_baseline and not args.archives:
         parser.error('--arena-baseline requires paired trial archives')
     try:
         index = json.loads(args.index.read_text(encoding='utf8'))
         report = inventory(index)
-        report['trials'] = [paired(path, index) for path in args.archives]
+        report['trials'] = [paired(path, index, rematch=args.require_rematch_reuse)
+                            for path in args.archives]
         if args.arena_baseline:
             report['baseline_match'] = verify['match_id'](args.arena_baseline, 'host')
             baseline = completed_worlds(args.arena_baseline, 0)
+            if args.require_rematch_reuse:
+                with verify['open_log'](args.arena_baseline, 'host') as lines:
+                    control = observe(lines, index['damage_records']['constructors'],
+                                      rematch=True, native=True)['rematch']
             for trial, path in zip(report['trials'], args.archives):
                 check_capacity(trial, path, baseline)
+                if args.require_rematch_reuse:
+                    for role, peer in trial['peers'].items():
+                        if peer['rematch']['effects'] != control['effects']:
+                            raise ValueError(f"{trial['match']} {role}: rematch effect births differ")
         if args.json:
             with args.json.open('x', encoding='utf8') as out:
                 json.dump(report, out, indent=2)

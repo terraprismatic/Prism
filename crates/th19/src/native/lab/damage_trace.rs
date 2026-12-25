@@ -13,6 +13,7 @@ static ARENA: AtomicBool = AtomicBool::new(false);
 static TIMERS: AtomicBool = AtomicBool::new(false);
 thread_local! {
     pub(in crate::native) static CREATING: Cell<bool> = const { Cell::new(false) };
+    static REMATCH: Cell<bool> = const { Cell::new(false) };
     // Arena address -> (allocation generation, damage ID, native frame).
     static VICTORY_BIRTHS: RefCell<HashMap<usize, (u64, u32, u32)>> = RefCell::default();
 }
@@ -165,13 +166,36 @@ unsafe extern "fastcall" fn birth<const SITE: usize>(manager: usize, pc: usize) 
         unsafe { std::mem::transmute(base + CREATE) };
     // The checked 11EAC0 routine has one scalar allocation, at 11EBBB.
     let previous = CREATING.replace(ARENA.load(Ordering::Relaxed) && network_lab());
-    let slot = unsafe { original(manager) };
+    let stress = REMATCH.get()
+        && SITE == 0x120109
+        && pc.checked_sub(base) == Some(0x11cd79)
+        && !crate::stage::replay::network::between_rounds()
+        && matches!(frame(base), Some(320..=470));
+    let slot = if stress {
+        // 11EAE8 reads the inline free head once. The empty branch touches
+        // only the active list. Restore the head before the caller resumes;
+        // the same frame predicate applies to every correction and audit.
+        let head = (manager + 0x6440) as *mut u32;
+        // SAFETY: verified priority 27 manager, exclusively on the dispatch
+        // thread. 11EAC0 makes no gameplay callbacks on its heap path.
+        unsafe {
+            let saved = head.replace(0);
+            let result = original(manager);
+            head.write(saved);
+            result
+        }
+    } else {
+        unsafe { original(manager) }
+    };
     CREATING.set(previous);
     if slot != 0 {
         let id = word(&LocalMemory, slot + 0x90);
         let born_frame = frame(base);
         let mut event = json!({"event":"damage_birth","frame":born_frame,"site":SITE,
             "return_rva":pc.checked_sub(base),"id":id});
+        if stress {
+            event["rematch_stress"] = json!(true);
+        }
         // A replay may reconstruct the same logical ID in different storage.
         if id.is_some_and(|id| id & 0x1000000 != 0)
             && let Some(registry) = TRACKED.get()
@@ -235,8 +259,15 @@ pub(in crate::native) fn decision(slot: usize, live: &Allocations, deferred: boo
     });
 }
 
-pub(in crate::native) fn end_victory() {
+pub(in crate::native) fn end_victory(round: u8) {
     VICTORY_BIRTHS.with_borrow_mut(HashMap::clear);
+    REMATCH.set(
+        round == 1
+            && ENABLED.load(Ordering::Relaxed)
+            && network_lab()
+            && std::env::var_os("PRISM_DAMAGE_REMATCH").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
+    );
 }
 
 // A rejected branch can leave diagnostic attribution, not a pending native free.

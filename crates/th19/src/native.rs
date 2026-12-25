@@ -635,7 +635,7 @@ pub(crate) fn damage_boundary(phase: &str, round: u8) {
 
 #[cfg(feature = "trial-replay")]
 pub(crate) fn reclaim_damage(round: u8, history_dropped: bool) -> Result<(), &'static str> {
-    lab::damage_trace::end_victory();
+    lab::damage_trace::end_victory(round);
     if !tracing_damage()
         || std::env::var_os("PRISM_DAMAGE_RECLAIM").as_deref() != Some(std::ffi::OsStr::new("1"))
     {

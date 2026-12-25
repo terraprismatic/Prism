@@ -855,6 +855,53 @@ returned nothing further. Tests exercised 100 synthetic cycles for each
 reclamation path. Next verify actual reuse with a second live overflow burst
 in a later round. Same-update gameplay hits and rematch RNG remain open.
 
+#### Cross-round damage reuse under synthetic pressure
+
+Duplicating the first tape and seed with private loading RNG (adapter
+`9d3a3a81adc3588c`, match `0e518596ac043cce`) did not reproduce the stock
+burst. At frame 90 the rematch wave cursors were [27, 23] instead of [1, 1]
+and stream A was two draws ahead. Round two ended after 2,054 updates with
+zero overflow. A rematch is not a fresh match.
+
+For a repeatable lifetime test, use the original interrupted source
+`384e6f4c86f094bc` with its normal bot continuation. Set `PRISM_DAMAGE_TRACE=1`
+and `PRISM_DAMAGE_REMATCH=1` for **both** runs. First run on the native heap
+without arena or rewind flags. Then add the arena, reclamation, timers,
+collision and two round-one rewind settings above. Compare the paired ZIPs:
+
+```text
+python scripts/rollback-coverage.py INDEX.json ARENA32.zip ARENA4.zip --arena-baseline NATIVE.zip --require-rematch-reuse --json REPORT.json
+```
+
+Only in round two, frames 320–470 inclusive, the local probe hides the
+inline free head at +6440 for the duration of 11EAC0 on world-effect calls
+from 11CD74. The empty branch appends to the separate active list at +6414.
+Restore the free head before the caller continues. This forces stock effects
+through native overflow without creating new effects. It does not demonstrate
+natural exhaustion of all 128 inline slots. The predicate depends on native
+frame, not the number of times a predicted frame was executed.
+
+Adapter `a1e885061f25d713`, native control `693348b866c6b135`. Each row counts
+the first captured round-two generation in each reused slot. Some were
+quarantined on correction rather than retired. Require at least one direct
+deferred release per peer and compare the released effects by birth frame
+and ID, not physical slot or serial.
+
+| Match | Slots | Peer | First reuses | Direct releases | Generation count incl. corrections |
+| --- | ---: | --- | --- | ---: | ---: |
+| `3970877af7e139f1` | 32 | host | 7 quarantine | 3 | 40 |
+| `3970877af7e139f1` | 32 | guest | 4 quarantine | 4 | 15 |
+| `ad59083e6237d5dc` | 4 | host | 4 quarantine | 2 | 46 |
+| `ad59083e6237d5dc` | 4 | guest | 4 timers | 4 | 15 |
+
+All peers released the same 15 logical effects. Both arena trials passed
+both first-round rewind audits and matched all 17,035 control worlds per
+peer. The control also matched the unstressed host `a9b39c8508a7a6f3`.
+The four-slot host reconstructed three of six native fallback images held
+past round one (91129, 91131, 91160); three remained at the next teardown.
+The verifier imports only exact retained native serials, not prior gameplay
+IDs. Do not assume retained fallback images are unused across rounds.
+
 ## What the allocator hooks actually cover
 
 The counts below include the entire executable. The hook column combines
