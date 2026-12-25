@@ -53,16 +53,28 @@ fn check_clock(previous: u32, current: u32, logical: u32, recording: bool) -> Re
 static START: std::sync::OnceLock<[u32; 4]> = std::sync::OnceLock::new();
 
 #[cfg(feature = "trial-replay")]
-fn damage_rewind_index() -> Result<Option<usize>> {
-    static INDEX: std::sync::OnceLock<Result<Option<usize>>> = std::sync::OnceLock::new();
-    *INDEX.get_or_init(|| match std::env::var("PRISM_DAMAGE_REWIND") {
-        Ok(value) => value
-            .parse()
-            .map(Some)
-            .map_err(|_| "invalid damage rewind index"),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(_) => Err("invalid damage rewind index"),
-    })
+fn damage_rewinds(index: usize) -> Result<usize> {
+    static INDICES: std::sync::OnceLock<Result<[Option<usize>; 2]>> = std::sync::OnceLock::new();
+    let [hits, births] = (*INDICES.get_or_init(|| {
+        let read = |name| match std::env::var(name) {
+            Ok(value) => value
+                .parse()
+                .map(Some)
+                .map_err(|_| "invalid damage rewind index"),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(_) => Err("invalid damage rewind index"),
+        };
+        Ok([
+            read("PRISM_DAMAGE_REWIND")?,
+            read("PRISM_DAMAGE_RECONSTRUCT")?,
+        ])
+    }))?;
+    match (hits == Some(index), births == Some(index)) {
+        (true, true) => Err("damage probes need distinct indices"),
+        (true, false) => Ok(1),
+        (false, true) => Ok(2),
+        _ => Ok(0),
+    }
 }
 
 // Only the developer adapter can substitute an archived trial for both bots.
@@ -1062,16 +1074,23 @@ impl Run {
         }
         // Exercise retirement and adoption without changing GGRS confirmation
         // or attributing a synthetic correction to either network peer.
-        let (words, repeat) = (plan.redo.as_slice(), audit);
+        let (words, repeat, passes) = (plan.redo.as_slice(), audit, usize::from(depth > 0));
+        #[cfg(feature = "trial-replay")]
+        let rewinds =
+            if archived.is_some() && self.score.round() == 1 && crate::native::tracing_damage() {
+                damage_rewinds(plan.frame)?
+            } else {
+                0
+            };
         #[cfg(feature = "trial-replay")]
         let synthetic;
         #[cfg(feature = "trial-replay")]
-        let (words, repeat) = if archived.is_some()
-            && self.score.round() == 1
-            && crate::native::tracing_damage()
-            && damage_rewind_index()? == Some(plan.frame)
-        {
-            if depth != 0 || self.history.frames.len() != MAX_REWIND + 1 {
+        let (words, repeat, passes) = if rewinds > 0 {
+            let retained = self.history.frames.len().saturating_sub(1);
+            if depth != 0 || !(1..=MAX_REWIND).contains(&retained) {
+                return Err("damage probe needs retained history without network correction");
+            }
+            if rewinds == 1 && retained != MAX_REWIND {
                 return Err("damage rewind needs a full window without network correction");
             }
             synthetic = self
@@ -1081,16 +1100,24 @@ impl Run {
                 .skip(1)
                 .map(|s| s.round.inputs)
                 .collect::<Vec<_>>();
-            report(
-                json!({"event":"damage_rewind","index":plan.frame,"frame":frame,
-                "native_frame":now.frame,"from":self.history.checkpoint(MAX_REWIND)?.frame(),
-                "depth":MAX_REWIND}),
-            );
-            (synthetic.as_slice(), true)
+            (synthetic.as_slice(), true, rewinds)
         } else {
-            (words, repeat)
+            (words, repeat, passes)
         };
-        if !words.is_empty() {
+        // Adopt the first correction before reconstructing its rejected slots.
+        // Each pass runs the normal preflight and independent byte audit.
+        for _pass in 0..passes {
+            #[cfg(feature = "trial-replay")]
+            if rewinds > 0 {
+                let event = if rewinds == 1 {
+                    "damage_rewind"
+                } else {
+                    "damage_birth_rewind"
+                };
+                report(json!({"event":event,"index":plan.frame,"frame":frame,
+                    "native_frame":now.frame,"from":self.history.checkpoint(words.len())?.frame(),
+                    "depth":words.len(),"pass":_pass+1}));
+            }
             let mut live = registry.lock().map_err(|_| "registry unavailable")?;
             let expired = retire::collect(&mut live, Some(&self.history.frames))?;
             self.generation = live.sequence();

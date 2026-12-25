@@ -99,10 +99,14 @@ class HeapLifetimes:
 
     def record(self, row, caller=None):
         event = row['event']
-        if event in ('damage_quarantine', 'damage_reconstruct'):
+        if event in ('damage_quarantine', 'damage_reconstruct', 'damage_repeat'):
+            if row.get('zeroed') is False:
+                self.issues.append(dict(reason='dirty arena constructor image', event=row))
             item = self.arena.get((row['arena_slot'], row['serial']))
             if item is None:
                 self.issues.append(dict(reason='unknown arena generation', event=row))
+            elif event == 'damage_repeat':
+                item['repeat_samples'] = item.get('repeat_samples', 0) + 1
             elif event == 'damage_quarantine':
                 item['quarantined'] = True
             elif not item.get('quarantined') or 'next_serial' in item:
@@ -175,13 +179,13 @@ def observe(lines, constructors):
             picks = row.get('picks', [])
         if event.startswith('unsupported_') or event == 'unaccounted':
             issues.append(row)
-        if event in ('network_tick', 'network_corrected', 'damage_rewind'):
+        if event in ('network_tick', 'network_corrected', 'damage_rewind', 'damage_birth_rewind'):
             pending.clear()
         if not event.startswith('damage_'):
             continue
         probes[event] += 1
         if event in ('damage_population', 'damage_retire', 'damage_release',
-                     'damage_quarantine', 'damage_reconstruct'):
+                     'damage_quarantine', 'damage_reconstruct', 'damage_repeat'):
             heap_trace.record(row)
         if event == 'damage_population':
             pending.pop(row['side'], None)

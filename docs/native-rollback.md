@@ -676,9 +676,48 @@ guest generations were explicitly quarantined. Both reused eight returned
 slots at 10292, with no fallback or reconstruction. This does not prove
 what happened in the earlier uninstrumented quarantine path.
 
-Next force a later correction to reconstruct a quarantined damage slot and
-verify its serial and constructor image on the audit repeat. Same-update
-heap hit safety, long-run capacity and other allocation classes remain open.
+#### Reconstructing quarantined damage slots
+
+Use source `384e6f4c86f094bc` with the same arena, trace, collision and
+retirement rewind settings above. Add `PRISM_DAMAGE_RECONSTRUCT=13910`
+to request two consecutive identical-input corrections at one network
+index. Both run the usual preflight, independent repeat and adoption.
+The first adoption makes rejected births available to the second correction.
+A concurrent real correction rejects the probe. The birth probe uses the
+retained suffix (up to eight updates); the retirement probe still requires
+all eight. Use distinct indices. Check the resulting paired ZIP with:
+
+```text
+python scripts/damage-trace.py PAIRED.zip INDEX.json 10171 10172 10175 10187 --pressure --collisions --reconstruct-index 13910 --rewind-index 13922
+```
+
+`damage_reconstruct` records the slot and old/new registry serials after
+copying the original constructor image. `damage_repeat` records the audit
+copy. Both compare all 200 bytes against the arena's zero initialization
+before returning to TH19. The verifier checks the two adoptions, captures,
+ordered births and new serials within a peer. Only logical births, not
+addresses, slot indices or serials, must match between peers.
+
+* Prototype `cbf66e6670eeafc2`, match `b387ebb72d4d2f3c`: a full-window
+  request at index 13909 stopped the host at 10177 after a real correction
+  had shortened history. The guest stopped separately. 13,906 shared
+  updates agreed; no synthetic birth rewind ran.
+* Adapter `1f02ea475d4a1236`, match `5cdc81b38977152e`: both peers matched
+  all 13,994 first-round native-heap baseline worlds. Round two stopped at
+  setup after equal seeds; RNG B differed by ten draws (2135589394 to
+  1702655079). This matches the known rematch discrepancy in magnitude;
+  this trace does not establish its cause.
+* Same adapter, retry `094d3fefd40c4cb9`: both peers restored 10170 and
+  replayed through 10178 twice. The second correction reconstructed all ten
+  slots quarantined by the first. Both independent repeats matched, then
+  the 13922 check repeated eight deferred hits. The guest also reconstructed
+  ten slots during the first correction from an earlier quarantine. Neither
+  peer fell back to native allocation. Both matched the finalized host
+  worlds of `a9b39c8508a7a6f3` across all three rounds (17,035 each).
+
+Next stress bounded capacity and fallback with simultaneous retained and
+quarantined slots. No same-update heap hit or long-run reclamation was
+verified by the reconstruction probe.
 
 ## What the allocator hooks actually cover
 

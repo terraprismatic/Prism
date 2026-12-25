@@ -51,8 +51,7 @@ def birth_pressure(population, changes):
     return peak, reversed(births)
 
 
-def check_rewind(marker, correction, original, replay):
-    """Check a hit window with no intervening corrections or new heap births."""
+def check_audit(marker, correction):
     depth = marker["depth"]
     if (depth <= 0 or marker["native_frame"] - marker["from"] != depth
             or correction["frame"] != marker["frame"]
@@ -62,6 +61,12 @@ def check_rewind(marker, correction, original, replay):
             or not correction["matched_bytes"]
             or correction["matched_bytes"] != correction["checkpoint_bytes"]):
         raise ValueError("missing identical-input audited correction")
+
+
+def check_rewind(marker, correction, original, replay):
+    """Check a hit window with no intervening corrections or new heap births."""
+    check_audit(marker, correction)
+    depth = marker['depth']
     # Only the first pass takes snapshots. The second verifies those pages.
     def events(rows, name):
         return [r for r in rows if r["event"] == name]
@@ -85,6 +90,69 @@ def check_rewind(marker, correction, original, replay):
     if len(generations) != len(hits):
         raise ValueError("repeated generation in original retirement window")
     return generations
+
+
+def check_reconstruction(windows):
+    """Match the first adoption's quarantined slots to the second correction."""
+    if len(windows) != 2:
+        raise ValueError('expected two birth corrections')
+    prior = set()
+    adopted = set()
+    logical = None
+    for number, (marker, rows, correction) in enumerate(windows, 1):
+        check_audit(marker, correction)
+        if (marker != {**windows[0][0], 'pass': number}
+                or correction['applied'] != windows[0][2]['applied']):
+            raise ValueError('different birth correction windows')
+        births, repeats, restored = [], [], []
+        captured, discarded = set(), set()
+        pending = None
+        auditing = False
+        for row in rows:
+            event = row['event']
+            if event in ('damage_reconstruct', 'damage_repeat'):
+                if row.get('zeroed') is not True or pending is not None:
+                    raise ValueError('missing clean constructor image')
+                slot, serial = row['arena_slot'], row['serial']
+                if event == 'damage_reconstruct':
+                    if auditing or row['next_serial'] <= serial:
+                        raise ValueError('invalid reconstruction serial or order')
+                    restored.append((slot, serial))
+                    serial = row['next_serial']
+                else:
+                    auditing = True
+                pending = slot, serial
+            elif event == 'damage_birth' and row['id'] & HEAP:
+                identity = row.get('arena_slot'), row.get('serial')
+                needs_image = pending is not None or auditing or number == 2
+                if (None in identity or row.get('size') != 0xc8 or discarded
+                        or not marker['from'] < row['frame'] <= marker['native_frame']
+                        or (needs_image and pending != identity)):
+                    raise ValueError('arena birth does not match constructor image')
+                (repeats if auditing else births).append(row)
+                pending = None
+            elif event == 'damage_population':
+                if auditing:
+                    raise ValueError('unexpected capture during independent repeat')
+                captured.update((row['frame'], key, serial) for key, serial in row.get('heap_generations', []))
+            elif event == 'damage_quarantine':
+                discarded.add((row['arena_slot'], row['serial']))
+            elif event in ('damage_release', 'damage_retire'):
+                raise ValueError('expected an isolated birth window')
+        if not births or pending or repeats != births:
+            raise ValueError('arena births did not repeat in order')
+        if any((r['frame'], r['id'], r['serial']) not in captured for r in births):
+            raise ValueError('missing arena birth capture')
+        current = [(r['frame'], r['id'], r['site'], r['return_rva']) for r in births]
+        if number == 2 and (current != logical or discarded != adopted
+                            or len(restored) != len(prior) or set(restored) != prior):
+            raise ValueError('second correction did not reconstruct the quarantined births')
+        adopted = {(r['arena_slot'], r['serial']) for r in births}
+        if (len(discarded) != len(births) or len(adopted) != len(births)
+                or {slot for slot, _ in discarded} & {slot for slot, _ in adopted}):
+            raise ValueError('incomplete birth quarantine')
+        prior, logical = discarded, current
+    return logical
 
 
 def collision_summary(key, rows):
@@ -117,7 +185,8 @@ def birth_report(queries):
     return set(rows), "distinct birth tests " + " ".join(parts)
 
 
-def summarize(lines, audit, frames, rewind_index=None, pressure=False, collisions=False):
+def summarize(lines, audit, frames, rewind_index=None, pressure=False, collisions=False,
+              reconstruct_index=None):
     origins = defaultdict(set)
     births = defaultdict(set)
     releases = defaultdict(set)
@@ -139,11 +208,23 @@ def summarize(lines, audit, frames, rewind_index=None, pressure=False, collision
     replay = []
     repeated = set()
     queries = defaultdict(dict)
+    birth_windows = []
+    birth_marker = None
     for line in lines:
         row = json.loads(line)
         event = row["event"]
         if event in ("round_reset", "round_seed") and row.get("round", 1) > 1:
             break
+        if reconstruct_index is not None:
+            if event == 'damage_birth_rewind':
+                if birth_marker or row['index'] != reconstruct_index:
+                    raise ValueError('unexpected birth rewind')
+                birth_marker, events = row, []
+            elif birth_marker and event == 'network_corrected':
+                birth_windows.append((birth_marker, events, row))
+                birth_marker = None
+            elif birth_marker and event.startswith('damage_') and event != 'damage_collision':
+                events.append(row)
         if rewind_index is not None and (not repeated or event == "damage_rewind"):
             if event == "damage_rewind":
                 if marker or row["index"] != rewind_index:
@@ -181,7 +262,7 @@ def summarize(lines, audit, frames, rewind_index=None, pressure=False, collision
                 for key, (frame, caller, path) in batch.items():
                     if frame == last_capture and key not in live:
                         missing[caller, path].add((frame, key))
-        if event in ("network_tick", "network_corrected", "damage_rewind"):
+        if event in ("network_tick", "network_corrected", "damage_rewind", "damage_birth_rewind"):
             # The independent audit pass takes no population snapshots.
             pending.clear()
             changes.clear()
@@ -277,6 +358,12 @@ def summarize(lines, audit, frames, rewind_index=None, pressure=False, collision
             if source(key) == "0x14ef4b":
                 rows = [(fresh, r) for (fresh, _), r in queries[key].items()]
                 print(collision_summary(key, rows))
+    reconstructed = []
+    if reconstruct_index is not None:
+        if birth_marker:
+            raise ValueError('unfinished birth correction')
+        reconstructed = check_reconstruction(birth_windows)
+        print(f'rewind {reconstruct_index} reconstructed and repeated {len(reconstructed)} arena births')
     if rewind_index is not None:
         if not repeated or not repeated.issubset(handoffs):
             raise ValueError("missing audited rewind or delayed handoff")
@@ -326,7 +413,7 @@ def summarize(lines, audit, frames, rewind_index=None, pressure=False, collision
     # Serial numbers depend on each peer's earlier predictions.
     hits = [(r["frame"], r["id"], r["site"], r["callback"])
             for r in window if r["event"] == "damage_retire"]
-    return hits, birth_tests
+    return hits, birth_tests, reconstructed
 
 
 if __name__ == "__main__":
@@ -336,6 +423,8 @@ if __name__ == "__main__":
     parser.add_argument("frames", nargs="+", type=int)
     parser.add_argument("--rewind-index", type=int,
                         help="verify an isolated audited rewind of existing heap retirements")
+    parser.add_argument('--reconstruct-index', type=int,
+                        help='verify two audited corrections over the same arena births')
     parser.add_argument("--pressure", action="store_true",
                         help="reconstruct inline occupancy (requires inline retirement probes)")
     parser.add_argument("--collisions", action="store_true",
@@ -344,15 +433,19 @@ if __name__ == "__main__":
     audit = json.loads(args.index.read_text(encoding="utf8"))["damage_records"]
     hits = {}
     tests = {}
+    reconstructed = {}
     for role in ("host", "guest"):
         print(role)
         with open_log(args.archive, role) as lines:
-            hits[role], tests[role] = summarize(
-                lines, audit, set(args.frames), args.rewind_index, args.pressure, args.collisions)
+            hits[role], tests[role], reconstructed[role] = summarize(
+                lines, audit, set(args.frames), args.rewind_index, args.pressure, args.collisions,
+                args.reconstruct_index)
     if args.collisions:
         # Different speculative branches can legitimately add tests on one peer.
         print(f"birth tests shared {len(tests['host'] & tests['guest'])} "
               f"host only {len(tests['host'] - tests['guest'])} "
               f"guest only {len(tests['guest'] - tests['host'])}")
+    if reconstructed['host'] != reconstructed['guest']:
+        raise ValueError('peers reconstructed different damage births')
     if hits["host"] != hits["guest"]:
         raise ValueError("peers rewound different heap retirements")

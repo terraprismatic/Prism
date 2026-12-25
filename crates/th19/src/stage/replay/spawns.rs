@@ -155,10 +155,7 @@ impl Tape {
         }
         let serial = live.reconstruct(addr, len, slot.serial)?;
         #[cfg(feature = "trial-replay")]
-        if let Some(index) = live.damage.index(addr) {
-            report(json!({"event":"damage_reconstruct","arena_slot":index,
-                "serial":slot.serial,"next_serial":serial}));
-        }
+        let previous = slot.serial;
         let mut birth = self.rewindable.swap_remove(index);
         birth.serial = serial;
         self.discarded.remove(&addr);
@@ -171,6 +168,11 @@ impl Tape {
         // representation, including padding, before TH19 constructs it.
         unsafe {
             std::ptr::copy_nonoverlapping(birth.bytes.as_ptr(), ptr.cast(), len);
+        }
+        #[cfg(feature = "trial-replay")]
+        if let Some(index) = live.damage.index(addr) {
+            report(json!({"event":"damage_reconstruct","arena_slot":index,
+                "serial":previous,"next_serial":serial,"zeroed":zeroed_damage(live, addr)}));
         }
         self.remember(birth);
         Some(ptr)
@@ -477,6 +479,16 @@ fn transient_groups(prior: u64, live: &Allocations, serials: &[u64]) -> Option<(
 }
 
 // Only the game thread running the replay can see the pending requests.
+// Arena slots start fully zeroed, including padding. Verify the copied image
+// before returning to the constructor, not just its post-update fields.
+#[cfg(feature = "trial-replay")]
+fn zeroed_damage(live: &Allocations, addr: usize) -> bool {
+    use crate::stage::damage_arena::LEN;
+    live.reader(addr, LEN)
+        .and_then(|reader| reader.same_bytes(0, &[0; LEN]))
+        .unwrap_or(false)
+}
+
 // An unexpected allocation falls through to the regular allocator, advances
 // its sequence and cancels the trial before another task can run.
 pub(crate) fn take(len: usize, registry: &Mutex<Allocations>, array: bool) -> Option<*mut u8> {
@@ -512,6 +524,11 @@ pub(crate) fn take(len: usize, registry: &Mutex<Allocations>, array: bool) -> Op
         // object slots from this thread. Each serial is consumed just once.
         unsafe {
             std::ptr::copy_nonoverlapping(b.bytes.as_ptr(), b.ptr.cast(), len);
+        }
+        #[cfg(feature = "trial-replay")]
+        if let Some(index) = live.damage.index(b.ptr.addr()) {
+            report(json!({"event":"damage_repeat","arena_slot":index,
+                "serial":serial,"zeroed":zeroed_damage(&live, b.ptr.addr())}));
         }
         Some(b.ptr)
     })

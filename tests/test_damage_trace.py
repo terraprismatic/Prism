@@ -66,6 +66,39 @@ class DamageTrace(unittest.TestCase):
     def check_window(self):
         return trace["check_rewind"](self.marker, self.correction, self.original, self.replay)
 
+    def birth_windows(self):
+        windows = []
+        for number, slot, serial in [(1, 1, 17), (2, 0, 18)]:
+            marker = dict(self.marker, event='damage_birth_rewind', **{'pass': number})
+            birth = dict(event='damage_birth', id=self.hit['id'], frame=95, arena_slot=slot,
+                         serial=serial, size=200, site=0x11f339, return_rva=0x14ef50)
+            capture = dict(self.pop[0], heap_generations=[[birth['id'], serial]])
+            repeat = dict(event='damage_repeat', arena_slot=slot, serial=serial, zeroed=True)
+            discard = dict(event='damage_quarantine', arena_slot=1-slot, serial=serial-1)
+            rows = [birth, capture, self.pop[1], repeat, birth, discard]
+            if number == 2:
+                rows.insert(0, dict(event='damage_reconstruct', arena_slot=slot, serial=16,
+                                    next_serial=serial, zeroed=True))
+            windows.append((marker, rows, self.correction.copy()))
+        return windows
+
+    def test_reconstruction_requires_both_adoptions_and_clean_repeats(self):
+        check = trace['check_reconstruction']
+        self.assertEqual(check(self.birth_windows()), [(95, self.hit['id'], 0x11f339, 0x14ef50)])
+        for index, change in [(0, dict(serial=15)), (0, dict(zeroed=False)),
+                              (2, dict(heap_generations=[])), (4, dict(zeroed=False)),
+                              (4, dict(serial=19)), (6, dict(serial=16))]:
+            windows = self.birth_windows()
+            windows[1][1][index].update(change)
+            with self.subTest(index=index, change=change), self.assertRaises(ValueError):
+                check(windows)
+        windows = self.birth_windows()
+        windows[1][2]['matched_bytes'] = 0
+        with self.assertRaisesRegex(ValueError, 'audited correction'):
+            check(windows)
+        with self.assertRaisesRegex(ValueError, 'two birth corrections'):
+            check(windows[:1])
+
     def test_identical_passes(self):
         self.assertEqual(self.check_window(), {(0x1010001, 17)})
 
