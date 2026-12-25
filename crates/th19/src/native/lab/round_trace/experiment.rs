@@ -10,13 +10,6 @@ struct Experiment {
 static TEST: OnceLock<Experiment> = OnceLock::new();
 static ARMED: AtomicBool = AtomicBool::new(false);
 
-thread_local! {
-    static ROUTE: Cell<bool> = const { Cell::new(false) };
-    static DRAWS: Cell<u32> = const { Cell::new(0) };
-    // Object fields read by 2540: current state, modulus for the result, mirror.
-    static PRIVATE: Cell<[u32;6]> = const { Cell::new([0, 1, 0, 0, 0xffff00, 1]) };
-}
-
 pub(in crate::native::lab) fn install(sites: &mut Vec<(layout::CallSite, *const ())>) {
     let Some(settings) = MODE.get().and_then(|m| m.network()) else {
         return;
@@ -48,21 +41,7 @@ pub(in crate::native::lab) fn install(sites: &mut Vec<(layout::CallSite, *const 
         },
         timer as *const (),
     ));
-    for (rva, instruction) in [
-        (0x4bdc, [0xe8, 0x5f, 0xd9, 0xff, 0xff]),
-        (0x4c9c, [0xe8, 0x9f, 0xd8, 0xff, 0xff]),
-    ] {
-        sites.push((
-            layout::CallSite {
-                name: "loading_float_rng",
-                rva,
-                instruction,
-                target: 0x2540,
-                target_prefix: &[0x55, 0x8b, 0xec, 0x83, 0xec, 0x24],
-            },
-            draw as *const (),
-        ));
-    }
+    install_rng(sites);
 }
 
 pub(super) fn begin() {
@@ -109,24 +88,12 @@ unsafe extern "thiscall" fn timer(this: usize, value: u32) -> u32 {
     unsafe { original(this, value) }
 }
 
-pub(super) fn scope<T>(loading: bool, run: impl FnOnce() -> T) -> T {
-    let prior = ROUTE.replace(loading && TEST.get().is_some_and(|t| t.private));
-    let result = run();
-    ROUTE.set(prior);
-    result
+pub(super) fn private() -> bool {
+    TEST.get().is_some_and(|t| t.private)
 }
 
 pub(super) fn draws() -> u32 {
     DRAWS.get()
-}
-
-type Draw = unsafe extern "thiscall" fn(usize) -> u32;
-const STREAM_B: usize = 0x1c6638;
-
-fn original_draw(base: usize) -> Draw {
-    // SAFETY: Both verified calls pass only ECX. 2540 synchronously reads
-    // and writes fields within the six-word object and retains no pointer.
-    unsafe { std::mem::transmute::<usize, Draw>(base + 0x2540) }
 }
 
 fn advance_shared(base: usize) {
@@ -134,17 +101,6 @@ fn advance_shared(base: usize) {
     for _ in 0..10 {
         // SAFETY: This is the native stream B object in the verified build.
         unsafe { original(base + STREAM_B) };
-    }
-}
-
-unsafe extern "thiscall" fn draw(rng: usize) -> u32 {
-    let base = lab_base();
-    let original = original_draw(base);
-    if rng == base + STREAM_B && ROUTE.get() {
-        DRAWS.set(DRAWS.get() + 1);
-        PRIVATE.with(|p| unsafe { original(p.as_ptr() as usize) })
-    } else {
-        unsafe { original(rng) }
     }
 }
 

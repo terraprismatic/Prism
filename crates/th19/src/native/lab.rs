@@ -21,7 +21,7 @@ pub(super) static MODE: OnceLock<crate::stage::replay::Mode> = OnceLock::new();
 #[cfg(feature = "trial-replay")]
 pub(super) mod damage_trace;
 mod playback;
-#[cfg(feature = "trial-replay")]
+#[cfg(feature = "enemy-arena")]
 pub(super) mod round_trace;
 mod roster;
 mod scope;
@@ -117,7 +117,7 @@ unsafe extern "C" fn trial_reset() {
     TRACKED.get().unwrap().lock().unwrap().enemy.after_reset();
     if let Some(settings) = MODE.get().and_then(|m| m.network()) {
         crate::stage::replay::network::prepare_next_round(base, settings);
-        #[cfg(feature = "trial-replay")]
+        #[cfg(feature = "enemy-arena")]
         round_trace::begin();
     }
 }
@@ -511,7 +511,9 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         sites.push((TRIAL_GUEST_CHARACTER, trial_guest_character as *const ()));
         sites.push((TRIAL_CARD, trial_card as *const ()));
         sites.push((TRIAL_RESET, trial_reset as *const ()));
-        #[cfg(feature = "trial-replay")]
+        #[cfg(all(feature = "enemy-arena", not(feature = "trial-replay")))]
+        round_trace::install_rng(&mut sites);
+        #[cfg(feature = "enemy-arena")]
         sites.push((round_trace::CHILD, round_trace::child as *const ()));
         #[cfg(feature = "trial-replay")]
         round_trace::experiment::install(&mut sites);

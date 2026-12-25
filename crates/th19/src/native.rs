@@ -341,8 +341,8 @@ unsafe extern "system" {
 #[unsafe(no_mangle)]
 pub unsafe extern "thiscall" fn prism_run_update(app: *mut c_void) -> i32 {
     let Some(native) = CALLS.get() else { return 0 };
-    #[cfg(feature = "trial-replay")]
-    lab::round_trace::sample(native.base, "before_update");
+    #[cfg(feature = "enemy-arena")]
+    lab::round_trace::before_update();
     // SAFETY: The wrapper replaces that call site and receives its ECX.
     let result = observe_update(native.base, app as usize, || unsafe {
         (native.update)(app)

@@ -1135,6 +1135,22 @@ tick four. Mixed 128-slot stress `a5182a42cb26530b` (adapter
 eight deferred generations on each peer, then hit the same R2 setup issue.
 Do not infer an overall reliability improvement from this test.
 
+#### Arena build: private rematch draws
+
+After those setup failures, the playable arena variant now routes only
+stream B calls from the identified synchronous loading child during ticks
+0–15 through the private generator described above. This does not advance
+shared RNG to a recorded prefix, change seed checks or carry scheduling
+delays into the package. Later waves can differ from native-heap recordings.
+The plain offline-lab variant remains unchanged.
+
+Forced `--loading-test private` with `PRISM_ENEMY_ARENA=1`, source
+`760df5aa8f328cea`, replay adapter `50df1305b94c313b`, match
+`8486aeca551ed0b3`: 30 vs 10 private draws, both workers copied 605169786,
+zero shared B advances from the loading child. Both rounds matched (3515
+and 1736 finalized states). Pool heads still differed (64813 vs 64811).
+Check slower loads beyond tick 15 and other ANM consumers separately.
+
 #### Shared generation counter
 
 10D538 reads 1D1A48 and copies it to enemy +6858 and 1D1A44. The factory

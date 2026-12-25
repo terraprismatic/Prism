@@ -32,8 +32,10 @@ rematch, create a new room.
 A build ID ending in `-arena` uses a 512-slot enemy pool (about 13 MiB
 per game), with native allocation when full. It compares checkpoint pages
 in place and shares the zeroed starting image of arena enemies. No setup
-flags are needed. Use the same ZIP on both PCs. If a match stops, keep
-both logs. A loading-animation RNG mismatch can still interrupt rematches.
+flags are needed. A loading animation uses a separate random stream to
+avoid changing gameplay when one PC loads more slowly. Later rounds can
+have different waves from older builds. Use the same ZIP on both PCs.
+If a match stops, keep both logs.
 
 ## Optional 4 GB copy
 
