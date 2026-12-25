@@ -960,6 +960,26 @@ inline shots per player**. The active head at pool +12840 is player
    shot retirement 14F020 checks the lookup at 14F062 before retiring
    damage, unlinks the shot and frees tagged shots at 14F114.
 
+**Shot identity.** 147BB6 passes player +22F8 and the side at player
++14C40 to 14F340. The pool saves the side at +12938 but initializes
+the counter at +1288C to 1 on **both** sides (14F5C7). 14F1EB and
+14F280 use the current counter for an inline shot. Only then does
+14F283..14F2A4 advance the low word, substitute 1 on wrap and combine
+it with side shifted left 16 for the next allocation. The first P2
+inline shot can therefore have ID 1. Track shot IDs within a player's
+pool and a simulation branch.
+
+11F348..11F36A uses damage manager +647C to set damage +C4 to the
+side table entry at 1D1A60 + side × 3C. 11E9F0 obtains the player
+from that entry +4 before matching damage +94 against shot +10.
+The reverse link at shot +DC holds a separate **damage ID**. Its
+heap tag says nothing about shot storage. 14F0AD..14F0F4 tests the
+shot's own +10 against +118 to decide free-list insertion and tests
+the saved ID again after clearing +10 to decide whether to free.
+The static index records the offsets under `damage_records.shots`.
+The confirmed world's `shots` digest in `world.rs::shot_hash` walks
+the 2,000-slot bullet pool, so it cannot establish player shot occupancy.
+
 **Coverage gap to measure.** The player snapshot includes inline shots,
 list pointers and the counter. Although 14F20E has no direct hook,
 D6BA2 passes the original size to the hooked allocator. The spawn
