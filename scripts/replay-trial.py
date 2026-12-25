@@ -71,7 +71,16 @@ def hold_p2_direction(tape, start, stop, direction, *, unfocus=False):
     print(f"Modified round 1 P2 movement: {direction} on indices [{start}, {stop}), {focus}")
 
 
-def run(game, picks, tape, loading_test=None):
+def replay_env(*, isolated=False, uncapped=False):
+    env = {k: v for k, v in os.environ.items()
+           if not (isolated and k.upper().startswith("PRISM_"))
+           and k.upper() not in ("PRISM_LOADING_TEST", "PRISM_REPLAY_UNCAPPED")}
+    if uncapped:
+        env["PRISM_REPLAY_UNCAPPED"] = "1"
+    return env
+
+
+def build(game, *, env=None):
     if not (game / "th19.exe").is_file():
         raise ValueError("Select a standalone v1.10c folder")
     root = Path(__file__).resolve().parents[1]
@@ -80,23 +89,42 @@ def run(game, picks, tape, loading_test=None):
                     ["--target", "i686-pc-windows-msvc", "-p", "prism-th19",
                      "--features", "trial-replay"]):
         subprocess.run(["cargo", "build", "--locked", "--release", "--target-dir", target,
-                        *options], cwd=root, check=True)
-    out = Path(tempfile.mkdtemp(dir=target, prefix="trial-replay-"))
-    print(f"Local replay directory {out}", flush=True)
+                        *options], cwd=root, env=env, check=True)
+    return target
+
+
+def launch(target, out, game, picks, tape, env, *, log=None):
     exe = out / "prism-versus.exe"
     shutil.copyfile(target / "x86_64-pc-windows-msvc/release/prism-versus.exe", exe)
     shutil.copyfile(target / "i686-pc-windows-msvc/release/prism_th19.dll", out / "th19_prism.dll")
     shutil.copyfile(target / "juno-ref/target/i686-pc-windows-msvc/release/d3d9.dll", out / "th19loader.dll")
     recording = out / "rounds.json"
     recording.write_text(json.dumps(tape))
-    env = dict(os.environ, PRISM_TH19=str(game.resolve()), PRISM_TRIAL_REPLAY=str(recording),
+    env = dict(env, PRISM_TH19=str(game.resolve()), PRISM_TRIAL_REPLAY=str(recording),
                PRISM_TEST_PICKS=json.dumps(picks), PRISM_FULL_LOG="1")
-    env.pop("PRISM_LOADING_TEST", None)
+    return subprocess.run([exe, "--match-test"], cwd=out, env=env, stdout=log,
+                          stderr=subprocess.STDOUT if log else None)
+
+
+def archive_path(out):
+    archives = list((out / "logs").glob("*-logs-host.zip"))
+    if len(archives) != 1:
+        raise ValueError(f"Expected one paired archive in {out / 'logs'}, found {len(archives)}")
+    return archives[0]
+
+
+def run(game, picks, tape, loading_test=None, *, uncapped=False):
+    target = build(game, env=replay_env())
+    out = Path(tempfile.mkdtemp(dir=target, prefix="trial-replay-"))
+    print(f"Local replay directory {out}", flush=True)
+    env = replay_env(uncapped=uncapped)
+    if uncapped:
+        print("Uncapped: correctness-only; ignore pacing and timing data", flush=True)
     if loading_test:
         env["PRISM_LOADING_TEST"] = loading_test
-    subprocess.run([exe, "--match-test"], cwd=out, env=env, check=True)
-    archive, = (out / "logs").glob("*-logs-host.zip")
-    verify["verify"](archive, archive, None, True)
+    launch(target, out, game, picks, tape, env).check_returncode()
+    archive = archive_path(out)
+    verify["verify"](archive, archive, None, not uncapped)
 
 
 if __name__ == "__main__":
@@ -104,6 +132,7 @@ if __name__ == "__main__":
     parser.add_argument("host", type=Path)
     parser.add_argument("guest", type=Path)
     parser.add_argument("--game", type=Path, help="build and launch against this standalone folder")
+    parser.add_argument("--uncapped", action="store_true", help="uncapped replay (correctness-only)")
     experiment = parser.add_mutually_exclusive_group()
     experiment.add_argument("--p2-right", nargs=2, type=int, metavar=("START", "STOP"),
                             help="force P2 right on first-round input indices [START, STOP)")
@@ -114,6 +143,8 @@ if __name__ == "__main__":
     experiment.add_argument("--loading-test", choices=("control", "private", "recorded-prefix"),
                             help="skew rematch loading and select the loading-effect RNG experiment")
     args = parser.parse_args()
+    if args.uncapped and not args.game:
+        parser.error("--uncapped requires --game")
     if args.loading_test and not args.game:
         parser.error("--loading-test requires --game")
     if (args.p2_right or args.p2_down) and not args.game:
@@ -134,6 +165,6 @@ if __name__ == "__main__":
         if args.game:
             if args.loading_test and len(tape) < 2:
                 parser.error("--loading-test needs a recording with a rematch")
-            run(args.game, picks, tape, args.loading_test)
+            run(args.game, picks, tape, args.loading_test, uncapped=args.uncapped)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
