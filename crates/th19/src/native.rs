@@ -598,8 +598,17 @@ pub unsafe extern "C" fn prism_free(address: *mut c_void) {
             }
             #[cfg(feature = "trial-replay")]
             if registry.damage.index(address.addr()).is_some() {
-                if registry.size(address.addr()).is_some() {
-                    registry.damage.immediate += 1;
+                let addr = address.addr();
+                if let Some(serial) = registry.born(addr)
+                    && registry.size(addr) == Some(crate::stage::damage_arena::LEN)
+                    && !registry.is_array(addr)
+                {
+                    registry.damage.withhold(addr, serial);
+                } else {
+                    report(
+                        json!({"event":"replay_end","result":{"Err":"invalid immediate damage free"}}),
+                    );
+                    std::process::exit(1);
                 }
                 registry.remove(address.cast());
                 count(|activity| activity.frees += 1);
@@ -626,6 +635,7 @@ pub(crate) fn damage_boundary(phase: &str, round: u8) {
 
 #[cfg(feature = "trial-replay")]
 pub(crate) fn reclaim_damage(round: u8, history_dropped: bool) -> Result<(), &'static str> {
+    lab::damage_trace::end_victory();
     if !tracing_damage()
         || std::env::var_os("PRISM_DAMAGE_RECLAIM").as_deref() != Some(std::ffi::OsStr::new("1"))
     {

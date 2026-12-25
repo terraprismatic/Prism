@@ -111,13 +111,41 @@ pub(crate) fn reclaim_damage(live: &mut Allocations) -> Result<Vec<usize>> {
         if bytes != Some(t.discarded_bytes) {
             return Err("inconsistent detached storage at teardown");
         }
+        for (&addr, item) in &live.damage.immediate {
+            let index = live
+                .damage
+                .index(addr)
+                .ok_or("invalid immediate damage address")?;
+            if live.born(addr).is_some()
+                || live.damage.is_ready(index)
+                || t.discarded.contains(&addr)
+                || slots.contains_key(&addr)
+                || t.entries.iter().any(|b| {
+                    b.ptr.addr() == addr
+                        && (b.serial > item.serial
+                            || (b.serial == item.serial
+                                && (!b.damage
+                                    || b.array
+                                    || b.bytes.len() != crate::stage::damage_arena::LEN)))
+                })
+            {
+                return Err("invalid immediate damage generation");
+            }
+            if item.timer_returned {
+                slots.insert(addr, index);
+            }
+        }
         // Validate the entire batch before dropping even one constructor image.
         t.entries.retain(|b| !slots.contains_key(&b.ptr.addr()));
         t.rewindable.retain(|b| !slots.contains_key(&b.ptr.addr()));
         for (&addr, &index) in &slots {
-            t.discarded.remove(&addr);
-            t.discarded_bytes -= crate::stage::damage_arena::LEN;
-            live.remove(addr as *mut u8);
+            // Immediate frees already left the registry and never consumed
+            // detached bytes. Do not advance the allocator sequence twice.
+            if live.damage.immediate.remove(&addr).is_none() {
+                t.discarded.remove(&addr);
+                t.discarded_bytes -= crate::stage::damage_arena::LEN;
+                live.remove(addr as *mut u8);
+            }
             live.damage.collected(index);
         }
         Ok(slots.into_keys().collect())
@@ -145,10 +173,24 @@ pub(crate) fn damage_boundary(live: &Allocations, phase: &str, round: u8) {
                 native.push(b.serial);
             }
         }
+        let mut withheld = Vec::new();
+        let mut timers = Vec::new();
+        for (&addr, item) in &live.damage.immediate {
+            if let Some(index) = live.damage.index(addr) {
+                if item.timer_returned {
+                    timers.push((index, item.serial));
+                } else {
+                    withheld.push((index, item.serial));
+                }
+            } else {
+                invalid.push(item.serial);
+            }
+        }
         report(
             json!({"event":"damage_boundary","phase":phase,"round":round,
             "capacity":live.damage.capacity(),"used":used,"ready":ready,
-            "registered":registered,"immediate":live.damage.immediate,
+            "registered":registered,"immediate":live.damage.immediate.len(),
+                        "withheld":withheld,"timers":timers,
             "arena":arena,"native":native,"invalid":invalid,
             "discarded":t.discarded.len(),"discarded_bytes":t.discarded_bytes,
             "busy":t.predicting || t.fresh.is_some() || t.pending.is_some()}),
@@ -935,7 +977,9 @@ mod tests {
         reject_damage(&mut live, native.as_mut_ptr());
         let fallback = live.sequence();
         let immediate = live.damage.allocate().unwrap();
-        live.damage.immediate += 1;
+        unsafe { live.register(immediate, LEN) };
+        live.damage.withhold(immediate.addr(), live.sequence());
+        live.remove(immediate);
         for _ in 0..100 {
             let mut burst = BTreeSet::new();
             for _ in 0..3 {
@@ -958,6 +1002,50 @@ mod tests {
                 assert_eq!(t.discarded.len(), 1);
             });
         }
+    }
+
+    #[cfg(feature = "trial-replay")]
+    #[test]
+    fn teardown_requires_matching_timer_return_and_never_frees_twice() {
+        use crate::stage::damage_arena::LEN;
+        let mut live = Allocations::default();
+        assert!(live.damage.configure(1));
+        for _ in 0..100 {
+            let ptr = live.damage.allocate().unwrap();
+            // SAFETY: this slot is exclusively owned until the simulated free.
+            unsafe { live.register(ptr, LEN) };
+            let serial = live.sequence();
+            live.damage.withhold(ptr.addr(), serial);
+            live.remove(ptr);
+            live.damage.timer_returned(ptr.addr(), serial - 1);
+            assert!(reclaim_damage(&mut live).unwrap().is_empty());
+            assert!(live.damage.allocate().is_none());
+            live.damage.timer_returned(ptr.addr(), serial);
+            assert!(live.damage.allocate().is_none());
+            assert_eq!(reclaim_damage(&mut live).unwrap(), [ptr.addr()]);
+            assert!(reclaim_damage(&mut live).unwrap().is_empty());
+            assert_eq!(live.sequence(), serial + 1);
+            assert_eq!(live.damage.occupancy(), (1, 1));
+        }
+    }
+
+    #[cfg(feature = "trial-replay")]
+    #[test]
+    fn rebound_timer_blocks_the_entire_teardown_batch() {
+        let mut live = Allocations::default();
+        let ptr = live.damage.allocate().unwrap();
+        let other = live.damage.allocate().unwrap();
+        reject_damage(&mut live, other);
+        // SAFETY: the registry owns both slots throughout this test.
+        unsafe { live.register(ptr, 0xc8) };
+        let serial = live.sequence();
+        live.damage.withhold(ptr.addr(), serial);
+        live.remove(ptr);
+        live.damage.timer_returned(ptr.addr(), serial);
+        unsafe { live.register(ptr, 0xc8) };
+        assert!(reclaim_damage(&mut live).is_err());
+        assert!(discarded(other.addr()));
+        assert_eq!(live.damage.occupancy(), (2, 0));
     }
 
     #[cfg(feature = "trial-replay")]

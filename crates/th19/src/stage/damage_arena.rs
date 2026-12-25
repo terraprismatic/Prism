@@ -1,6 +1,7 @@
 //! Trial-only storage for priority 27 overflow. Slots stay at fixed addresses
 //! across corrections. Only the spawn tape can reconstruct a rejected birth.
 use std::cell::UnsafeCell;
+use std::collections::BTreeMap;
 
 pub(crate) const LEN: usize = 0xc8;
 const CAPACITY: usize = 512;
@@ -9,11 +10,17 @@ const CAPACITY: usize = 512;
 struct Slot(UnsafeCell<[u8; LEN]>);
 
 #[derive(Default)]
+pub(crate) struct Immediate {
+    pub(crate) serial: u64,
+    pub(crate) timer_returned: bool,
+}
+
+#[derive(Default)]
 pub(crate) struct Arena {
     slots: Box<[Slot]>,
     next: usize,
     ready: Vec<usize>,
-    pub(crate) immediate: usize,
+    pub(crate) immediate: BTreeMap<usize, Immediate>,
 }
 
 impl Arena {
@@ -62,8 +69,25 @@ impl Arena {
         self.ready.contains(&index)
     }
 
-    // Never recycle immediate frees: a caller can still be unwinding from
-    // the retirement callback. Bounded exhaustion falls back to native storage.
+    // A free can occur inside the native retirement callback. Only the later
+    // teardown pass may make a positively identified timer slot available.
+    pub(crate) fn withhold(&mut self, addr: usize, serial: u64) {
+        self.immediate.insert(
+            addr,
+            Immediate {
+                serial,
+                timer_returned: false,
+            },
+        );
+    }
+
+    pub(crate) fn timer_returned(&mut self, addr: usize, serial: u64) {
+        if let Some(item) = self.immediate.get_mut(&addr)
+            && item.serial == serial
+        {
+            item.timer_returned = true;
+        }
+    }
     pub(super) fn collected(&mut self, index: usize) {
         self.ready.push(index);
     }

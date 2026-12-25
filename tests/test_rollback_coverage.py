@@ -189,6 +189,26 @@ class DamageEvidence(unittest.TestCase):
             bad = dict(after, **change)
             self.assertEqual(self.trace(before, bad)['issues'], [bad])
 
+    def test_timer_reclaim_requires_post_ko_world_effect_and_later_return(self):
+        start = dict(event='damage_boundary', round=1, phase='after_collect', capacity=2,
+                     used=2, registered=0, ready=1, immediate=1, arena=[], native=[],
+                     discarded=0, discarded_bytes=0, busy=False, invalid=[],
+                     timers=[], withheld=[[1, 7]])
+        birth = dict(self.birth, return_rva=0x11cd79, arena_slot=0, serial=9, size=200)
+        retire = dict(self.retire, site=0x11fb94, callback=0, decision='immediate',
+                      frame=10212, arena=True, serial=9)
+        before = dict(start, phase='after_teardown', ready=0, immediate=2, timers=[[0, 9]])
+        after = dict(start, phase='after_reclaim')
+        # Exercise cross-round evidence independently of first-round caller summaries.
+        seed = dict(event='round_seed', round=2)
+        self.assertEqual(self.trace(seed, start, birth, retire, before, after)['issues'], [])
+        for bad in (dict(retire, frame=birth['frame']), dict(retire, serial=8),
+                    dict(retire, callback=1), dict(retire, site=0x14fc47)):
+            self.assertIn(before, self.trace(seed, start, birth, bad, before)['issues'])
+        self.assertIn(before, self.trace(seed, birth, start, retire, before)['issues'])
+        wrong = dict(after, immediate=0, ready=2, withheld=[])
+        self.assertIn(wrong, self.trace(seed, start, birth, retire, before, wrong)['issues'])
+
     def test_unknown_caller_and_unsupported_class_are_reported(self):
         unknown = dict(self.birth, return_rva=5)
         unsupported = dict(event='unsupported_attack', class_rva=1)

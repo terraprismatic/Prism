@@ -180,11 +180,16 @@ def valid_reclaim(before, after):
     if not before or before['phase'] != 'after_teardown':
         return False
     count = len(before['arena'])
-    return after == dict(before, phase='after_reclaim', arena=[],
-                         ready=before['ready'] + count,
-                         registered=before['registered'] - count,
-                         discarded=before['discarded'] - count,
-                         discarded_bytes=before['discarded_bytes'] - 200 * count)
+    timers = len(before.get('timers', []))
+    expected = dict(before, phase='after_reclaim', arena=[],
+                    ready=before['ready'] + count + timers,
+                    immediate=before['immediate'] - timers,
+                    registered=before['registered'] - count,
+                    discarded=before['discarded'] - count,
+                    discarded_bytes=before['discarded_bytes'] - 200 * count)
+    if 'timers' in before:
+        expected['timers'] = []
+    return after == expected
 
 
 def observe(lines, constructors):
@@ -196,22 +201,44 @@ def observe(lines, constructors):
     picks = []
     probes = Counter()
     boundaries = []
+    victory_births = {}
+    returned = set()
+    victory = False
     first_round = True
     for line in lines:
         row = json.loads(line)
         event = row['event']
         if event in ('round_seed', 'round_reset', 'network_start') and row.get('round', 1) > 1:
             first_round = False
+        if victory and event == 'damage_birth' and row.get('arena_slot') is not None:
+            if row.get('return_rva') == 0x11cd79 and row.get('size') == 200:
+                victory_births[row['serial']] = row
+        if victory and event == 'damage_retire':
+            birth = victory_births.pop(row.get('serial'), None)
+            if (birth and row.get('arena') and row.get('decision') == 'immediate'
+                    and row['site'] == 0x11fb94 and row['callback'] == 0
+                    and row['id'] == birth['id'] and row['frame'] is not None
+                    and birth['frame'] is not None and row['frame'] > birth['frame']):
+                returned.add((birth['arena_slot'], birth['serial']))
         if event == 'damage_boundary':
+            if row['phase'] == 'after_collect':
+                victory = True
+                victory_births.clear()
+            elif row['phase'] == 'after_teardown':
+                victory = False
             previous = boundaries[-1] if boundaries else None
             boundaries.append(row)
-            slots = [slot for slot, _ in row['arena']]
+            immediate = row.get('timers', []) + row.get('withheld', [])
+            slots = [slot for slot, _ in row['arena'] + immediate]
             serials = [serial for _, serial in row['arena']] + row['native']
+            generations = serials + [serial for _, serial in immediate]
             if (row['invalid'] or row['busy'] or not 0 <= row['used'] <= row['capacity']
                     or row['used'] != row['ready'] + row['registered'] + row['immediate']
-                    or len(slots) > row['registered'] or len(set(slots)) != len(slots)
+                    or ('timers' in row and len(immediate) != row['immediate'])
+                    or any(tuple(pair) not in returned for pair in row.get('timers', []))
+                    or len(row['arena']) > row['registered'] or len(set(slots)) != len(slots)
                     or any(not 0 <= slot < row['used'] for slot in slots)
-                    or len(set(serials)) != len(serials) or len(serials) > row['discarded']
+                    or len(set(generations)) != len(generations) or len(serials) > row['discarded']
                     or len(serials) * 200 > row['discarded_bytes']
                     or (row['phase'] == 'after_reclaim' and not valid_reclaim(previous, row))):
                 issues.append(row)
@@ -357,7 +384,8 @@ def summary(report):
             for b in peer['arena_boundaries']:
                 print(f"    R{b['round']} {b['phase']}: {b['registered']} registered, "
                       f"{b['ready']} ready, {b['capacity'] - b['used']} unused, "
-                      f"{b['immediate']} immediate, quarantined {len(b['arena'])} arena / "
+                      f"{b['immediate']} immediate ({len(b.get('timers', []))} timers), "
+                      f"quarantined {len(b['arena'])} arena / "
                       f"{len(b['native'])} native, {b['discarded_bytes']} B detached total")
             lifetimes = peer['heap_lifetimes']
             evidence = {field: sum(bool(g[field]) for g in lifetimes)

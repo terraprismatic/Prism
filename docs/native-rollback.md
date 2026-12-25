@@ -824,11 +824,36 @@ seeds, only initial RNG differed (B 20457127 vs 1389455721). Guest loading
 ANM slot 2 logged another ten draws at tick 4 absent on host. The retry
 does not resolve that setup discrepancy.
 
-Repeated reclamation and reuse were exercised over 100 synthetic bursts,
-not a second live overflow burst in a later round. Next verify actual slot
-reuse with such a fixture. Trace immediate frees by generation before
-considering them separately; these post-KO frees do not establish same-update
-heap hits during rollback.
+#### Post-KO timer reclamation
+
+Add `PRISM_DAMAGE_TIMERS=1` alongside `PRISM_DAMAGE_RECLAIM=1` to include
+verified victory effects. In `8d6fc8525f36aa44` both peers had eight arena
+world effects born after KO at native frame 10292 and immediately freed by
+the timer at 10332. Here immediate means no checkpoint deferred the free,
+not that the object died on its birth frame.
+
+Require a post-KO world-effect call at `0x11CD74`, matching address, serial
+and damage ID, and a later frame with callback zero. Only after the native
+`0x11FB94` retirement returns can the slot qualify. It remains unavailable
+until teardown validates the batch. Immediate frees already left the registry;
+returning them must not advance the allocator sequence or subtract detached
+bytes again. `rollback-coverage.py` checks timer pairs against the post-KO
+birth and retirement events. All other immediate frees stay withheld.
+
+Source `384e6f4c86f094bc`, adapter `9d3a3a81adc3588c`, native baseline
+`a9b39c8508a7a6f3`:
+
+| Match | Slots | Peer | Ready before → after | Quarantine + timers returned | Native retained |
+| --- | ---: | --- | ---: | ---: | ---: |
+| `6f9fe1f3b1cd6a80` | 32 | both | 2 → 20 | 10 + 8 | 0 |
+| `4c6a5a2003bda4d1` | 4 | host | 0 → 4 | 4 + 0 | 6 |
+| `4c6a5a2003bda4d1` | 4 | guest | 0 → 4 | 0 + 4 | 10 |
+
+Both matches passed both rewind checks and matched 17,035 finalized worlds
+per peer. The 32-slot peers had 12 unused slots each. Round-two teardown
+returned nothing further. Tests exercised 100 synthetic cycles for each
+reclamation path. Next verify actual reuse with a second live overflow burst
+in a later round. Same-update gameplay hits and rematch RNG remain open.
 
 ## What the allocator hooks actually cover
 

@@ -10,8 +10,11 @@ const COLLISION: usize = 0x11e670;
 const TEST_SITE: usize = 0x1205ac;
 pub(crate) static ENABLED: AtomicBool = AtomicBool::new(false);
 static ARENA: AtomicBool = AtomicBool::new(false);
+static TIMERS: AtomicBool = AtomicBool::new(false);
 thread_local! {
     pub(in crate::native) static CREATING: Cell<bool> = const { Cell::new(false) };
+    // Arena address -> (allocation generation, damage ID, native frame).
+    static VICTORY_BIRTHS: RefCell<HashMap<usize, (u64, u32, u32)>> = RefCell::default();
 }
 
 pub(super) fn configure_arena(registry: &Mutex<Allocations>) -> bool {
@@ -41,6 +44,10 @@ pub(super) fn install(sites: &mut Vec<(layout::CallSite, *const ())>) {
     ENABLED.store(true, Ordering::Relaxed);
     ARENA.store(
         std::env::var_os("PRISM_DAMAGE_ARENA").as_deref() == Some(std::ffi::OsStr::new("1")),
+        Ordering::Relaxed,
+    );
+    TIMERS.store(
+        std::env::var_os("PRISM_DAMAGE_TIMERS").as_deref() == Some(std::ffi::OsStr::new("1")),
         Ordering::Relaxed,
     );
     let mut add = |rva: usize, target: usize, hook: *const ()| {
@@ -162,7 +169,8 @@ unsafe extern "fastcall" fn birth<const SITE: usize>(manager: usize, pc: usize) 
     CREATING.set(previous);
     if slot != 0 {
         let id = word(&LocalMemory, slot + 0x90);
-        let mut event = json!({"event":"damage_birth","frame":frame(base),"site":SITE,
+        let born_frame = frame(base);
+        let mut event = json!({"event":"damage_birth","frame":born_frame,"site":SITE,
             "return_rva":pc.checked_sub(base),"id":id});
         // A replay may reconstruct the same logical ID in different storage.
         if id.is_some_and(|id| id & 0x1000000 != 0)
@@ -174,6 +182,15 @@ unsafe extern "fastcall" fn birth<const SITE: usize>(manager: usize, pc: usize) 
             if ARENA.load(Ordering::Relaxed) {
                 event["arena_slot"] = json!(live.damage.index(slot));
                 event["arena_capacity"] = json!(live.damage.capacity());
+                if TIMERS.load(Ordering::Relaxed)
+                    && pc.checked_sub(base) == Some(0x11cd79)
+                    && crate::stage::replay::network::between_rounds()
+                    && live.damage.index(slot).is_some()
+                    && let (Some(serial), Some(id), Some(frame)) = (live.born(slot), id, born_frame)
+                {
+                    VICTORY_BIRTHS
+                        .with_borrow_mut(|births| births.insert(slot, (serial, id, frame)));
+                }
             }
         }
         report(event);
@@ -216,6 +233,10 @@ pub(in crate::native) fn decision(slot: usize, live: &Allocations, deferred: boo
             held.remove(&slot);
         }
     });
+}
+
+pub(in crate::native) fn end_victory() {
+    VICTORY_BIRTHS.with_borrow_mut(HashMap::clear);
 }
 
 // A rejected branch can leave diagnostic attribution, not a pending native free.
@@ -280,8 +301,25 @@ unsafe extern "thiscall" fn retire<const SITE: usize>(slot: usize) {
     }));
     unsafe { original(slot) };
     if let Some(item) = CURRENT.replace(previous) {
+        let retired_frame = frame(base);
+        if item.arena == Some(true)
+            && TIMERS.load(Ordering::Relaxed)
+            && let Some((serial, born_id, born_frame)) =
+                VICTORY_BIRTHS.with_borrow_mut(|births| births.remove(&slot))
+            && SITE == 0x11fb94
+            && callback == Some(0)
+            && item.decision == "immediate"
+            && item.serial == Some(serial)
+            && id == born_id
+            && retired_frame.is_some_and(|now| now > born_frame)
+            && crate::stage::replay::network::between_rounds()
+            && let Some(registry) = TRACKED.get()
+            && let Ok(mut live) = registry.lock()
+        {
+            live.damage.timer_returned(slot, serial);
+        }
         report(
-            json!({"event":"damage_retire","frame":frame(base),"site":SITE,
+            json!({"event":"damage_retire","frame":retired_frame,"site":SITE,
             "id":id,"callback":callback,"decision":item.decision,"serial":item.serial,"arena":item.arena}),
         );
     }
