@@ -749,6 +749,30 @@ def damage_collection(code, following, method):
     for pc, op, arg in [
         (0x109ad1, "push", "0x1"),
         (0x109c4b, "push", "0x0"),
+        # The dispatching enemy pass supplies either a radius or an
+        # extent pointer. A fresh shot takes the zero shape-mask path.
+        (0x109bf6, "mov", "ecx,DWORD PTR [edi+0x516c]"),
+        (0x109c03, "test", "cl,0x21"),
+        (0x109c06, "jne", "0x509ee0"),
+        (0x109c0c, "movss", "xmm0,DWORD PTR [edi+0x120]"),
+        (0x109c22, "jbe", "0x509cc7"),
+        (0x109c34, "test", "ecx,0x1000"),
+        (0x109c56, "jne", "0x509c6c"),
+        (0x109c68, "push", "0x0"),
+        (0x109c7b, "push", "edx"),
+        (0x109c7d, "call", "0x520450"),
+        (0x11eae8, "mov", "esi,DWORD PTR [edi+0x6440]"),
+        (0x11eaf0, "je", "0x51eba3"),
+        (0x11ebac, "push", "0xc8"),
+        (0x11ebbb, "call", "0x4d6b50"),
+        (0x11f373, "and", "eax,0xffffffc1"),
+        (0x11f498, "mov", "DWORD PTR [edi+0xa8],0x0"),
+        (0x11f4ac, "mov", "DWORD PTR [edi+0xb0],0x0"),
+        (0x11e67a, "and", "eax,0xe"),
+        (0x11e67d, "jne", "0x51e740"),
+        (0x11e68b, "je", "0x51e6f5"),
+        (0x11e6de, "call", "0x4d2c30"),
+        (0x11e736, "call", "0x4d44e0"),
         (0x11f450, "dec", "eax"),
         (0x11f451, "mov", "DWORD PTR [edi+0x7c],eax"),
         (0x11f484, "mov", "DWORD PTR [edi+0xa4],0x1"),
@@ -764,6 +788,11 @@ def damage_collection(code, following, method):
         (0x120570, "idiv", "DWORD PTR [esi+0xa4]"),
         (0x12057e, "cmp", "DWORD PTR [esi+0xac],edx"),
         (0x12058a, "cmp", "DWORD PTR [esi+0x98],edx"),
+        (0x1205ac, "call", "0x51e670"),
+        (0x1205b3, "je", "0x52079e"),
+        (0x1205b9, "mov", "ecx,DWORD PTR [esi+0xb0]"),
+        (0x120609, "cmp", "DWORD PTR [esi+0xa8],eax"),
+        (0x120615, "mov", "DWORD PTR [esi+0xa8],eax"),
         (0x1206d6, "cmp", "DWORD PTR [ebx+0x1c],0x0"),
         (0x1206e0, "jne", "0x520731"),
         (0x120717, "push", "esi"),
@@ -808,7 +837,9 @@ def damage_collection(code, following, method):
             raise ValueError(f"review post-retirement copy in hit {slot}")
         copies[str(slot)] = dict(entry=hex(entry), radial=hex(create), lookup=hex(lookup),
                                  retire=hex(retire), stores=stores)
-    return dict(after_dispatch=accesses(0x12071a, 0x12079e), after_retire=copies)
+    return dict(after_dispatch=accesses(0x12071a, 0x12079e), after_retire=copies,
+                shot_collision=dict(enemy_call="0x109c7d", test="0x11e670",
+                                    radius="0xd44e0", extents="0xd2c30"))
 
 
 def damage_records(data, code, following, method, calls):

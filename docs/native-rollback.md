@@ -1128,6 +1128,25 @@ Target filters and collision at 1205AC still apply. Of the two priority
 and the counter write via 1206D6..E0. 109C7D pushes zero at 109C4B,
 allowing both. There is no general one-update grace period here.
 
+**Which target geometry can trigger a hit?** In the dispatching enemy
+pass, 109BF6 loads enemy +516C. A set bit in mask 0x21 skips this
+path. Enemy +120 must compare greater than zero at 109C1F. The test
+at 109C34 then selects the arguments to 109C7D. Both branches pass
+enemy +48 as the target position.
+
+| Enemy +516C bit 0x1000 | Target arguments | Fresh shot collision call |
+| --- | --- | --- |
+| Clear | Null extent pointer, radius from +120 divided by 2 | 11E736 → D44E0 |
+| Set | Pointer to +120, value from +130 in XMM3 | 11E6DE → D2C30 |
+
+11F373 clears shape bits 0xE before 11F376 sets bit zero. With these
+flags, 1205AC enters 11E670 and the extent pointer selects the helper
+at 11E68B. A false return skips the record at 1205B3. The constructor
+also zeros +B0 and +A8. This bypasses the group 1..4 comparison at
+1205BF on first use. A nonzero target ID can then be stored at +A8
+at 120615 and suppress a repeat against that ID. Later filters still
+apply. The audit indexes these calls under `damage_collection.shot_collision`.
+
 The synthetic test
 `damage_storage_requires_a_capture_before_retirement_is_deferred`
 exercises both sides of the checkpoint boundary. A fresh unobserved
