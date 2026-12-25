@@ -55,6 +55,45 @@ pub(super) fn start_fresh(serial: u64, recycle: bool) -> Result<()> {
     })
 }
 
+#[cfg(feature = "trial-replay")]
+pub(crate) fn damage_boundary(live: &Allocations, phase: &str, round: u8) {
+    TAPE.with_borrow(|t| {
+        let (used, ready) = live.damage.occupancy();
+        let registered = live
+            .births_after(0)
+            .filter(|(addr, _, _)| live.damage.index(*addr).is_some())
+            .count();
+        let mut arena = Vec::new();
+        let mut native = Vec::new();
+        let mut invalid = Vec::new();
+        for b in t.rewindable.iter().filter(|b| b.damage) {
+            let addr = b.ptr.addr();
+            if !t.discarded.contains(&addr)
+                || live.born(addr) != Some(b.serial)
+                || live.size(addr) != Some(crate::stage::damage_arena::LEN)
+                || b.bytes.len() != crate::stage::damage_arena::LEN
+                || b.array
+                || live.is_array(addr)
+                || b.released.is_some()
+            {
+                invalid.push(b.serial);
+            } else if let Some(slot) = live.damage.index(addr) {
+                arena.push((slot, b.serial));
+            } else {
+                native.push(b.serial);
+            }
+        }
+        report(
+            json!({"event":"damage_boundary","phase":phase,"round":round,
+            "capacity":live.damage.capacity(),"used":used,"ready":ready,
+            "registered":registered,"immediate":live.damage.immediate,
+            "arena":arena,"native":native,"invalid":invalid,
+            "discarded":t.discarded.len(),"discarded_bytes":t.discarded_bytes,
+            "busy":t.predicting || t.fresh.is_some() || t.pending.is_some()}),
+        );
+    });
+}
+
 pub(super) fn storage_stats() -> (usize, usize) {
     TAPE.with_borrow(|t| (t.recycled, t.discarded_bytes))
 }

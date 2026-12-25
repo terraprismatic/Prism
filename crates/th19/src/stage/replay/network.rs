@@ -672,6 +672,8 @@ pub(crate) fn prepare_next_round(base: usize, settings: Settings) {
         let Ok(mut run) = cell.try_borrow_mut() else {
             end(Err("unexpected nested round reset"))
         };
+        #[cfg(feature = "trial-replay")]
+        crate::native::damage_boundary("after_teardown", run.score.round() - 1);
         if let Err(reason) = run.seed_next_round(&crate::native::LocalMemory, base, settings) {
             end(Err(reason));
         }
@@ -707,6 +709,8 @@ impl Run {
             json!({"event":"round_reset","round":self.score.round(),"score":self.score,
             "seed":self.next_seed,"frame":frame,"transition_ticks":self.searched}),
         );
+        #[cfg(feature = "trial-replay")]
+        crate::native::damage_boundary("round_start", self.score.round());
         self.searched = 0;
         LOADING_TRIAL.set(true);
         BETWEEN.set(false);
@@ -1225,7 +1229,11 @@ impl Run {
                         knockout_ids: Some(w.enemy_ids),
                         ..Self::default()
                     };
+                    #[cfg(feature = "trial-replay")]
+                    crate::native::damage_boundary("before_collect", number);
                     crate::native::discard_retired(registry);
+                    #[cfg(feature = "trial-replay")]
+                    crate::native::damage_boundary("after_collect", number);
                     PENDING.set(None);
                     HUMAN_INPUT.set(0);
                     BETWEEN.set(true);

@@ -162,6 +162,20 @@ class DamageEvidence(unittest.TestCase):
             self.assertNotIn('overlap_then_default_hit', row)
             self.assertEqual(row['same_update_retirements'], 1)
 
+    def test_boundary_ownership_spans_rounds_without_merging_births(self):
+        before = dict(event='damage_boundary', round=1, phase='after_teardown', capacity=4,
+                      used=3, registered=1, ready=1, immediate=1, arena=[[0, 9]], native=[12],
+                      discarded=2, discarded_bytes=400, busy=False, invalid=[])
+        after = dict(before, round=2, phase='round_start')
+        result = self.trace(before, dict(event='round_seed', round=2), after, self.birth)
+        self.assertEqual(result['arena_boundaries'], [before, after])
+        self.assertEqual(result['issues'], [])
+        self.assertEqual(result['damage'], [])
+        for change in (dict(busy=True), dict(invalid=[9]), dict(ready=2), dict(native=[9]),
+                       dict(arena=[[3, 9]]), dict(discarded_bytes=200), dict(discarded=1)):
+            bad = dict(after, **change)
+            self.assertEqual(self.trace(bad)['issues'], [bad])
+
     def test_unknown_caller_and_unsupported_class_are_reported(self):
         unknown = dict(self.birth, return_rva=5)
         unsupported = dict(event='unsupported_attack', class_rva=1)

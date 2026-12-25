@@ -184,11 +184,28 @@ def observe(lines, constructors):
     pending = defaultdict(dict)
     picks = []
     probes = Counter()
+    boundaries = []
+    first_round = True
     for line in lines:
         row = json.loads(line)
         event = row['event']
         if event in ('round_seed', 'round_reset', 'network_start') and row.get('round', 1) > 1:
-            break
+            first_round = False
+        if event == 'damage_boundary':
+            boundaries.append(row)
+            slots = [slot for slot, _ in row['arena']]
+            serials = [serial for _, serial in row['arena']] + row['native']
+            if (row['invalid'] or row['busy'] or not 0 <= row['used'] <= row['capacity']
+                    or row['used'] != row['ready'] + row['registered'] + row['immediate']
+                    or len(slots) > row['registered'] or len(set(slots)) != len(slots)
+                    or any(not 0 <= slot < row['used'] for slot in slots)
+                    or len(set(serials)) != len(serials) or len(serials) > row['discarded']
+                    or len(serials) * 200 > row['discarded_bytes']):
+                issues.append(row)
+            continue
+        # Gameplay IDs and frame numbers restart; only storage evidence spans rounds.
+        if not first_round:
+            continue
         if event == 'network_start':
             picks = row.get('picks', [])
         if event.startswith('unsupported_') or event == 'unaccounted':
@@ -240,7 +257,7 @@ def observe(lines, constructors):
     for group, pairs in distinct.items():
         counts[group]['distinct_birth_pairs'] = len(pairs)
     return dict(picks=picks, probes=probes, issues=issues + heap_trace.issues,
-                arena_capacity=heap_trace.capacity,
+                arena_capacity=heap_trace.capacity, arena_boundaries=boundaries,
                 heap_lifetimes=list(heap_trace.generations.values()),
                 unlinked_heap_samples=heap_trace.unlinked,
                 damage=[dict(side=side, caller=caller, storage=storage, **events)
@@ -324,6 +341,11 @@ def summary(report):
             print(f"  baseline worlds matched per peer by round: {trial['matched_worlds_per_peer']}")
         for role, peer in trial['peers'].items():
             print(f"  {role}: {len(peer['issues'])} issues, {dict(peer['probes'])}")
+            for b in peer['arena_boundaries']:
+                print(f"    R{b['round']} {b['phase']}: {b['registered']} registered, "
+                      f"{b['ready']} ready, {b['capacity'] - b['used']} unused, "
+                      f"{b['immediate']} immediate, quarantined {len(b['arena'])} arena / "
+                      f"{len(b['native'])} native, {b['discarded_bytes']} B detached total")
             lifetimes = peer['heap_lifetimes']
             evidence = {field: sum(bool(g[field]) for g in lifetimes)
                         for field in ('births', 'captures', 'retirements', 'releases')}

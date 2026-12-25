@@ -13,6 +13,7 @@ pub(crate) struct Arena {
     slots: Box<[Slot]>,
     next: usize,
     ready: Vec<usize>,
+    pub(crate) immediate: usize,
 }
 
 impl Arena {
@@ -28,6 +29,10 @@ impl Arena {
 
     pub(crate) fn capacity(&self) -> usize {
         self.slots.len()
+    }
+
+    pub(super) fn occupancy(&self) -> (usize, usize) {
+        (self.next, self.ready.len())
     }
 
     pub(crate) fn allocate(&mut self) -> Option<*mut u8> {

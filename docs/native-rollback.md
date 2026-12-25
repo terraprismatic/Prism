@@ -770,6 +770,38 @@ round one. Next measure retained storage across repeated bursts and resets
 before deciding when to reclaim it. This fixture does not establish a
 production capacity or safe reclamation for same-update heap hits.
 
+#### Damage storage across round transitions
+
+Source `384e6f4c86f094bc`, adapter `7e8d4a681ceffec6`, baseline
+`a9b39c8508a7a6f3`. With the same trial settings, `damage_boundary` samples
+both sides of KO collection, the return from native teardown at `0x132f94`
+and next-round frame one. `rollback-coverage.py` keeps first-round gameplay
+counts separate from `arena_boundaries` across all rounds. Used slots are
+registered, ready or immediately freed but withheld. Quarantined arena
+slots are a subset of registered slots; native ones are not arena demand.
+Detached bytes cover all object families, not just damage.
+
+| Match | Slots | Peer | Quarantined arena / native | Ready after KO → teardown | Immediate at teardown |
+| --- | ---: | --- | ---: | ---: | ---: |
+| `71fd14902a3db473` | 32 | both | 10 / 0 | 10 → 2 | 8 |
+| `4fa4b460eb621214` | 4 | host | 4 / 6 | 0 → 0 | 0 |
+| `4fa4b460eb621214` | 4 | guest | 0 / 10 | 4 → 0 | 4 |
+
+The ten quarantined generations per peer survived into round three. The
+32-slot peers touched 20 slots each. KO collection did not reclaim rejected
+births, and native gameplay still consumed ready slots before teardown.
+Both trials matched all 17,035 baseline worlds per peer, reconstructed ten
+births at 13910 and repeated eight deferred hits at 13922. The initial
+32-slot verifier rejected a boundary diagnostic before victory input zero;
+both games finished successfully and the unchanged archive passed after
+allowing that diagnostic between inputs.
+
+No reclamation policy changed. Next test returning only verified detached
+arena generations after teardown, checking the retirement state and removing
+stale tape references before reuse. Keep native fallback and immediate frees
+separate. These post-KO frees do not establish same-update heap hits during
+rollback, and the later rounds did not exercise a second comparable burst.
+
 ## What the allocator hooks actually cover
 
 The counts below include the entire executable. The hook column combines

@@ -598,6 +598,9 @@ pub unsafe extern "C" fn prism_free(address: *mut c_void) {
             }
             #[cfg(feature = "trial-replay")]
             if registry.damage.index(address.addr()).is_some() {
+                if registry.size(address.addr()).is_some() {
+                    registry.damage.immediate += 1;
+                }
                 registry.remove(address.cast());
                 count(|activity| activity.frees += 1);
                 return;
@@ -608,6 +611,17 @@ pub unsafe extern "C" fn prism_free(address: *mut c_void) {
     }
     // SAFETY: This forwards the original caller's pointer to its normal free.
     unsafe { (native.free)(address) }
+}
+
+#[cfg(feature = "trial-replay")]
+pub(crate) fn damage_boundary(phase: &str, round: u8) {
+    if tracing_damage()
+        && let Some(registry) = TRACKED.get()
+        && let Ok(live) = registry.lock()
+        && live.damage.capacity() != 0
+    {
+        crate::stage::replay::spawns::damage_boundary(&live, phase, round);
+    }
 }
 
 #[cfg(feature = "offline-lab")]

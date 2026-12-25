@@ -155,7 +155,7 @@ def rounds(path, seat, pacing=False, *, allow_interrupted=False):
                             # the winner moves after the last rollback capture.
                             while motion and motion.get("event") in (
                                     "script_shake", "damage_birth", "damage_collision", "damage_inline_retire",
-                                    "damage_retire", "damage_release"):
+                                    "damage_retire", "damage_release", "damage_boundary"):
                                 motion = json.loads(next(handle, "null"))
                             if (not motion or motion.get("event") != "victory_input"
                                     or motion["tick"] != i or motion["winner"] != row["winner"]
