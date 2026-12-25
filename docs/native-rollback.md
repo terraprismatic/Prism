@@ -796,11 +796,39 @@ births at 13910 and repeated eight deferred hits at 13922. The initial
 both games finished successfully and the unchanged archive passed after
 allowing that diagnostic between inputs.
 
-No reclamation policy changed. Next test returning only verified detached
-arena generations after teardown, checking the retirement state and removing
-stale tape references before reuse. Keep native fallback and immediate frees
-separate. These post-KO frees do not establish same-update heap hits during
-rollback, and the later rounds did not exercise a second comparable burst.
+#### Trial reclamation of quarantined damage
+
+Add `PRISM_DAMAGE_RECLAIM=1` to the traced arena trial to return rejected
+arena generations after teardown, before seeding the next round. Unset keeps
+the measurement-only behavior above. Require dropped history, idle retirement
+and spawn state, exact registry and constructor identities, unique non-ready
+slots and consistent discarded storage before modifying the batch. Remove
+stale tape images and release attribution without invoking a native destructor
+or heap free. Coverage checks `after_reclaim` against `after_teardown`:
+each returned slot removes one registration and 200 detached bytes. Neither
+native fallback generations nor immediate frees are eligible.
+
+Same source and baseline as above, adapter `320a55781cc9bfa5`:
+
+| Match | Slots | Peer | Ready before → after | Native retained | Immediate withheld |
+| --- | ---: | --- | ---: | ---: | ---: |
+| `8d6fc8525f36aa44` | 32 | both | 2 → 12 | 0 | 8 |
+| `91faf042016cde32` | 4 | host | 0 → 4 | 6 | 0 |
+| `91faf042016cde32` | 4 | guest | 0 → 0 | 10 | 4 |
+
+Both completed trials matched 17,035 baseline worlds per peer and passed
+both rewind checks. Round-two teardown returned no additional slots. The
+first four-slot attempt `ef37278abee68820` matched 13,994 and 1,150 worlds
+between peers, then stopped at round-three frame 90 before any polls. Equal
+seeds, only initial RNG differed (B 20457127 vs 1389455721). Guest loading
+ANM slot 2 logged another ten draws at tick 4 absent on host. The retry
+does not resolve that setup discrepancy.
+
+Repeated reclamation and reuse were exercised over 100 synthetic bursts,
+not a second live overflow burst in a later round. Next verify actual slot
+reuse with such a fixture. Trace immediate frees by generation before
+considering them separately; these post-KO frees do not establish same-update
+heap hits during rollback.
 
 ## What the allocator hooks actually cover
 

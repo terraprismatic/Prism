@@ -176,6 +176,19 @@ class DamageEvidence(unittest.TestCase):
             bad = dict(after, **change)
             self.assertEqual(self.trace(bad)['issues'], [bad])
 
+    def test_reclaim_requires_exact_arena_only_transfer(self):
+        before = dict(event='damage_boundary', round=1, phase='after_teardown', capacity=4,
+                      used=3, registered=1, ready=1, immediate=1, arena=[[0, 9]], native=[12],
+                      discarded=2, discarded_bytes=400, busy=False, invalid=[])
+        after = dict(before, phase='after_reclaim', arena=[], ready=2, registered=0,
+                     discarded=1, discarded_bytes=200)
+        self.assertEqual(self.trace(before, after)['issues'], [])
+        self.assertEqual(self.trace(after)['issues'], [after])
+        for change in (dict(native=[13]), dict(discarded_bytes=400), dict(round=2),
+                       dict(ready=3, immediate=0), dict(discarded=2)):
+            bad = dict(after, **change)
+            self.assertEqual(self.trace(before, bad)['issues'], [bad])
+
     def test_unknown_caller_and_unsupported_class_are_reported(self):
         unknown = dict(self.birth, return_rva=5)
         unsupported = dict(event='unsupported_attack', class_rva=1)

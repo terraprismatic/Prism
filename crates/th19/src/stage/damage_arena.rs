@@ -58,6 +58,10 @@ impl Arena {
         (offset.is_multiple_of(stride) && offset / stride < self.next).then_some(offset / stride)
     }
 
+    pub(super) fn is_ready(&self, index: usize) -> bool {
+        self.ready.contains(&index)
+    }
+
     // Never recycle immediate frees: a caller can still be unwinding from
     // the retirement callback. Bounded exhaustion falls back to native storage.
     pub(super) fn collected(&mut self, index: usize) {

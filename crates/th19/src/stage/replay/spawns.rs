@@ -56,6 +56,75 @@ pub(super) fn start_fresh(serial: u64, recycle: bool) -> Result<()> {
 }
 
 #[cfg(feature = "trial-replay")]
+impl Birth {
+    fn detached_damage(&self, live: &Allocations, discarded: &BTreeSet<usize>) -> bool {
+        let addr = self.ptr.addr();
+        self.damage
+            && discarded.contains(&addr)
+            && live.born(addr) == Some(self.serial)
+            && live.size(addr) == Some(crate::stage::damage_arena::LEN)
+            && self.bytes.len() == crate::stage::damage_arena::LEN
+            && !self.array
+            && !live.is_array(addr)
+            && self.released.is_none()
+    }
+}
+
+// Only after native teardown and dropping Run. Rejected objects must never
+// run destructors against the corrected lists or reach the native allocator.
+#[cfg(feature = "trial-replay")]
+pub(crate) fn reclaim_damage(live: &mut Allocations) -> Result<Vec<usize>> {
+    TAPE.with_borrow_mut(|t| {
+        if !retire::idle()
+            || t.predicting
+            || t.fresh.is_some()
+            || t.pending.is_some()
+            || t.recycle
+            || !t.created.is_empty()
+            || !t.speculative.is_empty()
+            || !t.skipped.is_empty()
+        {
+            return Err("active rollback during damage reclamation");
+        }
+        let mut slots = BTreeMap::new();
+        for b in &t.rewindable {
+            let addr = b.ptr.addr();
+            let Some(index) = live.damage.index(addr) else {
+                continue;
+            };
+            if !b.detached_damage(live, &t.discarded)
+                || live.damage.is_ready(index)
+                || slots.insert(addr, index).is_some()
+                || t.entries
+                    .iter()
+                    .any(|old| old.ptr == b.ptr && old.serial >= b.serial)
+            {
+                return Err("invalid quarantined damage generation");
+            }
+        }
+        let bytes = t.discarded.iter().try_fold(0usize, |total, &addr| {
+            if live.damage.index(addr).is_some() && !slots.contains_key(&addr) {
+                return None;
+            }
+            total.checked_add(live.size(addr)?)
+        });
+        if bytes != Some(t.discarded_bytes) {
+            return Err("inconsistent detached storage at teardown");
+        }
+        // Validate the entire batch before dropping even one constructor image.
+        t.entries.retain(|b| !slots.contains_key(&b.ptr.addr()));
+        t.rewindable.retain(|b| !slots.contains_key(&b.ptr.addr()));
+        for (&addr, &index) in &slots {
+            t.discarded.remove(&addr);
+            t.discarded_bytes -= crate::stage::damage_arena::LEN;
+            live.remove(addr as *mut u8);
+            live.damage.collected(index);
+        }
+        Ok(slots.into_keys().collect())
+    })
+}
+
+#[cfg(feature = "trial-replay")]
 pub(crate) fn damage_boundary(live: &Allocations, phase: &str, round: u8) {
     TAPE.with_borrow(|t| {
         let (used, ready) = live.damage.occupancy();
@@ -68,14 +137,7 @@ pub(crate) fn damage_boundary(live: &Allocations, phase: &str, round: u8) {
         let mut invalid = Vec::new();
         for b in t.rewindable.iter().filter(|b| b.damage) {
             let addr = b.ptr.addr();
-            if !t.discarded.contains(&addr)
-                || live.born(addr) != Some(b.serial)
-                || live.size(addr) != Some(crate::stage::damage_arena::LEN)
-                || b.bytes.len() != crate::stage::damage_arena::LEN
-                || b.array
-                || live.is_array(addr)
-                || b.released.is_some()
-            {
+            if !b.detached_damage(live, &t.discarded) {
                 invalid.push(b.serial);
             } else if let Some(slot) = live.damage.index(addr) {
                 arena.push((slot, b.serial));
@@ -846,6 +908,83 @@ mod tests {
         assert!(transient_groups(0, &live, &[3, 4]).is_none());
     }
     #[cfg(feature = "trial-replay")]
+    fn reject_damage(live: &mut Allocations, ptr: *mut u8) {
+        use crate::stage::damage_arena::LEN;
+        // SAFETY: callers keep each slot alive until it leaves the registry.
+        unsafe { live.register(ptr, LEN) };
+        TAPE.with_borrow_mut(|t| {
+            t.remember(Birth {
+                serial: live.sequence(),
+                released: None,
+                ptr,
+                array: false,
+                damage: true,
+                bytes: Box::<[u8]>::new_uninit_slice(LEN),
+            })
+        });
+        quarantine(BTreeSet::from([ptr.addr()]), live).unwrap();
+    }
+
+    #[cfg(feature = "trial-replay")]
+    #[test]
+    fn teardown_reuses_only_quarantined_arena_storage_across_bursts() {
+        use crate::stage::damage_arena::LEN;
+        let mut native = [0u8; LEN];
+        let mut live = Allocations::default();
+        assert!(live.damage.configure(4));
+        reject_damage(&mut live, native.as_mut_ptr());
+        let fallback = live.sequence();
+        let immediate = live.damage.allocate().unwrap();
+        live.damage.immediate += 1;
+        for _ in 0..100 {
+            let mut burst = BTreeSet::new();
+            for _ in 0..3 {
+                let ptr = live.damage.allocate().unwrap();
+                assert_ne!(ptr, immediate);
+                assert!(burst.insert(ptr.addr()));
+                reject_damage(&mut live, ptr);
+            }
+            assert!(live.damage.allocate().is_none());
+            assert_eq!(
+                reclaim_damage(&mut live).unwrap(),
+                burst.into_iter().collect::<Vec<_>>()
+            );
+            assert!(reclaim_damage(&mut live).unwrap().is_empty());
+            assert_eq!(live.damage.occupancy(), (4, 3));
+            assert_eq!(live.born(native.as_ptr().addr()), Some(fallback));
+            assert_eq!(storage_stats().1, LEN);
+            TAPE.with_borrow(|t| {
+                assert_eq!(t.rewindable.len(), 1);
+                assert_eq!(t.discarded.len(), 1);
+            });
+        }
+    }
+
+    #[cfg(feature = "trial-replay")]
+    #[test]
+    fn teardown_rejects_active_or_stale_batches_without_partial_collection() {
+        let mut live = Allocations::default();
+        let first = live.damage.allocate().unwrap();
+        let second = live.damage.allocate().unwrap();
+        reject_damage(&mut live, first);
+        reject_damage(&mut live, second);
+        let serial = live.sequence();
+        begin(&[]).unwrap();
+        assert!(reclaim_damage(&mut live).is_err());
+        finish().unwrap();
+        TAPE.with_borrow_mut(|t| t.discarded_bytes += 1);
+        assert!(reclaim_damage(&mut live).is_err());
+        TAPE.with_borrow_mut(|t| t.discarded_bytes -= 1);
+        TAPE.with_borrow_mut(|t| t.rewindable[1].serial -= 1);
+        assert!(reclaim_damage(&mut live).is_err());
+        assert_eq!(live.sequence(), serial);
+        assert_eq!(live.damage.occupancy(), (2, 0));
+        assert!(discarded(first.addr()) && discarded(second.addr()));
+        TAPE.with_borrow_mut(|t| t.rewindable[1].serial = serial);
+        assert_eq!(reclaim_damage(&mut live).unwrap().len(), 2);
+    }
+
+    #[cfg(feature = "trial-replay")]
     #[test]
     fn damage_arena_rejects_unrelated_same_size_constructors() {
         let mut live = Allocations::default();
@@ -867,6 +1006,9 @@ mod tests {
         finish().unwrap();
         finish_fresh(serial).unwrap();
         assert!(discarded(ptr.addr()));
+        let mut live = registry.lock().unwrap();
+        assert!(reclaim_damage(&mut live).is_err());
+        assert_eq!(live.born(ptr.addr()), Some(serial));
     }
 
     #[test]

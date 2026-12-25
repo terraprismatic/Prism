@@ -202,6 +202,18 @@ pub(crate) enum Release {
     Array(usize),
 }
 
+#[cfg(feature = "trial-replay")]
+pub(super) fn idle() -> bool {
+    STATE.with_borrow(|s| {
+        !s.replaying
+            && s.watched.is_empty()
+            && s.speculative.is_empty()
+            && s.observed.is_empty()
+            && s.held.is_empty()
+            && s.held_bytes == 0
+    })
+}
+
 // Only the committed timeline can return retained storage.
 // Keep every object referenced by any checkpoint, including those born
 // after the oldest frame and already gone from the newest one.

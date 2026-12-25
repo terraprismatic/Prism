@@ -176,6 +176,17 @@ class HeapLifetimes:
             item['releases'].append(row['frame'])
 
 
+def valid_reclaim(before, after):
+    if not before or before['phase'] != 'after_teardown':
+        return False
+    count = len(before['arena'])
+    return after == dict(before, phase='after_reclaim', arena=[],
+                         ready=before['ready'] + count,
+                         registered=before['registered'] - count,
+                         discarded=before['discarded'] - count,
+                         discarded_bytes=before['discarded_bytes'] - 200 * count)
+
+
 def observe(lines, constructors):
     heap_trace = HeapLifetimes()
     counts = defaultdict(Counter)
@@ -192,6 +203,7 @@ def observe(lines, constructors):
         if event in ('round_seed', 'round_reset', 'network_start') and row.get('round', 1) > 1:
             first_round = False
         if event == 'damage_boundary':
+            previous = boundaries[-1] if boundaries else None
             boundaries.append(row)
             slots = [slot for slot, _ in row['arena']]
             serials = [serial for _, serial in row['arena']] + row['native']
@@ -200,7 +212,8 @@ def observe(lines, constructors):
                     or len(slots) > row['registered'] or len(set(slots)) != len(slots)
                     or any(not 0 <= slot < row['used'] for slot in slots)
                     or len(set(serials)) != len(serials) or len(serials) > row['discarded']
-                    or len(serials) * 200 > row['discarded_bytes']):
+                    or len(serials) * 200 > row['discarded_bytes']
+                    or (row['phase'] == 'after_reclaim' and not valid_reclaim(previous, row))):
                 issues.append(row)
             continue
         # Gameplay IDs and frame numbers restart; only storage evidence spans rounds.

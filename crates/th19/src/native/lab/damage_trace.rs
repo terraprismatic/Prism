@@ -218,6 +218,11 @@ pub(in crate::native) fn decision(slot: usize, live: &Allocations, deferred: boo
     });
 }
 
+// A rejected branch can leave diagnostic attribution, not a pending native free.
+pub(in crate::native) fn forget_rejected(slot: usize) {
+    HELD.with_borrow_mut(|held| held.remove(&slot));
+}
+
 pub(in crate::native) fn releasing(slot: usize, arena: bool) {
     if let Some(item) = HELD.with_borrow_mut(|held| held.remove(&slot)) {
         report(json!({"event":"damage_release","frame":frame(lab_base()),

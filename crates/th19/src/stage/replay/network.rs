@@ -673,7 +673,18 @@ pub(crate) fn prepare_next_round(base: usize, settings: Settings) {
             end(Err("unexpected nested round reset"))
         };
         #[cfg(feature = "trial-replay")]
-        crate::native::damage_boundary("after_teardown", run.score.round() - 1);
+        {
+            let round = run.score.round() - 1;
+            crate::native::damage_boundary("after_teardown", round);
+            let history_dropped = run.history.frames.is_empty()
+                && run.births.is_empty()
+                && run.network.is_none()
+                && run.knockout_ids.is_some()
+                && run.next_seed.is_none();
+            if let Err(reason) = crate::native::reclaim_damage(round, history_dropped) {
+                end(Err(reason));
+            }
+        }
         if let Err(reason) = run.seed_next_round(&crate::native::LocalMemory, base, settings) {
             end(Err(reason));
         }

@@ -624,6 +624,30 @@ pub(crate) fn damage_boundary(phase: &str, round: u8) {
     }
 }
 
+#[cfg(feature = "trial-replay")]
+pub(crate) fn reclaim_damage(round: u8, history_dropped: bool) -> Result<(), &'static str> {
+    if !tracing_damage()
+        || std::env::var_os("PRISM_DAMAGE_RECLAIM").as_deref() != Some(std::ffi::OsStr::new("1"))
+    {
+        return Ok(());
+    }
+    let mut live = TRACKED
+        .get()
+        .ok_or("missing damage registry")?
+        .lock()
+        .map_err(|_| "damage registry unavailable")?;
+    if live.damage.capacity() != 0 {
+        if !history_dropped {
+            return Err("round storage still active at teardown");
+        }
+        for addr in crate::stage::replay::spawns::reclaim_damage(&mut live)? {
+            lab::damage_trace::forget_rejected(addr);
+        }
+        crate::stage::replay::spawns::damage_boundary(&live, "after_reclaim", round);
+    }
+    Ok(())
+}
+
 #[cfg(feature = "offline-lab")]
 pub(crate) fn discard_retired(registry: &Mutex<Allocations>) {
     let Ok(mut live) = registry.lock() else {
