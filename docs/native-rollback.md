@@ -1569,11 +1569,37 @@ repeated collision order, results and eight deferred retirements on each
 peer. It covers hits on existing records. A heap shot born and retired
 before its first capture remains unverified.
 
-For the next input variation, try moving P2 right earlier to align the
-10173 burst with enemy 72371, roughly 83 units right of shot 101429C
-and within five units vertically in this run. Recheck occupancy and
-target positions after moving. Require a dispatch-enabled overlap and
-retirement of the same heap ID before the next population sample.
+#### Moving Suika before the spill
+
+Keep `PRISM_DAMAGE_TRACE=1` and `PRISM_DAMAGE_COLLISION=1`. Unset
+`PRISM_DAMAGE_REWIND` since the changed inputs can change the hit window.
+Use the original host and guest archives from `384e6f4c86f094bc`.
+
+```text
+python scripts/replay-trial.py HOST.zip GUEST.zip --game GAME --p2-right 13813 13850
+python scripts/damage-trace.py PAIRED.zip INDEX.json 10171 10172 10173 10174 10175 --pressure --collisions
+```
+
+The range is zero-based and stop-exclusive on the first round's recovered
+input pairs. The trial forces native right and clears left. The pressure
+report keeps each ordered shot burst together for the requested frames,
+including captures below the 96-record detail threshold. A dash means
+no retirement observed within that update.
+
+The baseline target was enemy 72371, about 83 units right of shot
+101429C and five units above it at 10173. In match `6e4b88fda11bd99f`
+(adapter prefix `c283e62d0507f938`), P2's confirmed X at input index
+13901 moved from 4511 to 8607 in 1/128 units, a gain of 32. Shot
+1014298 also moved right by 32. Shot 101429C instead moved from
+X 67.56 to 65.77. Player displacement alone cannot predict where
+the four 10173 shots start.
+
+Both peers agreed on 14,033 shared updates through the local replay
+limit. Peak P2 damage reached 137 at 10173, including four heap world
+effects and eight heap shot records. Ten distinct heap shots appeared
+over the round. Three already spilled at 10171. All 228 dispatch-enabled
+and 1,120 preview birth tests missed on both peers. All ten default
+retirements were deferred and handed off eight native frames later.
 
 ### Shared cards
 

@@ -132,6 +132,7 @@ def summarize(lines, audit, frames, rewind_index=None, pressure=False, collision
     changes = defaultdict(list)
     closest = {}
     spills = defaultdict(set)
+    bursts = Counter()
     saw_inline_retire = False
     window = []
     marker = None
@@ -161,12 +162,19 @@ def summarize(lines, audit, frames, rewind_index=None, pressure=False, collision
             if pressure:
                 side = row["side"]
                 peak, entries = birth_pressure(row, changes.pop(side, []))
+                shots = []
                 for caller, key, used, site in entries:
                     if key & HEAP:
                         spills[side, caller].add((last_capture, key))
-                    if caller == "0x14ef4b" and site == 0x14fc47:
+                    if caller != "0x14ef4b":
+                        continue
+                    if last_capture in frames:
+                        shots.append((key, used, site))
+                    if site == 0x14fc47:
                         sample = (used, peak, last_capture, key)
                         closest[side] = max(closest.get(side, ()), sample)
+                if last_capture in frames:
+                    bursts[last_capture, side, peak, row["active"], row["overflow"], tuple(shots)] += 1
             batch = pending.pop(row["side"], {})
             if row.get("records"):
                 live = {r[0] for r in row["records"]}
@@ -255,8 +263,8 @@ def summarize(lines, audit, frames, rewind_index=None, pressure=False, collision
             raise ValueError(f"missing or ambiguous birth for {key:#x}: {sorted(choices)}")
         return next(iter(choices))
 
-    if not origins or not samples:
-        raise ValueError("no matching detailed samples in first round")
+    if not origins or not (samples or bursts):
+        raise ValueError("no matching damage samples in first round")
     if pressure and not saw_inline_retire:
         raise ValueError("pressure requires a trace with inline retirements")
     birth_tests = set()
@@ -283,6 +291,15 @@ def summarize(lines, audit, frames, rewind_index=None, pressure=False, collision
     def path_name(site):
         label = audit.get("retire_paths", {}).get(site)
         return f"{site} ({label})" if label else site
+
+    # Preserve complete ordered bursts across predictions. Combining births
+    # by frame alone could pair a spill with a hit on another branch.
+    for (frame, side, peak, active, overflow, shots), count in bursts.items():
+        print(f"pressure frame {frame} side {side} peak inline {peak} captured {active} "
+              f"heap {overflow} shot births {len(shots)} samples {count}")
+        for key, used, site in shots:
+            retirement = path_name(hex(site)) if site is not None else "-"
+            print(f"  shot {key:#x} inline before birth {used}/{INLINE} retirement {retirement}")
 
     for (heap, caller, site, callback), pairs in sorted(before_capture.items()):
         print(f"same-frame heap {heap} caller {caller} retirement {path_name(site)} callback {callback} "

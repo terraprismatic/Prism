@@ -10,6 +10,20 @@ trace = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/damage
 
 
 class BirthPressure(unittest.TestCase):
+    def test_low_pressure_variants_keep_birth_and_hit_together(self):
+        audit = {"constructors": {"0x11f339": {"entry": "0x11f320", "callers": ["0x14ef4b"]}},
+                 "sites": {"retire": ["0x14fc47"]}}
+        birth = dict(event="damage_birth", frame=15, id=0x10002,
+                     site=0x11f339, return_rva=0x14ef50)
+        hit = dict(event="damage_inline_retire", frame=15, id=0x10002,
+                   callback=1, site=0x14fc47)
+        pop = dict(event="damage_population", frame=15, side=1, active=90, overflow=0)
+        rows = [birth, pop, dict(event="network_corrected"), birth, hit, pop]
+        with redirect_stdout(io.StringIO()) as output:
+            trace["summarize"](map(json.dumps, rows), audit, {15}, pressure=True)
+        self.assertIn("shot 0x10002 inline before birth 89/128 retirement -", output.getvalue())
+        self.assertIn("shot 0x10002 inline before birth 90/128 retirement 0x14fc47", output.getvalue())
+
     def test_heap_hit_followed_by_inline_reuse(self):
         # The first shot spills and hits, then an older inline slot opens.
         # The identical final count alone cannot distinguish the two births.
