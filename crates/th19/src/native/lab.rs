@@ -63,17 +63,46 @@ const TRIAL_RESET: layout::CallSite = layout::CallSite {
     target: 0x116cf0,
     target_prefix: &[0x56, 0x8b, 0x35],
 };
-// Observe the second outer-enemy release path without changing the native
-// release policy or advancing the rollback allocation sequence.
 #[cfg(feature = "trial-replay")]
-unsafe extern "C" fn trace_bulk_enemy(ptr: *mut c_void) {
+const ENEMY_FACTORY: layout::CallSite = layout::CallSite {
+    name: "trial_enemy_factory",
+    rva: 0x10d453,
+    instruction: [0xe8, 0xf8, 0x96, 0xfc, 0xff],
+    target: 0xd6b50,
+    target_prefix: &[0x55, 0x8b, 0xec, 0x6a, 0xff],
+};
+
+#[cfg(feature = "trial-replay")]
+unsafe extern "thiscall" fn enemy_factory(
+    this: *mut c_void,
+    len: usize,
+    align: usize,
+) -> *mut c_void {
+    type Factory = unsafe extern "thiscall" fn(*mut c_void, usize, usize) -> *mut c_void;
+    // Preserve the native wrapper's locking and cleanup around D6BA2.
+    let original =
+        unsafe { std::mem::transmute::<usize, Factory>(lab_base() + ENEMY_FACTORY.target) };
+    if len != crate::stage::ENEMY_LEN || align != 4 || ENEMY_FACTORY_ACTIVE.replace(true) {
+        std::process::abort();
+    }
+    let ptr = unsafe { original(this, len, align) };
+    ENEMY_FACTORY_ACTIVE.set(false);
+    ptr
+}
+
+#[cfg(feature = "trial-replay")]
+unsafe extern "C" fn bulk_enemy(ptr: *mut c_void) {
     let Some(native) = CALLS.get() else {
         std::process::abort()
     };
-    if let Some(registry) = TRACKED.get()
-        && let Ok(live) = registry.lock()
     {
-        crate::stage::replay::retire::trace_enemy_free(ptr.addr(), &live, "bulk");
+        let mut live = TRACKED.get().unwrap().lock().unwrap();
+        if tracing_storage() {
+            crate::stage::replay::retire::trace_enemy_free(ptr.addr(), &live, "bulk");
+        }
+        if release_enemy_now(ptr.addr(), &mut live, true) {
+            return;
+        }
     }
     // SAFETY: 11E88 passes the destroyed enemy to the same cdecl free.
     unsafe { (native.free)(ptr) };
@@ -83,6 +112,8 @@ unsafe extern "C" fn trial_reset() {
     let base = lab_base();
     // SAFETY: The verified teardown has no parameters or return value.
     unsafe { std::mem::transmute::<usize, unsafe extern "C" fn()>(base + TRIAL_RESET.target)() };
+    #[cfg(feature = "trial-replay")]
+    TRACKED.get().unwrap().lock().unwrap().enemy.after_reset();
     if let Some(settings) = MODE.get().and_then(|m| m.network()) {
         crate::stage::replay::network::prepare_next_round(base, settings);
         #[cfg(feature = "trial-replay")]
@@ -463,6 +494,10 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         (layout::ALLOCATE, prism_allocate as *const ()),
         (layout::FREE, prism_free as *const ()),
     ];
+    #[cfg(feature = "trial-replay")]
+    let enemy_arena = config.bridge.is_some()
+        && network_lab()
+        && std::env::var_os("PRISM_ENEMY_ARENA").as_deref() == Some(std::ffi::OsStr::new("1"));
     if config.bridge.is_some() {
         scope::register(&mut sites);
         sites.push((hud::TEXT_PASS, hud::draw as *const ()));
@@ -477,15 +512,19 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         #[cfg(feature = "trial-replay")]
         damage_trace::install(&mut sites);
         #[cfg(feature = "trial-replay")]
-        if tracing_storage() {
+        if enemy_arena {
+            sites.push((ENEMY_FACTORY, enemy_factory as *const ()));
+        }
+        #[cfg(feature = "trial-replay")]
+        if tracing_storage() || enemy_arena {
             sites.push((
                 layout::CallSite {
-                    name: "trace_bulk_enemy",
+                    name: "trial_bulk_enemy",
                     rva: 0x11e88,
                     instruction: [0xe8, 0x60, 0x15, 0x05, 0x00],
                     ..layout::FREE
                 },
-                trace_bulk_enemy as *const (),
+                bulk_enemy as *const (),
             ));
         }
     }
@@ -724,6 +763,14 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         return false;
     }
     let _registry = TRACKED.get_or_init(|| Mutex::new(Allocations::default()));
+    #[cfg(feature = "trial-replay")]
+    if enemy_arena {
+        let capacity =
+            std::env::var("PRISM_ENEMY_CAPACITY").map_or(512, |v| v.parse().unwrap_or(0));
+        if !_registry.lock().unwrap().enemy.configure(capacity) {
+            return false;
+        }
+    }
     #[cfg(feature = "trial-replay")]
     if !damage_trace::configure_arena(_registry) {
         return false;

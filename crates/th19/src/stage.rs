@@ -14,6 +14,8 @@ use std::time::Instant;
 
 #[cfg(all(feature = "trial-replay", windows, target_arch = "x86"))]
 pub(crate) mod damage_arena;
+#[cfg(all(feature = "trial-replay", windows, target_arch = "x86"))]
+pub(crate) mod enemy_arena;
 #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
 pub(crate) mod replay;
 mod restore;

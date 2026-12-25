@@ -1059,10 +1059,47 @@ live enemy owners; 24â€“27 distinct mesh generations per peer had a verified
 owner and four distinct registered arrays. Neither those children nor the
 shared scripts belong in a slab of outer enemy records.
 
-Next test ownership-aware bulk release and factory-only eligibility before
-redirecting allocations. A 512-slot trial would cover this observed peak,
-not establish a production bound. Include a smaller limit to force fallback
-and exercise bulk cleanup on both storage routes.
+#### Trial outer-enemy arena
+
+On standalone v1.10c, add `PRISM_ENEMY_ARENA=1` and optionally
+`PRISM_ENEMY_CAPACITY=128` (1–512, default 512) to the paired trial.
+Only the network bridge trial installs the factory hook. Storage tracing
+is optional. The verified thiscall at 10D453 forwards through D6B50 with
+size 68E4 and alignment argument 4, retaining native locking. Only this
+scope may take enemy slots at D6BA2, after recorded births. Check the
+factory tag on both reconstruction and repeat, including native fallback.
+Shared scripts, parallel contexts, list nodes and meshes stay separate.
+
+At 11E88 the hook still forwards native pointers unchanged. For arena
+storage both this and ordinary immediate releases require the exact live
+slot generation, between-round state and idle rollback. Bulk removal does
+not advance the gameplay allocator sequence. Neither route returns slots
+to circulation until native reset returns. Deferred releases instead wait
+for history collection. Rejected predictions retain their images and slots;
+reset does not drain that quarantine. Physical peaks exclude withheld slots,
+so they are not a bound on required capacity.
+
+Source `384e6f4c86f094bc`, adapter `66fd30c6aa2ddf42`, stressed native
+control `693348b866c6b135`. Both runs used 32 damage slots, timer and
+quarantine reclamation, synthetic rematch pressure, storage and collision
+traces, and rewinds 13910/13922. Earlier `ccd535f3a66f9529` failed before
+play because the launcher rejected a startup marker; capacity is now
+reported on physical births instead.
+
+| Match | Slots | Peer | Arena births | Reused | Native births | Bulk arena/native | Physical peak |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| `a87eac4bc229bb6a` | 512 | host | 7668 | 7179 | 0 | 432/0 | 473 |
+| same | 512 | guest | 7640 | 7161 | 0 | 432/0 | 472 |
+| `f3020b49feef4e23` | 128 | host | 4585 | 4457 | 3092 | 108/324 | 473 |
+| same | 128 | guest | 4611 | 4483 | 3035 | 115/317 | 480 |
+
+Both paired checks and damage audits passed. Across 84,812 reconciled
+samples the coverage reader found no occupied-slot allocations or crossed
+releases. All 68,140 finalized worlds matched the control. This tests one
+source, not every character or mid-round bulk clear. Next measure withheld
+and detached occupancy across reset and prove which slots actually return
+in a later round before expanding reclamation. The loading RNG discrepancy
+remains separate and unresolved.
 
 #### Shared generation counter
 

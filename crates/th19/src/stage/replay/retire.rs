@@ -180,11 +180,23 @@ pub(super) fn removed(before: &Stage, after: &Stage) -> Result<BTreeSet<usize>> 
 }
 
 #[cfg(feature = "trial-replay")]
+pub(crate) fn release_enemy_now(addr: usize, live: &mut Allocations, bulk: bool) -> Result<bool> {
+    if live.enemy_owner(addr)?.is_none() {
+        return Ok(false);
+    }
+    if !network::between_rounds() || !idle() || !spawns::enemy_release_safe(addr) {
+        return Err("unsafe immediate enemy arena release");
+    }
+    live.retire_enemy(addr, false, bulk)?;
+    Ok(true)
+}
+
+#[cfg(feature = "trial-replay")]
 pub(crate) fn trace_enemy_free(addr: usize, live: &Allocations, route: &str) {
     STATE.with_borrow(|s| {
         report(
             json!({"event":"storage_enemy_free","serial":live.born(addr),"route":route,
-            "size":live.size(addr),"between":network::between_rounds(),"replaying":s.replaying,
+            "slot":live.enemy.index(addr),"size":live.size(addr),"between":network::between_rounds(),"replaying":s.replaying,
             "watched":s.watched.contains_key(&addr),"held":s.held.contains_key(&addr),
             "detached":spawns::discarded(addr)}),
         );
@@ -210,6 +222,8 @@ pub(super) fn capture(prior: Option<&Stage>, current: &Stage, live: &Allocations
 pub(crate) enum Release {
     #[cfg(feature = "trial-replay")]
     Damage(usize),
+    #[cfg(feature = "trial-replay")]
+    Enemy,
     Object(usize),
     Array(usize),
 }
@@ -249,6 +263,8 @@ pub(crate) fn collect(
                 {
                     return Err("retained enemy is still active");
                 }
+                #[cfg(feature = "trial-replay")]
+                live.enemy_owner(addr)?;
                 addresses.push(addr);
             }
         }
@@ -273,8 +289,14 @@ pub(crate) fn collect(
             if len == ENEMY_LEN && crate::native::tracing_storage() {
                 report(
                     json!({"event":"storage_enemy_free","serial":live.born(addr),
-                    "route":"collected","size":len}),
+                    "route":"collected","size":len,"slot":live.enemy.index(addr)}),
                 );
+            }
+            #[cfg(feature = "trial-replay")]
+            if live.enemy.contains(addr) {
+                live.retire_enemy(addr, true, false)?;
+                releases.push(Release::Enemy);
+                continue;
             }
             live.remove(addr as *mut u8);
             #[cfg(feature = "trial-replay")]
@@ -756,6 +778,27 @@ mod tests {
         for addr in [a, predicted, actual] {
             assert_eq!(live.size(addr), Some(ENEMY_LEN));
         }
+    }
+
+    #[cfg(feature = "trial-replay")]
+    #[test]
+    fn arena_enemy_stays_pinned_until_its_last_checkpoint_expires() {
+        let mut live = Allocations::default();
+        assert!(live.enemy.configure(1));
+        let ptr = live.allocate_enemy().unwrap();
+        let mut first = stage();
+        first.insert(None, ptr.addr(), Kind::Enemy(0, 1), &[0; ENEMY_LEN]).unwrap();
+        let last = stage();
+        capture(None, &first, &live).unwrap();
+        assert!(release_enemy_now(ptr.addr(), &mut live, true).is_err());
+        assert!(defer(ptr.addr(), &live).unwrap());
+        capture(Some(&first), &last, &live).unwrap();
+        let mut history = VecDeque::from([first, last]);
+        assert!(collect(&mut live, Some(&history)).unwrap().is_empty());
+        assert!(live.allocate_enemy().is_none());
+        history.pop_front();
+        assert_eq!(collect(&mut live, Some(&history)), Ok(vec![Release::Enemy]));
+        assert_eq!(live.allocate_enemy(), Some(ptr));
     }
 
     #[test]

@@ -60,6 +60,23 @@ class EnemyStorage(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.trace.record(self.bulk)
 
+    def test_mixed_enemy_routes_preserve_ownership_through_reconstruction(self):
+        trace = coverage['EnemyStorage']()
+        birth = dict(event='storage_enemy_allocate', serial=1, factory=True, capacity=1, slot=0)
+        trace.record(birth)
+        trace.record(dict(birth, serial=2, slot=None))
+        trace.record(dict(event='storage_enemy_links', links=[self.link], active=[1, 0]))
+        trace.record(dict(event='storage_detach', serial=1, size=0x68e4, family='enemy', array=False))
+        trace.record(dict(event='storage_reconstruct', serial=1, next_serial=3))
+        for invalid in [dict(birth, serial=4), dict(self.bulk, serial=3), dict(self.bulk, serial=2, slot=0)]:
+            with self.assertRaises(ValueError):
+                trace.record(invalid)
+        trace.record(dict(self.bulk, serial=3, slot=0))
+        trace.record(dict(self.bulk, serial=2))
+        trace.record(dict(birth, serial=4))
+        self.assertEqual(trace.summary()['ownership'], dict(arena=2, fallback=1, reuse=1,
+                                                            arena_bulk=1, native_bulk=1))
+
     def test_script_alias_and_mesh_ownership(self):
         for change in (dict(shared=False), dict(scripts=11), dict(side=1)):
             with self.assertRaises(ValueError):

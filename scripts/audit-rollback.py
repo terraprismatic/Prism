@@ -42,6 +42,9 @@ def hooks():
         block = layout.split(f"const {name}:", 1)[1].split("};", 1)[0]
         site, target = re.findall(r"(?:rva|target): (0x\w+)", block)
         add(site, int(target, 16), name)
+    for name, target in (("trial_enemy_factory", 0xd6b50), ("trial_bulk_enemy", 0x633ed)):
+        site = re.search(rf'name: "{name}",\s+rva: (0x\w+)', lab).group(1)
+        add(site, target, name)
     for group in ("releases", "network_releases"):
         for site, name in re.findall(r'\((0x\w+), "(\w+)"\)', array(lab, "let " + group)):
             add(site, 0x633ed, name)

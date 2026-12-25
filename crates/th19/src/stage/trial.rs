@@ -9,6 +9,8 @@ use std::ptr;
 pub(crate) struct Allocations {
     #[cfg(all(feature = "trial-replay", windows, target_arch = "x86"))]
     pub(crate) damage: damage_arena::Arena,
+    #[cfg(all(feature = "trial-replay", windows, target_arch = "x86"))]
+    pub(crate) enemy: enemy_arena::Arena,
     #[cfg(all(feature = "offline-lab", windows, target_arch = "x86"))]
     pub(crate) pools: BTreeMap<usize, watch::Pool>,
     live: std::collections::HashMap<usize, (usize, usize, u64)>,
@@ -109,6 +111,12 @@ impl Allocations {
         self.sequence += 1;
     }
 
+    // The original bulk free bypasses the gameplay allocation sequence.
+    #[cfg(all(feature = "trial-replay", windows, target_arch = "x86"))]
+    pub(super) fn forget_bulk_enemy(&mut self, addr: usize) {
+        self.live.remove(&addr);
+    }
+
     // No heap operation occurs. Only the first construction in a later
     // correction gets a new identity. The diagnostic repeat must see the
     // same serial, address, underlying allocation and allocator family.
@@ -118,7 +126,10 @@ impl Allocations {
         if entry.1 != len || entry.2 != old {
             return None;
         }
-        self.sequence = self.sequence.checked_add(1)?;
+        let next = self.sequence.checked_add(1)?;
+        #[cfg(feature = "trial-replay")]
+        self.enemy.rebind(addr, old, next)?;
+        self.sequence = next;
         entry.2 = self.sequence;
         self.last_change = Some(("reconstruct", Some(len), self.sequence));
         Some(self.sequence)

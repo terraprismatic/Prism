@@ -257,6 +257,10 @@ class EnemyStorage:
         self.routes = Counter()
         self.peaks = Counter()
         self.busiest = None
+        self.capacity = None
+        self.slots = {}
+        self.used = set()
+        self.ownership = Counter()
         self.samples = 0
         self.round = 1
 
@@ -268,6 +272,20 @@ class EnemyStorage:
         elif event == 'storage_enemy_allocate':
             if not row['factory'] or not serial or serial in self.seen:
                 raise ValueError('unverified enemy factory generation')
+            capacity, slot = row.get('capacity', 0), row.get('slot')
+            if self.capacity is None:
+                self.capacity = capacity
+            if capacity != self.capacity or not 0 <= capacity <= 512:
+                raise ValueError('invalid enemy capacity')
+            if slot is not None:
+                if not 0 <= slot < capacity or slot in self.slots.values():
+                    raise ValueError('invalid or occupied enemy slot')
+                self.slots[serial] = slot
+                self.ownership['arena'] += 1
+                self.ownership['reuse'] += slot in self.used
+                self.used.add(slot)
+            else:
+                self.ownership['fallback' if capacity else 'native'] += 1
             self.seen.add(serial)
             self.live.add(serial)
             self.peaks['physical'] = max(self.peaks['physical'], len(self.live))
@@ -302,6 +320,8 @@ class EnemyStorage:
                 raise ValueError('stale reconstructed enemy')
             self.live.remove(serial)
             self.detached.remove(serial)
+            if serial in self.slots:
+                self.slots[new] = self.slots.pop(serial)
             self.live.add(new)
             self.seen.add(new)
         elif event == 'storage_enemy_free':
@@ -311,6 +331,11 @@ class EnemyStorage:
                     or route != 'collected' and (not row['between'] or row['replaying']
                                                  or row['watched'] or row['held'] or row['detached'])):
                 raise ValueError(f'unsafe enemy release via {route}: {serial}')
+            if row.get('slot') != self.slots.get(serial):
+                raise ValueError('crossed enemy release')
+            source = 'arena' if serial in self.slots else 'native'
+            self.ownership[f'{source}_{route}'] += 1
+            self.slots.pop(serial, None)
             self.live.remove(serial)
             self.routes[route] += 1
         elif event == 'storage_enemy_pressure':
@@ -329,6 +354,7 @@ class EnemyStorage:
     def summary(self):
         return dict(generations=len(self.seen), linked=len(self.links), meshes=len(self.meshes),
                     scripts={side: sorted(ids) for side, ids in self.scripts.items()},
+                    capacity=self.capacity, ownership=self.ownership,
                     releases=self.routes, peaks=self.peaks, samples=self.samples,
                     busiest=self.busiest, peak_bytes=self.peaks['physical'] * 0x68e4)
 
@@ -657,6 +683,8 @@ def summary(report):
                       f"peak linked {profile['ecl_active_peak']}, origins {dict(profile['ecl_origins'])}")
                 if profile['enemies']:
                     enemies = profile['enemies']
+                    if enemies['capacity']:
+                        print(f"    enemy slots {enemies['capacity']}: {dict(enemies['ownership'])}")
                     print(f"    enemy peaks {dict(enemies['peaks'])}, {enemies['peak_bytes']} B, "
                           f"releases {dict(enemies['releases'])}, {enemies['samples']} reconciled samples")
                     print(f"    busiest pre-collection sample {enemies['busiest']}")

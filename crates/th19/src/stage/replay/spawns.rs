@@ -18,6 +18,8 @@ struct Birth {
     array: bool,
     #[cfg(feature = "trial-replay")]
     damage: bool,
+    #[cfg(feature = "trial-replay")]
+    enemy: bool,
     // Only ever copied back into the same allocation before construction.
     // Padding and freshly allocated storage need not be initialized.
     bytes: Box<[MaybeUninit<u8>]>,
@@ -298,6 +300,20 @@ pub(super) fn quarantine_from(
     })
 }
 
+#[cfg(feature = "trial-replay")]
+pub(super) fn enemy_release_safe(addr: usize) -> bool {
+    TAPE.with_borrow(|t| {
+        !t.predicting
+            && t.fresh.is_none()
+            && t.pending.is_none()
+            && !t.recycle
+            && !t.discarded.contains(&addr)
+            && !t.speculative.contains(&addr)
+            && !t.created.contains(&addr)
+            && !t.skipped.contains(&addr)
+    })
+}
+
 pub(super) fn discarded(address: usize) -> bool {
     TAPE.with_borrow(|t| t.discarded.contains(&address))
 }
@@ -322,7 +338,9 @@ impl Tape {
         }
         let index = self.rewindable.iter().rposition(|b| {
             #[cfg(feature = "trial-replay")]
-            if b.damage != crate::native::creating_damage()
+            if b.enemy != (len == ENEMY_LEN && !array && crate::native::creating_enemy())
+                || (!b.enemy && live.enemy.contains(b.ptr.addr()))
+                || b.damage != crate::native::creating_damage()
                 || (!b.damage && live.damage.index(b.ptr.addr()).is_some())
             {
                 return false;
@@ -493,6 +511,8 @@ pub(crate) unsafe fn record(ptr: *mut u8, len: usize, serial: u64, array: bool) 
             std::ptr::copy_nonoverlapping(ptr.cast(), bytes.as_mut_ptr(), len);
         }
         t.remember(Birth {
+            #[cfg(feature = "trial-replay")]
+            enemy: !array && len == ENEMY_LEN && crate::native::creating_enemy(),
             #[cfg(feature = "trial-replay")]
             damage: !array
                 && len == crate::stage::damage_arena::LEN
@@ -695,7 +715,10 @@ pub(crate) fn take(len: usize, registry: &Mutex<Allocations>, array: bool) -> Op
         let b = t.entries.iter().find(|b| b.serial == serial)?;
         let live = registry.lock().ok()?;
         #[cfg(feature = "trial-replay")]
-        if b.damage != crate::native::creating_damage()
+        if b.enemy != (len == ENEMY_LEN && !array && crate::native::creating_enemy())
+            || (!b.enemy && live.enemy.contains(b.ptr.addr()))
+            || live.enemy_owner(b.ptr.addr()).is_err()
+            || b.damage != crate::native::creating_damage()
             || (!b.damage && live.damage.index(b.ptr.addr()).is_some())
         {
             return None;
@@ -1000,6 +1023,7 @@ mod tests {
                 ptr,
                 array: false,
                 damage: true,
+                enemy: false,
                 bytes: Box::<[u8]>::new_uninit_slice(LEN),
             })
         });
@@ -1109,6 +1133,31 @@ mod tests {
         assert!(discarded(first.addr()) && discarded(second.addr()));
         TAPE.with_borrow_mut(|t| t.rewindable[1].serial = serial);
         assert_eq!(reclaim_damage(&mut live).unwrap().len(), 2);
+    }
+
+    #[cfg(feature = "trial-replay")]
+    #[test]
+    fn enemy_slot_rejects_unrelated_repeat_and_reconstruction() {
+        let mut live = Allocations::default();
+        assert!(live.enemy.configure(1));
+        let ptr = live.allocate_enemy().unwrap();
+        let serial = live.sequence();
+        // Simulate an enemy birth, then request the same size outside the factory.
+        unsafe { record(ptr, ENEMY_LEN, serial, false) };
+        TAPE.with_borrow_mut(|t| t.entries.back_mut().unwrap().enemy = true);
+        let registry = Mutex::new(live);
+        begin(&[serial]).unwrap();
+        assert!(!enemy_release_safe(ptr.addr()));
+        assert!(take(ENEMY_LEN, &registry, false).is_none());
+        assert!(finish().is_err());
+        quarantine(BTreeSet::from([ptr.addr()]), &registry.lock().unwrap()).unwrap();
+        start_fresh(serial, true).unwrap();
+        begin(&[]).unwrap();
+        assert!(take(ENEMY_LEN, &registry, false).is_none());
+        finish().unwrap();
+        finish_fresh(serial).unwrap();
+        assert!(!enemy_release_safe(ptr.addr()));
+        assert_eq!(registry.lock().unwrap().born(ptr.addr()), Some(serial));
     }
 
     #[cfg(feature = "trial-replay")]
