@@ -43,6 +43,36 @@ pub(super) fn cursors(stage: &Stage, enemy: usize, mut visit: impl FnMut([u8; 8]
     Ok(())
 }
 
+#[cfg(feature = "trial-replay")]
+fn trace_enemy_links(stage: &Stage, prior: Option<&Stage>, live: &Allocations, enemies: &[usize]) {
+    let mut scripts = [None; 2];
+    for (&addr, region) in &stage.regions {
+        if let Kind::Manager(side, 35) = region.kind {
+            scripts[side] = word(stage, addr + 0x4b48).filter(|&p| p != 0);
+        }
+    }
+    let mut links = Vec::new();
+    for &addr in enemies {
+        let Kind::Enemy(side, id) = stage.regions[&addr].kind else {
+            continue;
+        };
+        if prior.is_some_and(|s| {
+            s.regions
+                .get(&addr)
+                .is_some_and(|r| r.kind == Kind::Enemy(side, id))
+        }) {
+            continue;
+        }
+        let shared = scripts[side];
+        links.push(json!({"serial":live.born(addr),"side":side,
+            "shared":shared.is_some() && word(stage, addr + 0x1218) == shared,
+            "scripts":shared.and_then(|p| live.born(p as usize))}));
+    }
+    if !links.is_empty() {
+        report(json!({"event":"storage_enemy_links","links":links,"active":stage.enemies}));
+    }
+}
+
 pub(super) fn capture(
     stage: &mut Stage,
     prior: Option<&Stage>,
@@ -54,6 +84,10 @@ pub(super) fn capture(
         .iter()
         .filter_map(|(&addr, region)| matches!(region.kind, Kind::Enemy(..)).then_some(addr))
         .collect();
+    #[cfg(feature = "trial-replay")]
+    if crate::native::tracing_storage() {
+        trace_enemy_links(stage, prior, live, &enemies);
+    }
     let mut remaining = 2 * MAX_ENEMIES;
     #[cfg(feature = "trial-replay")]
     let mut linked = Vec::new();

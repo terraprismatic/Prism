@@ -1018,6 +1018,52 @@ runtime check is whether either branch actually frees an enemy or laser
 still referenced by a retained frame. Static reachability alone cannot
 establish that overlap or attribute a Yuuma crash to these paths.
 
+#### Enemy storage pressure and bulk releases
+
+Use the `PRISM_STORAGE_TRACE=1` rematch fixture and coverage command above.
+Adapter `51ebdb0f2ded51e2`, source `384e6f4c86f094bc`, stressed native
+control `693348b866c6b135`. These trials still use native enemy storage.
+The slot limits below apply only to the damage arena.
+
+`storage_enemy_allocate` checks the factory return RVA `10D458` for scalar
+68E4 allocations. Reconstruction changes a registry serial, not the physical
+count. `storage_enemy_pressure` samples the latest roster before collection,
+including newly expired held records. At each such boundary the coverage
+reader checks physical count = active on both sides + held + detached. It
+also tracks the physical peak between samples. Do not add independent peaks.
+
+| Match | Peer | Physical peak | Linked peak | Held peak | Detached peak | Samples |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `2b6e07e2ac15a30d` (4 slots) | host | 473 | 429 | 176 | 35 | 20701 |
+| `2b6e07e2ac15a30d` | guest | 480 | 429 | 176 | 34 | 21746 |
+| `b5b830109853843f` (32 slots) | host | 472 | 429 | 176 | 39 | 20682 |
+| `b5b830109853843f` | guest | 480 | 429 | 176 | 34 | 21709 |
+
+Both guests peaked at round one frame 8632 (update 11440): 13 + 415
+linked, 18 held and 34 detached. That is 12,888,960 backing bytes before
+alignment, constructor images and checkpoints. All 84,838 samples reconciled.
+Both trials matched 17,035 worlds per peer and passed both rewind checks
+and the cross-round damage reuse check.
+
+Under this trace only, `trace_bulk_enemy` observes 11E88 and forwards the
+original free without modifying the registry or deferring the release. It
+is **not** an ownership hook. Each peer observed 432 bulk frees and 28 or
+29 immediate frees, all between rounds with no watched, held, detached or
+replaying flag. This does not rule out mid-round bulk clears in other
+fixtures. Never route dedicated storage to this unmodified free path.
+
+Newly linked enemies referenced the same script pointer as their side's
+manager, with one observed registry serial per side across the match. This
+is not proof of script lifetime: 10B6D4 is still unhooked. ECL links had
+live enemy owners; 24–27 distinct mesh generations per peer had a verified
+owner and four distinct registered arrays. Neither those children nor the
+shared scripts belong in a slab of outer enemy records.
+
+Next test ownership-aware bulk release and factory-only eligibility before
+redirecting allocations. A 512-slot trial would cover this observed peak,
+not establish a production bound. Include a smaller limit to force fallback
+and exercise bulk cleanup on both storage routes.
+
 #### Shared generation counter
 
 10D538 reads 1D1A48 and copies it to enemy +6858 and 1D1A44. The factory

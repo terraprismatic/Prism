@@ -536,6 +536,13 @@ pub unsafe extern "C" fn prism_allocate(size: usize) -> *mut c_void {
             // SAFETY: This is the original game's fresh allocation. Its free
             // passes the same registry before returning storage to the heap.
             unsafe { registry.register(address.cast(), size) };
+            #[cfg(feature = "trial-replay")]
+            if size == crate::stage::ENEMY_LEN && tracing_storage() {
+                report(
+                    json!({"event":"storage_enemy_allocate","serial":registry.sequence(),
+                    "factory":game_callers().any(|rva| rva == 0x10d458)}),
+                );
+            }
             #[cfg(feature = "offline-lab")]
             if track_births()
                 && !crate::stage::replay::spawns::effect_size(size)
@@ -622,6 +629,14 @@ pub unsafe extern "C" fn prism_free(address: *mut c_void) {
                 registry.remove(address.cast());
                 count(|activity| activity.frees += 1);
                 return;
+            }
+            #[cfg(feature = "trial-replay")]
+            if registry.size(address.addr()) == Some(crate::stage::ENEMY_LEN) && tracing_storage() {
+                crate::stage::replay::retire::trace_enemy_free(
+                    address.addr(),
+                    &registry,
+                    "immediate",
+                );
             }
             registry.remove(address.cast());
         }

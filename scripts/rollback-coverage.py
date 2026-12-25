@@ -245,6 +245,94 @@ def rematch_evidence(trace, boundaries, *, native=False):
                 native_reconstructions=carried)
 
 
+class EnemyStorage:
+    """Count physical factory allocations separately from reconstructed identities."""
+    def __init__(self):
+        self.live = set()
+        self.seen = set()
+        self.detached = set()
+        self.links = {}
+        self.meshes = {}
+        self.scripts = defaultdict(set)
+        self.routes = Counter()
+        self.peaks = Counter()
+        self.busiest = None
+        self.samples = 0
+        self.round = 1
+
+    def record(self, row):
+        event = row['event']
+        serial = row.get('serial')
+        if event == 'round_seed':
+            self.round = row['round']
+        elif event == 'storage_enemy_allocate':
+            if not row['factory'] or not serial or serial in self.seen:
+                raise ValueError('unverified enemy factory generation')
+            self.seen.add(serial)
+            self.live.add(serial)
+            self.peaks['physical'] = max(self.peaks['physical'], len(self.live))
+        elif event == 'storage_enemy_links':
+            for link in row['links']:
+                actor, side, scripts = link['serial'], link['side'], link['scripts']
+                if (actor not in self.live or actor in self.detached or not link['shared']
+                        or side not in (0, 1) or not scripts
+                        or self.links.setdefault(actor, (side, scripts)) != (side, scripts)):
+                    raise ValueError('unverified enemy side or shared scripts')
+                self.scripts[side].add(scripts)
+            self.peaks['linked'] = max(self.peaks['linked'], sum(row['active']))
+        elif event == 'storage_enemy_mesh':
+            owner, mesh, arrays = row['owner'], row['mesh'], row['arrays']
+            if (owner not in self.live or owner not in self.links or owner in self.detached
+                    or len(arrays) != 4 or not all([mesh, *arrays]) or len({owner, mesh, *arrays}) != 6
+                    or self.meshes.setdefault(mesh, (owner, arrays)) != (owner, arrays)):
+                raise ValueError('invalid enemy mesh ownership')
+        elif event == 'storage_ecl':
+            for _, _, owner in row['linked']:
+                if owner not in self.live or owner not in self.links or owner in self.detached:
+                    raise ValueError('parallel script without a live enemy')
+        elif event == 'storage_detach' and row['family'] == 'enemy':
+            if (serial not in self.live or serial not in self.links or serial in self.detached
+                    or row['size'] != 0x68e4 or row['array']):
+                raise ValueError('invalid detached enemy')
+            self.detached.add(serial)
+            self.peaks['detached'] = max(self.peaks['detached'], len(self.detached))
+        elif event == 'storage_reconstruct' and serial in self.detached:
+            new = row['next_serial']
+            if new <= serial or new in self.seen:
+                raise ValueError('stale reconstructed enemy')
+            self.live.remove(serial)
+            self.detached.remove(serial)
+            self.live.add(new)
+            self.seen.add(new)
+        elif event == 'storage_enemy_free':
+            route = row['route']
+            if (serial not in self.live or serial in self.detached or row['size'] != 0x68e4
+                    or route not in ('collected', 'bulk', 'immediate')
+                    or route != 'collected' and (not row['between'] or row['replaying']
+                                                 or row['watched'] or row['held'] or row['detached'])):
+                raise ValueError(f'unsafe enemy release via {route}: {serial}')
+            self.live.remove(serial)
+            self.routes[route] += 1
+        elif event == 'storage_enemy_pressure':
+            active, held = sum(row['active']), row['held']
+            total = active + held + len(self.detached)
+            if len(self.live) != total:
+                raise ValueError(f"unaccounted enemy storage at frame {row['frame']}: "
+                                 f'{len(self.live)} physical vs {total} classified')
+            self.samples += 1
+            self.peaks['linked'] = max(self.peaks['linked'], active)
+            self.peaks['held'] = max(self.peaks['held'], held)
+            if self.busiest is None or total > self.busiest['total']:
+                self.busiest = dict(round=self.round, frame=row['frame'], update=row['update'],
+                                    active=row['active'], held=held, detached=len(self.detached), total=total)
+
+    def summary(self):
+        return dict(generations=len(self.seen), linked=len(self.links), meshes=len(self.meshes),
+                    scripts={side: sorted(ids) for side, ids in self.scripts.items()},
+                    releases=self.routes, peaks=self.peaks, samples=self.samples,
+                    busiest=self.busiest, peak_bytes=self.peaks['physical'] * 0x68e4)
+
+
 class DetachedStorage:
     """Per-peer backing allocations. Constructor images are additional memory."""
     def __init__(self):
@@ -258,6 +346,7 @@ class DetachedStorage:
         self.nodes = {}
         self.active_peak = 0
         self.samples = []
+        self.enemies = None
 
     def remove(self, serial, reason):
         item = self.held.pop(serial, None)
@@ -269,6 +358,10 @@ class DetachedStorage:
 
     def record(self, row):
         event = row['event']
+        if event.startswith('storage_enemy_') and self.enemies is None:
+            self.enemies = EnemyStorage()
+        if self.enemies is not None:
+            self.enemies.record(row)
         if event == 'storage_ecl':
             self.active_peak = max(self.active_peak, row['active'])
             for context, node, owner in row['linked']:
@@ -330,7 +423,7 @@ class DetachedStorage:
                 origins['different_pairs'] += 1
         return dict(peak_bytes=self.peak, families=dict(self.families), boundaries=self.samples,
                     ecl_pairs=len(self.contexts), ecl_active_peak=self.active_peak,
-                    ecl_origins=origins)
+                    ecl_origins=origins, enemies=self.enemies.summary() if self.enemies else None)
 
 
 def observe(lines, constructors, *, rematch=False, native=False):
@@ -352,7 +445,7 @@ def observe(lines, constructors, *, rematch=False, native=False):
     for line in lines:
         row = json.loads(line)
         event = row['event']
-        if event.startswith('storage_') or event == 'network_corrected':
+        if event.startswith('storage_') or event in ('network_corrected', 'round_seed'):
             storage.record(row)
         if event in ('round_seed', 'round_reset', 'network_start') and row.get('round', 1) > 1:
             first_round = False
@@ -467,7 +560,7 @@ def observe(lines, constructors, *, rematch=False, native=False):
         counts[group]['distinct_birth_pairs'] = len(pairs)
     return dict(picks=picks, probes=probes, issues=issues + heap_trace.issues,
                 arena_capacity=heap_trace.capacity, arena_boundaries=boundaries,
-                storage=storage.summary() if storage.samples or storage.seen or storage.contexts else None,
+                storage=storage.summary() if storage.samples or storage.seen or storage.contexts or storage.enemies else None,
                 rematch=rematch_evidence(second, boundaries, native=native) if rematch else None,
                 heap_lifetimes=list(heap_trace.generations.values()),
                 unlinked_heap_samples=heap_trace.unlinked,
@@ -562,6 +655,11 @@ def summary(report):
                 profile = peer['storage']
                 print(f"    peak detached {profile['peak_bytes']} B, ECL pairs {profile['ecl_pairs']}, "
                       f"peak linked {profile['ecl_active_peak']}, origins {dict(profile['ecl_origins'])}")
+                if profile['enemies']:
+                    enemies = profile['enemies']
+                    print(f"    enemy peaks {dict(enemies['peaks'])}, {enemies['peak_bytes']} B, "
+                          f"releases {dict(enemies['releases'])}, {enemies['samples']} reconciled samples")
+                    print(f"    busiest pre-collection sample {enemies['busiest']}")
                 for sample in profile['boundaries']:
                     if sample['phase'] == 'before_collect':
                         ranked = sorted(sample['families'].items(), key=lambda pair: -pair[1]['bytes'])

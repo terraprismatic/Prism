@@ -63,6 +63,22 @@ const TRIAL_RESET: layout::CallSite = layout::CallSite {
     target: 0x116cf0,
     target_prefix: &[0x56, 0x8b, 0x35],
 };
+// Observe the second outer-enemy release path without changing the native
+// release policy or advancing the rollback allocation sequence.
+#[cfg(feature = "trial-replay")]
+unsafe extern "C" fn trace_bulk_enemy(ptr: *mut c_void) {
+    let Some(native) = CALLS.get() else {
+        std::process::abort()
+    };
+    if let Some(registry) = TRACKED.get()
+        && let Ok(live) = registry.lock()
+    {
+        crate::stage::replay::retire::trace_enemy_free(ptr.addr(), &live, "bulk");
+    }
+    // SAFETY: 11E88 passes the destroyed enemy to the same cdecl free.
+    unsafe { (native.free)(ptr) };
+}
+
 unsafe extern "C" fn trial_reset() {
     let base = lab_base();
     // SAFETY: The verified teardown has no parameters or return value.
@@ -460,6 +476,18 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         round_trace::experiment::install(&mut sites);
         #[cfg(feature = "trial-replay")]
         damage_trace::install(&mut sites);
+        #[cfg(feature = "trial-replay")]
+        if tracing_storage() {
+            sites.push((
+                layout::CallSite {
+                    name: "trace_bulk_enemy",
+                    rva: 0x11e88,
+                    instruction: [0xe8, 0x60, 0x15, 0x05, 0x00],
+                    ..layout::FREE
+                },
+                trace_bulk_enemy as *const (),
+            ));
+        }
     }
     if roster::SETTINGS.get().is_some() {
         sites.push((TRIAL_CHARACTER, trial_character as *const ()));

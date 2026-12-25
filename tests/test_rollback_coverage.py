@@ -24,6 +24,54 @@ class CapacityComparison(unittest.TestCase):
             self.assertEqual(trial['matched_worlds_per_peer'], [2])
 
 
+class EnemyStorage(unittest.TestCase):
+    def setUp(self):
+        self.trace = coverage['EnemyStorage']()
+        for serial in [1, 2, 3]:
+            self.trace.record(dict(event='storage_enemy_allocate', serial=serial, factory=True))
+        self.link = dict(serial=1, side=0, scripts=10, shared=True)
+        self.trace.record(dict(event='storage_enemy_links', links=[self.link], active=[1, 0]))
+        self.sample = dict(event='storage_enemy_pressure', frame=100, update=101, active=[1, 0], held=1)
+        self.bulk = dict(event='storage_enemy_free', serial=1, size=0x68e4, route='bulk',
+                         between=True, watched=False, held=False, replaying=False, detached=False)
+
+    def test_reconstruction_does_not_add_a_physical_slot(self):
+        self.trace.record(dict(event='storage_detach', serial=1, size=0x68e4, family='enemy', array=False))
+        self.trace.record(self.sample)
+        self.trace.record(dict(event='storage_reconstruct', serial=1, next_serial=6))
+        self.trace.record(dict(self.sample, active=[2, 0]))
+        result = self.trace.summary()
+        self.assertEqual(result['peak_bytes'], 3 * 0x68e4)
+        self.assertEqual(result['generations'], 4)
+        self.assertEqual(result['busiest']['detached'], 1)
+        self.assertEqual(result['samples'], 2)
+        with self.assertRaises(ValueError):
+            self.trace.record(self.bulk)
+
+    def test_unexplained_residency_and_unsafe_free_are_rejected(self):
+        with self.assertRaises(ValueError):
+            self.trace.record(self.sample)
+        for change in (dict(watched=True), dict(held=True), dict(between=False),
+                       dict(replaying=True), dict(detached=True), dict(size=16)):
+            with self.assertRaises(ValueError):
+                self.trace.record(dict(self.bulk, **change))
+        self.trace.record(self.bulk)
+        self.trace.record(self.sample)
+        with self.assertRaises(ValueError):
+            self.trace.record(self.bulk)
+
+    def test_script_alias_and_mesh_ownership(self):
+        for change in (dict(shared=False), dict(scripts=11), dict(side=1)):
+            with self.assertRaises(ValueError):
+                self.trace.record(dict(event='storage_enemy_links', links=[dict(self.link, **change)],
+                                       active=[1, 0]))
+        mesh = dict(event='storage_enemy_mesh', owner=1, mesh=5, arrays=[6, 7, 8, 9])
+        self.trace.record(mesh)
+        for change in (dict(owner=2), dict(arrays=[6, 7, 8, 8]), dict(arrays=[6, 7, 8, 12])):
+            with self.assertRaises(ValueError):
+                self.trace.record(dict(mesh, **change))
+
+
 class DetachedStorage(unittest.TestCase):
     def test_snapshot_families_and_image_bytes_reconcile_after_reclaim(self):
         profile = coverage['DetachedStorage']()

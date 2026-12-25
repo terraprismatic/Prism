@@ -496,6 +496,15 @@ pub(super) fn capture_meshes(
             }
             stage.insert(prior, ptr, kind, data)?;
         }
+        #[cfg(feature = "trial-replay")]
+        if crate::native::tracing_storage() && prior.is_none_or(|s| !s.regions.contains_key(&owner))
+        {
+            let arrays = [0xc, 0x10, 0x14, 0x18].map(|offset| live.born(u32_at(&header, offset)));
+            report(
+                json!({"event":"storage_enemy_mesh","owner":live.born(enemy),
+                "mesh":live.born(owner),"arrays":arrays}),
+            );
+        }
     }
     Ok(())
 }

@@ -179,6 +179,18 @@ pub(super) fn removed(before: &Stage, after: &Stage) -> Result<BTreeSet<usize>> 
     Ok(lost)
 }
 
+#[cfg(feature = "trial-replay")]
+pub(crate) fn trace_enemy_free(addr: usize, live: &Allocations, route: &str) {
+    STATE.with_borrow(|s| {
+        report(
+            json!({"event":"storage_enemy_free","serial":live.born(addr),"route":route,
+            "size":live.size(addr),"between":network::between_rounds(),"replaying":s.replaying,
+            "watched":s.watched.contains_key(&addr),"held":s.held.contains_key(&addr),
+            "detached":spawns::discarded(addr)}),
+        );
+    });
+}
+
 pub(crate) fn defer(address: usize, live: &Allocations) -> Result<bool> {
     STATE.with_borrow_mut(|s| s.defer(address, live))
 }
@@ -240,11 +252,30 @@ pub(crate) fn collect(
                 addresses.push(addr);
             }
         }
+        #[cfg(feature = "trial-replay")]
+        if crate::native::tracing_storage()
+            && let Some(stage) = history.and_then(VecDeque::back)
+        {
+            // Before collection, both the newly expired and still-pinned
+            // generations occupy storage. Adoption has already detached rejects.
+            let held = s.held.values().filter(|(_, len)| *len == ENEMY_LEN).count();
+            report(
+                json!({"event":"storage_enemy_pressure","frame":stage.frame(),
+                "update":stage.update,"active":stage.enemies,"held":held}),
+            );
+        }
         let mut releases = Vec::with_capacity(addresses.len());
         for addr in addresses {
             let (_, len) = s.held.remove(&addr).ok_or("missing retained allocation")?;
             s.held_bytes -= len;
             let array = live.is_array(addr);
+            #[cfg(feature = "trial-replay")]
+            if len == ENEMY_LEN && crate::native::tracing_storage() {
+                report(
+                    json!({"event":"storage_enemy_free","serial":live.born(addr),
+                    "route":"collected","size":len}),
+                );
+            }
             live.remove(addr as *mut u8);
             #[cfg(feature = "trial-replay")]
             if let Some(index) = live.damage.index(addr) {
