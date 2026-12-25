@@ -73,9 +73,13 @@ class EnemyStorage(unittest.TestCase):
                 trace.record(invalid)
         trace.record(dict(self.bulk, serial=3, slot=0))
         trace.record(dict(self.bulk, serial=2))
+        with self.assertRaisesRegex(ValueError, 'before reset'):
+            trace.record(dict(birth, serial=4))
+        trace.record(dict(event='round_seed', round=2))
         trace.record(dict(birth, serial=4))
+        self.assertEqual(trace.summary()['resets'], [dict(round=2, withheld=1, detached=0, ready=1)])
         self.assertEqual(trace.summary()['ownership'], dict(arena=2, fallback=1, reuse=1,
-                                                            arena_bulk=1, native_bulk=1))
+                                                            arena_bulk=1, native_bulk=1, reset_bulk_reuse=1))
 
     def test_script_alias_and_mesh_ownership(self):
         for change in (dict(shared=False), dict(scripts=11), dict(side=1)):

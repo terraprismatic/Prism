@@ -261,6 +261,9 @@ class EnemyStorage:
         self.slots = {}
         self.used = set()
         self.ownership = Counter()
+        self.withheld = {}
+        self.released = {}
+        self.resets = []
         self.samples = 0
         self.round = 1
 
@@ -269,6 +272,13 @@ class EnemyStorage:
         serial = row.get('serial')
         if event == 'round_seed':
             self.round = row['round']
+            if self.capacity and self.round > 1:
+                # prepare_next_round sends the seed only after native reset returns.
+                self.resets.append(dict(round=self.round, withheld=len(self.withheld),
+                                        detached=len(self.slots.keys() & self.detached),
+                                        ready=self.capacity - len(self.slots)))
+                self.released.update(self.withheld)
+                self.withheld.clear()
         elif event == 'storage_enemy_allocate':
             if not row['factory'] or not serial or serial in self.seen:
                 raise ValueError('unverified enemy factory generation')
@@ -280,6 +290,11 @@ class EnemyStorage:
             if slot is not None:
                 if not 0 <= slot < capacity or slot in self.slots.values():
                     raise ValueError('invalid or occupied enemy slot')
+                if slot in self.withheld:
+                    raise ValueError('enemy slot reused before reset')
+                if slot in self.released:
+                    source = self.released.pop(slot)
+                    self.ownership[f'reset_{source}_reuse'] += 1
                 self.slots[serial] = slot
                 self.ownership['arena'] += 1
                 self.ownership['reuse'] += slot in self.used
@@ -335,6 +350,8 @@ class EnemyStorage:
                 raise ValueError('crossed enemy release')
             source = 'arena' if serial in self.slots else 'native'
             self.ownership[f'{source}_{route}'] += 1
+            if serial in self.slots and route != 'collected':
+                self.withheld[self.slots[serial]] = route
             self.slots.pop(serial, None)
             self.live.remove(serial)
             self.routes[route] += 1
@@ -354,7 +371,7 @@ class EnemyStorage:
     def summary(self):
         return dict(generations=len(self.seen), linked=len(self.links), meshes=len(self.meshes),
                     scripts={side: sorted(ids) for side, ids in self.scripts.items()},
-                    capacity=self.capacity, ownership=self.ownership,
+                    capacity=self.capacity, ownership=self.ownership, resets=self.resets,
                     releases=self.routes, peaks=self.peaks, samples=self.samples,
                     busiest=self.busiest, peak_bytes=self.peaks['physical'] * 0x68e4)
 
@@ -685,6 +702,7 @@ def summary(report):
                     enemies = profile['enemies']
                     if enemies['capacity']:
                         print(f"    enemy slots {enemies['capacity']}: {dict(enemies['ownership'])}")
+                        print(f"    enemy resets {enemies['resets']}")
                     print(f"    enemy peaks {dict(enemies['peaks'])}, {enemies['peak_bytes']} B, "
                           f"releases {dict(enemies['releases'])}, {enemies['samples']} reconciled samples")
                     print(f"    busiest pre-collection sample {enemies['busiest']}")

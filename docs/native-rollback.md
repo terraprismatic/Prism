@@ -1096,9 +1096,13 @@ reported on physical births instead.
 Both paired checks and damage audits passed. Across 84,812 reconciled
 samples the coverage reader found no occupied-slot allocations or crossed
 releases. All 68,140 finalized worlds matched the control. This tests one
-source, not every character or mid-round bulk clear. Next measure withheld
-and detached occupancy across reset and prove which slots actually return
-in a later round before expanding reclamation. The loading RNG discrepancy
+source, not every character or mid-round bulk clear. `round_seed` follows the native reset return. The coverage reader rejects
+any reuse of a withheld slot before this marker and counts its first fresh
+birth afterward. For the 512-slot match, host/guest withheld 450/451 slots
+and retained 39/28 detached slots at the first reset. Each peer subsequently
+reused 49 bulk and 4 immediate releases across rounds. At 128 slots the
+counts were 54/5 and 57/4 (bulk/immediate). No early reuse was observed.
+Keep detached generations pinned: this evidence only covers native frees. The loading RNG discrepancy
 remains separate and unresolved.
 
 #### Shared generation counter
