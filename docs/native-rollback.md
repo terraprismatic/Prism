@@ -1601,6 +1601,49 @@ over the round. Three already spilled at 10171. All 228 dispatch-enabled
 and 1,120 preview birth tests missed on both peers. All ten default
 retirements were deferred and handed off eight native frames later.
 
+For the second variation, release focus while moving to cover more
+distance. This also changes the shot pattern. Use `--pressure` alone
+when the run has no heap shots to probe.
+
+```text
+python scripts/replay-trial.py HOST.zip GUEST.zip --game GAME --p2-right 13835 13902 --p2-unfocus
+python scripts/damage-trace.py PAIRED.zip INDEX.json 10162 10165 10168 10170 10171 10172 10173 10174 --pressure
+```
+
+Attempt `2b0b60c81431286b` stopped before the movement window. The
+first 540 shared states agreed. P1 priority 19 returned 3 at frame 634
+and P2 left the active round. The adapter did not log the branch flags.
+Retry `274d5a8584cb5d8e` agreed on 14,034 shared updates and reached
+the local replay limit. Both used adapter prefix `c283e62d0507f938`.
+P2 reached X 16897/128 at index 13901. Neither peer saw a heap birth.
+
+Compare the last P2 population sample per native frame on the guest
+in each run. Count births and retirements since the preceding capture,
+discarding pending events on corrections and tick boundaries.
+
+| P2 damage records | Right, original focus | Later right, focus released |
+| --- | ---: | ---: |
+| Shots at 10162 | 16 | 14 |
+| Shot births at 10163–10173 | 52 | 52 |
+| Default hit retirements at 10163–10173 | 6 | 30 |
+| Shots at 10173 | 62 | 36 |
+| World effects at 10173 | 75 | 75 |
+| Total at 10173 | 137 | 111 |
+
+The two-shot difference at 10162 plus 24 additional hits explains the
+entire gap. At 10172 the second shot of the pair spilled as 1014298 in
+the first variation. In the retry both peers saw 14298 hit at 14FC47
+with 111 inline slots occupied at birth. At 10174 both saw 142A2 hit
+with 112 slots occupied. The host also simulated a version with 114
+occupied. Counting that version alone would overstate shared pressure.
+
+The next check is to keep the first trajectory until the last advancing
+updates before 10172 and vary vertical movement toward enemy 72321.
+At 10171 its center was 22 units below shot 1014292 in the first run.
+Measure the shot itself and check earlier retirements. A same-update
+heap hit still requires a tagged birth, a dispatch-enabled overlap and
+14FC47 retirement on the same branch before capture.
+
 ### Shared cards
 
 The card loop at 14E82A calls vtable +1C. All 18

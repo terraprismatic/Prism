@@ -21,6 +21,11 @@ class MovementVariation(unittest.TestCase):
                 replay["hold_p2_right"](tape, *bounds)
         self.assertEqual(tape[0]["inputs"], [[2, 3]])
 
+    def test_release_focus_only_for_selected_updates(self):
+        tape = [dict(inputs=[[1, 27], [2, 27], [3, 27]])]
+        replay["hold_p2_right"](tape, 1, 2, unfocus=True)
+        self.assertEqual(tape[0]["inputs"], [[1, 27], [2, 147], [3, 27]])
+
 
 if __name__ == "__main__":
     unittest.main()

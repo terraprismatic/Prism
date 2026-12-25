@@ -56,17 +56,19 @@ def prepare(host, guest):
     return picks, tape
 
 
-def hold_p2_right(tape, start, stop):
+def hold_p2_right(tape, start, stop, *, unfocus=False):
     """Vary the first round's delayed native inputs, including recovered submissions."""
     inputs = tape[0]["inputs"]
     if not 0 <= start < stop <= len(inputs):
         raise ValueError(f"P2 movement must be within the first {len(inputs)} updates")
-    # Tape entries are native button bytes. Preserve vertical movement,
-    # focus and attacks. Replace whole pairs since delay padding can alias.
+    # Tape entries are native button bytes. Preserve vertical movement
+    # and attacks. Replace whole pairs since delay padding can alias.
+    clear = 0x40 | (0x08 if unfocus else 0)
     for i in range(start, stop):
         p1, p2 = inputs[i]
-        inputs[i] = [p1, (p2 & ~0x40) | 0x80]
-    print(f"Modified round 1 P2 movement: right on indices [{start}, {stop})")
+        inputs[i] = [p1, (p2 & ~clear) | 0x80]
+    focus = "focus released" if unfocus else "original focus"
+    print(f"Modified round 1 P2 movement: right on indices [{start}, {stop}), {focus}")
 
 
 def run(game, picks, tape, loading_test=None):
@@ -105,6 +107,8 @@ if __name__ == "__main__":
     experiment = parser.add_mutually_exclusive_group()
     experiment.add_argument("--p2-right", nargs=2, type=int, metavar=("START", "STOP"),
                             help="force P2 right on first-round input indices [START, STOP)")
+    parser.add_argument("--p2-unfocus", action="store_true",
+                        help="release focus during --p2-right (can change the shot pattern)")
     experiment.add_argument("--loading-test", choices=("control", "private", "recorded-prefix"),
                             help="skew rematch loading and select the loading-effect RNG experiment")
     args = parser.parse_args()
@@ -112,10 +116,12 @@ if __name__ == "__main__":
         parser.error("--loading-test requires --game")
     if args.p2_right and not args.game:
         parser.error("--p2-right requires --game")
+    if args.p2_unfocus and not args.p2_right:
+        parser.error("--p2-unfocus requires --p2-right")
     try:
         picks, tape = prepare(args.host, args.guest)
         if args.p2_right:
-            hold_p2_right(tape, *args.p2_right)
+            hold_p2_right(tape, *args.p2_right, unfocus=args.p2_unfocus)
         if (args.loading_test == "recorded-prefix"
                 and verify["match_id"](args.host, "host") != "760df5aa8f328cea"):
             parser.error("recorded-prefix uses the draw counts from match 760df5aa8f328cea")
