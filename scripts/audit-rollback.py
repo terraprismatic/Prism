@@ -850,6 +850,19 @@ def damage_records(data, code, following, method, calls):
     constructors["0x2d9f5"] = dict(entry=None, flags=9, callers=[])
     if set(constructors) != set(sites["allocate"]):
         raise ValueError("review damage allocator coverage")
+    # A retirement before capture is not necessarily a hit. Keep both
+    # active-list drains distinct by RVA, even though they share a label.
+    retire_paths = {
+        "0x1434e": "active list drain", "0x11ff07": "active list drain",
+        "0x11c86e": "world effect cleanup", "0x11fb94": "timer expiry",
+        "0x120799": "collector limit", "0x140521": "animation lookup miss",
+        "0x14a8da": "shot hit 9", "0x14c3da": "shot hit 4",
+        "0x14c71a": "shot hit 3", "0x14cca8": "shot update 9",
+        "0x14d917": "shot update 2", "0x14f068": "shot cleanup",
+        "0x14fc47": "default shot hit",
+    }
+    if set(retire_paths) != set(sites["retire"]):
+        raise ValueError("review damage retirement paths")
     bomb_update, = struct.unpack_from("<I", data, 0x1a94ec - 0x1a00)
     if bomb_update - BASE != 0x25c80:
         raise ValueError("review Suika bomb update")
@@ -963,7 +976,7 @@ def damage_records(data, code, following, method, calls):
                  overflow_free=calls["0x633ed"]["0x14f114"])
     tag_stores = {hex(pc): arg for pc, (op, arg) in code.items()
                   if op == "mov" and arg.startswith("DWORD PTR [") and arg.endswith(",0x1000000")}
-    return dict(sites=sites, constructors=constructors, radial=radial,
+    return dict(sites=sites, constructors=constructors, retire_paths=retire_paths, radial=radial,
                 overflow_free=hook, shots=shots, tag_stores=tag_stores)
 
 

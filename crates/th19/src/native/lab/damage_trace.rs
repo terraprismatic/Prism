@@ -151,10 +151,17 @@ unsafe extern "thiscall" fn retire<const SITE: usize>(slot: usize) {
     // SAFETY: 120320 takes the record in ECX and may free it before returning.
     let original: unsafe extern "thiscall" fn(usize) =
         unsafe { std::mem::transmute(base + RETIRE) };
-    let Some(id) = word(&LocalMemory, slot + 0x90).filter(|v| v & 0x1000000 != 0) else {
+    let Some(id) = word(&LocalMemory, slot + 0x90).filter(|v| *v != 0) else {
         return unsafe { original(slot) };
     };
     let callback = word(&LocalMemory, slot + 0xb8);
+    if id & 0x1000000 == 0 {
+        // Inline records never enter the allocator. Preserve the path so
+        // births missing from the next capture can be distinguished from hits.
+        report(json!({"event":"damage_inline_retire","frame":frame(base),
+            "site":SITE,"id":id,"callback":callback}));
+        return unsafe { original(slot) };
+    }
     let previous = CURRENT.replace(Some(Pending {
         slot,
         id,
