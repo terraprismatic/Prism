@@ -19,6 +19,27 @@ Timing fields are independent sums divided by the number of applied ticks
 in corrections logging that field. Do not add overlapping timers. Compare
 only like workloads. Pacing uses positive poll intervals after the first poll.
 
+## Replay enemy storage offline
+
+```powershell
+python -B scripts/replay-enemy-arena.py PAIRED.zip --role host --capacities 128 384 489 512 --window 1 13910 13922
+```
+
+Use a completed instrumented `PRISM_STORAGE_TRACE=1` recording. The playable
+trial does not log this tape. No game or network is needed. Separate processes
+can analyze different seats or recordings concurrently. The script checks
+observed enemy lifetimes with the coverage reader and reproduces the recorded
+free list, including every fallback and generation rebind, before changing
+capacity. Zero models native-only storage. `peak_unavailable` includes slots
+withheld until reset. Detached generations remain in occupied or native counts.
+
+The optional window shows ownership at logged polls (round, first and last
+zero-based local index inclusive). Birth, release and rebind counts are
+cumulative. Submitted masks are local, not the confirmed delayed input pair.
+This holds event order fixed: it does not execute ECL, regenerate allocations
+from changed inputs, restore object bytes or predict timing. Verify actual
+changes with paired native replay before relying on them.
+
 ## Compare a match
 
 From the repository root in PowerShell, substitute the shared ID and log folder.
