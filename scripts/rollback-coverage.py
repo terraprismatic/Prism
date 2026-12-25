@@ -245,8 +245,97 @@ def rematch_evidence(trace, boundaries, *, native=False):
                 native_reconstructions=carried)
 
 
+class DetachedStorage:
+    """Per-peer backing allocations. Constructor images are additional memory."""
+    def __init__(self):
+        self.held = {}
+        self.seen = set()
+        self.rebuilt = {}
+        self.bytes = 0
+        self.peak = 0
+        self.families = defaultdict(Counter)
+        self.contexts = {}
+        self.nodes = {}
+        self.active_peak = 0
+        self.samples = []
+
+    def remove(self, serial, reason):
+        item = self.held.pop(serial, None)
+        if not item or not item['image']:
+            raise ValueError(f'{reason} without detached constructor image: {serial}')
+        self.bytes -= item['size']
+        self.families[item['family']][reason] += 1
+        return item
+
+    def record(self, row):
+        event = row['event']
+        if event == 'storage_ecl':
+            self.active_peak = max(self.active_peak, row['active'])
+            for context, node, owner in row['linked']:
+                if (not context or not node or not owner or len({context, node, owner}) != 3
+                        or self.contexts.setdefault(context, (node, owner)) != (node, owner)
+                        or self.nodes.setdefault(node, context) != context):
+                    raise ValueError('inconsistent parallel ECL ownership')
+        elif event == 'storage_detach':
+            serial = row['serial']
+            if not serial or serial in self.seen or row['size'] <= 0:
+                raise ValueError('invalid detached generation')
+            self.seen.add(serial)
+            self.held[serial] = row
+            self.bytes += row['size']
+            self.peak = max(self.peak, self.bytes)
+            self.families[row['family']]['detached'] += 1
+        elif event == 'storage_reconstruct':
+            old = self.remove(row['serial'], 'reconstructed')
+            new = row['next_serial']
+            if (new <= row['serial'] or new in self.seen or new in self.rebuilt
+                    or old['size'] != row['size'] or old['array'] != row['array']):
+                raise ValueError('invalid detached storage reconstruction')
+            self.rebuilt[new] = row['serial']
+        elif event == 'network_corrected' and self.seen:
+            if self.bytes != row['reserved_bytes'] or len(self.rebuilt) != row['recycled']:
+                raise ValueError('correction storage totals differ from spawn tape')
+
+    def boundary(self, row, previous):
+        if row['phase'] == 'after_reclaim':
+            for _, serial in previous['arena']:
+                if self.remove(serial, 'reclaimed')['family'] != 'manager_27_overflow':
+                    raise ValueError('damage reclamation crossed storage families')
+        if self.bytes != row['discarded_bytes'] or len(self.held) != row['discarded']:
+            raise ValueError('boundary storage totals differ from spawn tape')
+        groups = defaultdict(Counter)
+        for item in self.held.values():
+            group = groups[item['family']]
+            group['count'] += 1
+            group['bytes'] += item['size']
+            group['image_bytes'] += item['size'] if item['image'] else 0
+        self.samples.append(dict(round=row['round'], phase=row['phase'], families=dict(groups)))
+
+    def summary(self):
+        # The tape selects compatible slots independently. Never infer a
+        # permanent pairing from adjacent allocation or release serials.
+        origins = Counter()
+        for context, (node, _) in self.contexts.items():
+            old_context = self.rebuilt.get(context)
+            old_node = self.rebuilt.get(node)
+            if old_context is None and old_node is None:
+                origins['fresh'] += 1
+            elif old_context is None or old_node is None:
+                origins['mixed'] += 1
+            elif old_context not in self.contexts or old_node not in self.nodes:
+                origins['unlinked_origin'] += 1
+            elif self.nodes[old_node] == old_context:
+                origins['same_pair'] += 1
+            else:
+                origins['different_pairs'] += 1
+        return dict(peak_bytes=self.peak, families=dict(self.families), boundaries=self.samples,
+                    ecl_pairs=len(self.contexts), ecl_active_peak=self.active_peak,
+                    ecl_origins=origins)
+
+
 def observe(lines, constructors, *, rematch=False, native=False):
     heap_trace = HeapLifetimes()
+    storage = DetachedStorage()
     second = HeapLifetimes()
     in_second = False
     counts = defaultdict(Counter)
@@ -263,6 +352,8 @@ def observe(lines, constructors, *, rematch=False, native=False):
     for line in lines:
         row = json.loads(line)
         event = row['event']
+        if event.startswith('storage_') or event == 'network_corrected':
+            storage.record(row)
         if event in ('round_seed', 'round_reset', 'network_start') and row.get('round', 1) > 1:
             first_round = False
         if victory and event == 'damage_birth' and row.get('arena_slot') is not None:
@@ -297,7 +388,9 @@ def observe(lines, constructors, *, rematch=False, native=False):
                     or len(serials) * 200 > row['discarded_bytes']
                     or (row['phase'] == 'after_reclaim' and not valid_reclaim(previous, row))):
                 issues.append(row)
-            elif rematch and row['round'] == 1 and row['phase'] == 'after_reclaim':
+            elif row.get('storage_trace'):
+                storage.boundary(row, previous)
+            if rematch and row['round'] == 1 and row['phase'] == 'after_reclaim':
                 # Native fallback images survive teardown. Import only proven
                 # detached serials, never old gameplay IDs or returned slots.
                 for serial in row['native']:
@@ -374,6 +467,7 @@ def observe(lines, constructors, *, rematch=False, native=False):
         counts[group]['distinct_birth_pairs'] = len(pairs)
     return dict(picks=picks, probes=probes, issues=issues + heap_trace.issues,
                 arena_capacity=heap_trace.capacity, arena_boundaries=boundaries,
+                storage=storage.summary() if storage.samples or storage.seen or storage.contexts else None,
                 rematch=rematch_evidence(second, boundaries, native=native) if rematch else None,
                 heap_lifetimes=list(heap_trace.generations.values()),
                 unlinked_heap_samples=heap_trace.unlinked,
@@ -464,6 +558,15 @@ def summary(report):
                       f"{b['immediate']} immediate ({len(b.get('timers', []))} timers), "
                       f"quarantined {len(b['arena'])} arena / "
                       f"{len(b['native'])} native, {b['discarded_bytes']} B detached total")
+            if peer.get('storage'):
+                profile = peer['storage']
+                print(f"    peak detached {profile['peak_bytes']} B, ECL pairs {profile['ecl_pairs']}, "
+                      f"peak linked {profile['ecl_active_peak']}, origins {dict(profile['ecl_origins'])}")
+                for sample in profile['boundaries']:
+                    if sample['phase'] == 'before_collect':
+                        ranked = sorted(sample['families'].items(), key=lambda pair: -pair[1]['bytes'])
+                        print(f"    R{sample['round']} detached bytes: " + ', '.join(
+                            f"{name}={group['bytes']}" for name, group in ranked))
             if peer.get('rematch'):
                 result = peer['rematch']
                 sources = Counter(item['source'] for item in result['reused'])

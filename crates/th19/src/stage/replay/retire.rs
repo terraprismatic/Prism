@@ -346,7 +346,7 @@ pub(super) fn adopt(
         }
         let count = discarded.len();
         s.watch(now, live)?;
-        spawns::quarantine(discarded, live)?;
+        spawns::quarantine_from(discarded, live, Some(last))?;
         s.held_bytes = bytes;
         s.held = held;
         s.replaying = false;

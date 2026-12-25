@@ -902,6 +902,52 @@ past round one (91129, 91131, 91160); three remained at the next teardown.
 The verifier imports only exact retained native serials, not prior gameplay
 IDs. Do not assume retained fallback images are unused across rounds.
 
+#### Detached storage by snapshot family
+
+Add `PRISM_STORAGE_TRACE=1` to the traced rematch arena runs above. Use the
+same coverage command. `storage_detach` labels each rejected generation
+from its last predicted snapshot, not its size. `storage_reconstruct` links
+old and new serials and checks allocator family and size. The report checks
+backing bytes and reconstruction counts against `network_corrected` and
+counts and bytes against the arena boundaries. `storage.boundaries` lists
+backing and constructor image bytes separately; neither includes allocator
+overhead, live objects, deferred releases or checkpoint pages.
+
+`storage_ecl` logs newly linked (context, node, enemy) serials and the total
+linked count at that capture. Repeated observations of the same generation
+are not new pairs. This measures captured parallel scripts including rejected
+branches, not embedded or entirely between-capture scripts. Origins describe
+which storage was reconstructed, not continuity of gameplay identity.
+
+Source `384e6f4c86f094bc`, adapter `2d660d86bde87bc2`, stressed native
+control `693348b866c6b135`. Bytes and enemy counts are at first KO before
+collection; ECL peaks and reconstruction origins span the whole trial.
+
+| Match | Peer | Detached B | Enemy count / B | Peak linked pairs | Same / different prior pairs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `50658a54e40606d1` (4 slots) | host | 1167454 | 32 / 859264 | 212 | 548 / 1115 |
+| `50658a54e40606d1` | guest | 1075538 | 28 / 751856 | 204 | 601 / 1215 |
+| `f6f99e68f84f4d88` (32 slots) | host | 1167706 | 32 / 859264 | 208 | 503 / 1080 |
+| `f6f99e68f84f4d88` | guest | 1088270 | 28 / 751856 | 204 | 599 / 1233 |
+
+Every row retained ten contexts and ten nodes (46,320 B combined) and
+had constructor images for every detached allocation. Enemy backing alone
+accounted for 69.1–73.6%. The 4-slot host reconstructed 4,803 of 4,835
+detached enemy generations. Do not equate retained bytes with a leak or
+use this count as a live pool capacity. Measure concurrent live, held and
+detached enemy demand and child ownership before migrating enemy storage.
+For ECL, 4,643 of 6,894 reconstructed pairs used different prior partners;
+keep slot lifetimes independent even though list ownership is validated as
+a pair. No new object family has been routed to the arena.
+
+Both completed trials matched all 17,035 worlds per peer and passed the
+rematch reuse and both round-one rewind checks. Earlier verbose prototype
+`51f617fba25f24a0`, match `939626909de67406`, matched 13,994 round-one
+worlds between peers. Round two stopped before polling at frame 90 with
+only initial RNG different: B 2135589394 vs 1702655079, guest loading ANM
+slot 2 took another ten draws at tick four. Reduced trace volume does not
+resolve that loading discrepancy.
+
 ## What the allocator hooks actually cover
 
 The counts below include the entire executable. The hook column combines

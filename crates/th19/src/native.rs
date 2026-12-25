@@ -55,6 +55,15 @@ pub(crate) fn tracing_damage() -> bool {
 }
 
 #[cfg(feature = "trial-replay")]
+pub(crate) fn tracing_storage() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    tracing_damage()
+        && *ENABLED.get_or_init(|| {
+            std::env::var_os("PRISM_STORAGE_TRACE").as_deref() == Some(std::ffi::OsStr::new("1"))
+        })
+}
+
+#[cfg(feature = "trial-replay")]
 pub(crate) fn creating_damage() -> bool {
     lab::damage_trace::CREATING.get()
 }

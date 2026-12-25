@@ -55,6 +55,8 @@ pub(super) fn capture(
         .filter_map(|(&addr, region)| matches!(region.kind, Kind::Enemy(..)).then_some(addr))
         .collect();
     let mut remaining = 2 * MAX_ENEMIES;
+    #[cfg(feature = "trial-replay")]
+    let mut linked = Vec::new();
     for enemy in enemies {
         let mut previous = enemy + HEAD;
         let mut node = word(stage, previous + 4).ok_or("missing ECL head")? as usize;
@@ -76,11 +78,23 @@ pub(super) fn capture(
             {
                 return Err("invalid ECL owner");
             }
+            #[cfg(feature = "trial-replay")]
+            if crate::native::tracing_storage()
+                && prior.is_none_or(|s| !s.regions.contains_key(&node))
+            {
+                linked.push((live.born(address), live.born(node), live.born(enemy)));
+            }
             stage.insert(prior, node, Kind::Core("ecl_node"), &link)?;
             stage.insert(prior, address, Kind::Core("ecl_context"), &context)?;
             previous = node;
             node = u32_at(&link, 4);
         }
+    }
+    // A new high-water mark requires a new link. Avoid emitting every
+    // surviving pair again on each prediction, correction and audit pass.
+    #[cfg(feature = "trial-replay")]
+    if !linked.is_empty() {
+        report(json!({"event":"storage_ecl","linked":linked,"active":2 * MAX_ENEMIES - remaining}));
     }
     Ok(())
 }

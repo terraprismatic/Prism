@@ -24,6 +24,57 @@ class CapacityComparison(unittest.TestCase):
             self.assertEqual(trial['matched_worlds_per_peer'], [2])
 
 
+class DetachedStorage(unittest.TestCase):
+    def test_snapshot_families_and_image_bytes_reconcile_after_reclaim(self):
+        profile = coverage['DetachedStorage']()
+        damage = dict(event='storage_detach', serial=4, size=200, array=False,
+                      family='manager_27_overflow', image=True)
+        profile.record(damage)
+        profile.record(dict(damage, serial=6, family='attack', image=False))
+        before = dict(phase='after_teardown', round=1, discarded=2, discarded_bytes=400,
+                      arena=[[0, 4]], timers=[[1, 5]])
+        profile.boundary(before, None)
+        profile.boundary(dict(before, phase='after_reclaim', discarded=1, discarded_bytes=200), before)
+        report = profile.summary()
+        self.assertEqual(report['peak_bytes'], 400)
+        self.assertEqual(report['boundaries'][-1]['families'],
+                         {'attack': dict(count=1, bytes=200, image_bytes=0)})
+        with self.assertRaises(ValueError):
+            profile.boundary(before, None)
+        with self.assertRaises(ValueError):
+            profile.record(dict(event='storage_reconstruct', serial=6, next_serial=8,
+                                size=200, array=False))
+
+    def test_pairs_follow_independent_generation_histories(self):
+        profile = coverage['DetachedStorage']()
+        initial = dict(event='storage_ecl', active=2, linked=[[2, 3, 1], [4, 5, 1]])
+        profile.record(initial)
+        profile.record(initial)
+        for old, new, size in ((2, 7, 0x1208), (5, 8, 16)):
+            profile.record(dict(event='storage_detach', serial=old, size=size, array=False,
+                                family='ecl_node' if size == 16 else 'ecl_context', image=True))
+            profile.record(dict(event='storage_reconstruct', serial=old, next_serial=new,
+                                size=size, array=False))
+        profile.record(dict(initial, active=1, linked=[[7, 8, 6]]))
+        self.assertEqual(profile.summary()['ecl_origins'], {'fresh': 2, 'different_pairs': 1})
+        profile.record(dict(event='network_corrected', reserved_bytes=0, recycled=2))
+        with self.assertRaises(ValueError):
+            profile.record(dict(event='network_corrected', reserved_bytes=16, recycled=2))
+        with self.assertRaises(ValueError):
+            profile.record(dict(initial, linked=[[7, 8, 1]]))
+
+    def test_rejects_duplicate_or_wrong_allocator_generation(self):
+        profile = coverage['DetachedStorage']()
+        item = dict(event='storage_detach', serial=1, family='attack', size=200,
+                    image=True, array=False)
+        profile.record(item)
+        with self.assertRaises(ValueError):
+            profile.record(item)
+        with self.assertRaises(ValueError):
+            profile.record(dict(event='storage_reconstruct', serial=1, next_serial=2,
+                                size=200, array=True))
+
+
 class RematchReuse(unittest.TestCase):
     def test_requires_new_generation_capture_and_release_after_transfer(self):
         before = dict(round=1, phase='after_teardown', capacity=4, registered=1,

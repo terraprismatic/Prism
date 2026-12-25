@@ -193,6 +193,7 @@ pub(crate) fn damage_boundary(live: &Allocations, phase: &str, round: u8) {
                         "withheld":withheld,"timers":timers,
             "arena":arena,"native":native,"invalid":invalid,
             "discarded":t.discarded.len(),"discarded_bytes":t.discarded_bytes,
+            "storage_trace":crate::native::tracing_storage(),
             "busy":t.predicting || t.fresh.is_some() || t.pending.is_some()}),
         );
     });
@@ -216,10 +217,32 @@ pub(super) fn finish_fresh(serial: u64) -> Result<()> {
     })
 }
 
+#[cfg(feature = "trial-replay")]
+fn storage_family(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Core(name) => name,
+        Kind::Enemy(..) => "enemy",
+        Kind::Attack(_) => "attack",
+        Kind::Bomb(_) => "bomb",
+        Kind::CurveArray(_) => "curve_array",
+        Kind::SpriteEffect(..) => "sprite_effect",
+        Kind::Manager(..) => "manager",
+    }
+}
+
+#[cfg(test)]
+fn quarantine(addresses: BTreeSet<usize>, live: &Allocations) -> Result<()> {
+    quarantine_from(addresses, live, None)
+}
+
 // A predicted object which never existed on the corrected branch did
 // not run its destructor. Keep its backing storage allocated. Only adopt()
 // can transfer slots after excluding every retained frame and release.
-pub(super) fn quarantine(addresses: BTreeSet<usize>, live: &Allocations) -> Result<()> {
+pub(super) fn quarantine_from(
+    addresses: BTreeSet<usize>,
+    live: &Allocations,
+    _stage: Option<&Stage>,
+) -> Result<()> {
     TAPE.with_borrow_mut(|t| {
         let mut bytes = t.discarded_bytes;
         for &addr in &addresses {
@@ -239,11 +262,22 @@ pub(super) fn quarantine(addresses: BTreeSet<usize>, live: &Allocations) -> Resu
             return Err("duplicate discarded allocation");
         }
         for &addr in &addresses {
-            if let Some(index) = t
+            let image = t
                 .entries
                 .iter()
-                .rposition(|b| b.ptr.addr() == addr && Some(b.serial) == live.born(addr))
+                .rposition(|b| b.ptr.addr() == addr && Some(b.serial) == live.born(addr));
+            #[cfg(feature = "trial-replay")]
+            if crate::native::tracing_storage()
+                && let Some(stage) = _stage
             {
+                // The rejected snapshot still knows the owner type. The allocator
+                // alone cannot distinguish same-sized controllers or arrays.
+                let region = &stage.regions[&addr];
+                report(json!({"event":"storage_detach","serial":live.born(addr),
+                    "family":storage_family(region.kind),"size":region.len,
+                    "array":live.is_array(addr),"image":image.is_some()}));
+            }
+            if let Some(index) = image {
                 let b = t.entries.remove(index).unwrap();
                 if live.size(addr) != Some(b.bytes.len()) || live.is_array(addr) != b.array {
                     return Err("wrong discarded allocation kind");
@@ -303,6 +337,11 @@ impl Tape {
         let serial = live.reconstruct(addr, len, slot.serial)?;
         #[cfg(feature = "trial-replay")]
         let previous = slot.serial;
+        #[cfg(feature = "trial-replay")]
+        if crate::native::tracing_storage() {
+            report(json!({"event":"storage_reconstruct","serial":previous,
+                "next_serial":serial,"size":len,"array":array}));
+        }
         let mut birth = self.rewindable.swap_remove(index);
         birth.serial = serial;
         self.discarded.remove(&addr);
