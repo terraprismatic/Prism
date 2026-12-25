@@ -1423,7 +1423,22 @@ impl Run {
                 }
             }
             if result != 1 {
-                report(json!({"event":"task_result","priority":task.priority,"code":result}));
+                let event = json!({"event":"task_result","priority":task.priority,"code":result});
+                #[cfg(feature = "trial-replay")]
+                let event = if task.priority == 19 && result == 3 {
+                    // Several branches return 3. Preserve the failed cut-in
+                    // check and the adjacent transition counters for diagnosis.
+                    let read = |offset| word(&crate::native::LocalMemory, task.owner + offset);
+                    let mut event = event;
+                    event["round_control"] = json!({
+                        "device":device.is_some(), "flags":read(layout::ROUND_FLAGS),
+                        "remaining":read(0x144), "elapsed":read(0x148), "limit":read(0x14c)
+                    });
+                    event
+                } else {
+                    event
+                };
+                report(event);
                 return Err("task requested a control flow change");
             }
             let live = registry.lock().map_err(|_| "registry unavailable")?;

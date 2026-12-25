@@ -111,6 +111,9 @@ def rounds(path, seat, pacing=False, *, allow_interrupted=False):
                 if row["frame"] == 90:
                     trace_round(seat, seed, samples, children)
                     seed = None
+            if event == "task_result":
+                print(f"P{seat+1} task priority {row['priority']} returned {row['code']}",
+                      json.dumps(row["round_control"]) if "round_control" in row else "")
             if event == "network_error":
                 print(f"P{seat+1} stopped at native frame {row['frame']}   {row['reason']}")
             if event == "selection":
