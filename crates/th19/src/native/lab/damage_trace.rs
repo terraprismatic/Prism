@@ -132,10 +132,18 @@ unsafe extern "fastcall" fn birth<const SITE: usize>(manager: usize, pc: usize) 
         unsafe { std::mem::transmute(base + CREATE) };
     let slot = unsafe { original(manager) };
     if slot != 0 {
-        report(
-            json!({"event":"damage_birth","frame":frame(base),"site":SITE,
-            "return_rva":pc.checked_sub(base),"id":word(&LocalMemory,slot+0x90)}),
-        );
+        let id = word(&LocalMemory, slot + 0x90);
+        let mut event = json!({"event":"damage_birth","frame":frame(base),"site":SITE,
+            "return_rva":pc.checked_sub(base),"id":id});
+        // A replay may reconstruct the same logical ID in different storage.
+        if id.is_some_and(|id| id & 0x1000000 != 0)
+            && let Some(registry) = TRACKED.get()
+            && let Ok(live) = registry.try_lock()
+        {
+            event["serial"] = json!(live.born(slot));
+            event["size"] = json!(live.size(slot));
+        }
+        report(event);
     }
     slot
 }

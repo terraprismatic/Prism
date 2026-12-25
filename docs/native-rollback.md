@@ -617,6 +617,36 @@ python scripts/rollback-coverage.py target/rollback-index.json PAIRED.zip --json
   Check any candidate with `damage-trace.py` and verify agreement separately
   with `verify-versus.py`. The report does not certify restoration.
 
+### Phase 2B: priority 27 heap lifetimes
+
+With `PRISM_DAMAGE_TRACE=1` in a local trial, heap births include registry
+`serial` and `size` when available. Each detailed population with overflow
+adds `heap_generations` pairs `[damage ID, serial]` for the inserted heap
+regions. This records inclusion during capture, not checkpoint adoption.
+`trials[].peers[role].heap_lifetimes` groups observations by ID and registry
+serial within one peer and round. Keep repeated observations in log order
+within each list. `unlinked_heap_samples` counts missing identities, including
+older logs. Never infer a generation from ID alone or compare serials across
+peers. `releases` means handoff of a deferred allocation, not an immediate
+free. Missing retirement can reflect a discarded prediction or trace end.
+
+Reproduce with the [eight-hit rewind](#rewinding-suikas-eight-heap-hits)
+settings plus `PRISM_DAMAGE_COLLISION=1`, then run the coverage report on
+that paired ZIP. Source `384e6f4c86f094bc`, adapter `f01d10407fbedcfc`:
+`6bc65890249740bd` stopped during startup; `a9b39c8508a7a6f3` agreed on
+13,994, 1,150 and 1,891 shared updates. The independent `damage-trace.py`
+check at index 13922 passed. All observed heap births were 200 bytes.
+Both peers showed eight shot generations with three deferred retirement
+observations each (original, replay and audit), and two world generations
+with one each. Each had one handoff eight native frames later. Eight other
+world generations retired immediately without a population capture.
+
+The guest also captured ten generations without a recorded retirement.
+For example, ID 0x1014298 had five captures under serial 88530 and no
+retirement, then 15 under 88649 with three retirement observations.
+Next trace the discard or reconstruction of the first generation before
+classifying it as released or leaked. No same-update heap hit was observed.
+
 ## What the allocator hooks actually cover
 
 The counts below include the entire executable. The hook column combines

@@ -81,7 +81,59 @@ def inventory(index):
     return dict(sha256=index['sha256'], classes=classes, characters=characters, memory_sites=sites)
 
 
+class HeapLifetimes:
+    """Per-peer registry generations, not an inferred timeline across branches."""
+    def __init__(self):
+        self.generations = {}
+        self.unlinked = Counter()
+        self.issues = []
+
+    def generation(self, event, key, serial):
+        if serial is None:
+            self.unlinked[event] += 1
+            return None
+        return self.generations.setdefault((key, serial), dict(
+            id=key, serial=serial, births=[], captures=[], retirements=[], releases=[]))
+
+    def record(self, row, caller=None):
+        event = row['event']
+        if event == 'damage_population':
+            if 'heap_generations' not in row:
+                if row.get('overflow'):
+                    self.unlinked[event] += row['overflow']
+                return
+            pairs = row['heap_generations']
+            ids = {key for key, _ in pairs}
+            if (len(pairs) != row['overflow'] or len(ids) != len(pairs)
+                    or ids != {r[0] for r in row['records'] if r[0] & HEAP}
+                    or any((key >> 16) & 15 != row['side'] for key in ids)):
+                raise ValueError('inconsistent heap generation capture')
+            for key, serial in pairs:
+                item = self.generation(event, key, serial)
+                if item is not None:
+                    if item['releases']:
+                        self.issues.append(dict(reason='capture after heap release', id=key,
+                                                serial=serial, frame=row['frame']))
+                    item['captures'].append(dict(frame=row['frame'], update=row['update']))
+            return
+        item = self.generation(event, row['id'], row.get('serial'))
+        if item is None:
+            return
+        if item['releases']:
+            self.issues.append(dict(reason='event after heap release', event=row))
+        if event == 'damage_birth':
+            item['births'].append(dict(frame=row['frame'], caller=caller, size=row.get('size')))
+        elif event == 'damage_retire':
+            item['retirements'].append(dict(frame=row['frame'], site=hex(row['site']),
+                                            callback=row['callback'], decision=row.get('decision')))
+        elif event == 'damage_release':
+            if not any(r['decision'] == 'deferred' for r in item['retirements']):
+                self.issues.append(dict(reason='release without deferred retirement', event=row))
+            item['releases'].append(row['frame'])
+
+
 def observe(lines, constructors):
+    heap_trace = HeapLifetimes()
     counts = defaultdict(Counter)
     distinct = defaultdict(set)
     issues = []
@@ -102,6 +154,8 @@ def observe(lines, constructors):
         if not event.startswith('damage_'):
             continue
         probes[event] += 1
+        if event in ('damage_population', 'damage_retire', 'damage_release'):
+            heap_trace.record(row)
         if event == 'damage_population':
             pending.pop(row['side'], None)
         elif event in ('damage_birth', 'damage_retire', 'damage_inline_retire', 'damage_collision'):
@@ -116,6 +170,8 @@ def observe(lines, constructors):
                     issues.append(row)
                     pending[side].pop(key, None)
                     continue
+                if heap:
+                    heap_trace.record(row, caller)
                 group = side, caller, 'heap' if heap else 'inline'
                 distinct[group].add((row['frame'], key))
                 bucket = counts[group]
@@ -138,7 +194,9 @@ def observe(lines, constructors):
                     bucket['overlap_then_default_hit'] += 1
     for group, pairs in distinct.items():
         counts[group]['distinct_birth_pairs'] = len(pairs)
-    return dict(picks=picks, probes=probes, issues=issues,
+    return dict(picks=picks, probes=probes, issues=issues + heap_trace.issues,
+                heap_lifetimes=list(heap_trace.generations.values()),
+                unlinked_heap_samples=heap_trace.unlinked,
                 damage=[dict(side=side, caller=caller, storage=storage, **events)
                         for (side, caller, storage), events in sorted(counts.items())])
 
@@ -181,6 +239,11 @@ def summary(report):
         print(f"Match {trial['match']} round 1 (samples include resimulation)")
         for role, peer in trial['peers'].items():
             print(f"  {role}: {len(peer['issues'])} issues, {dict(peer['probes'])}")
+            lifetimes = peer['heap_lifetimes']
+            evidence = {field: sum(bool(g[field]) for g in lifetimes)
+                        for field in ('births', 'captures', 'retirements', 'releases')}
+            print(f"    generations {len(lifetimes)}: {evidence}, "
+                  f"unlinked samples {dict(peer['unlinked_heap_samples'])}")
             for row in peer['damage']:
                 if row['storage'] == 'heap':
                     print(f"    P{row['side']+1} {row['caller']} heap births {row['births']} "

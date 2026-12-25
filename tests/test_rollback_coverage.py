@@ -59,6 +59,46 @@ class DamageEvidence(unittest.TestCase):
                 row, = self.trace(self.birth, self.collision, dict(event=event, side=1), self.retire)['damage']
                 self.assertNotIn('same_update_retirements', row)
 
+    def test_only_matching_generations_link_across_corrections(self):
+        first = dict(self.birth, serial=7, size=200)
+        second = dict(first, serial=8)
+        capture = dict(event='damage_population', frame=10172, update=13993, side=1,
+                       overflow=1, records=[[first['id'], 1, 0]], heap_generations=[[first['id'], 8]])
+        retire = dict(self.retire, frame=10185, serial=8, decision='deferred')
+        release = dict(event='damage_release', frame=10193, id=first['id'], serial=8)
+        result = self.trace(first, dict(event='network_corrected'), second, capture, retire,
+                            dict(event='damage_rewind'), retire, release)
+        rejected, observed = result['heap_lifetimes']
+        self.assertEqual(rejected['captures'], [])
+        self.assertEqual(rejected['retirements'], [])
+        self.assertEqual(observed['births'], [dict(frame=10172, caller='0x14ef4b', size=200)])
+        self.assertEqual(observed['captures'], [dict(frame=10172, update=13993)])
+        self.assertEqual(len(observed['retirements']), 2)
+        self.assertEqual(observed['releases'], [10193])
+        self.assertEqual(result['issues'], [])
+
+    def test_legacy_probes_do_not_imply_generation_identity(self):
+        capture = dict(event='damage_population', side=1, overflow=1)
+        result = self.trace(self.birth, capture, dict(self.retire, serial=None))
+        self.assertEqual(result['heap_lifetimes'], [])
+        self.assertEqual(result['unlinked_heap_samples'],
+                         dict(damage_birth=1, damage_population=1, damage_retire=1))
+
+    def test_release_requires_deferred_retirement_of_same_generation(self):
+        retire = dict(self.retire, serial=7, decision='deferred')
+        release = dict(event='damage_release', frame=10193, id=retire['id'], serial=7)
+        capture = dict(event='damage_population', frame=10194, update=14015, side=1,
+                       overflow=1, records=[[retire['id'], 1, 0]], heap_generations=[[retire['id'], 7]])
+        result = self.trace(retire, dict(release, serial=8), release, release, capture)
+        self.assertEqual([r['reason'] for r in result['issues']],
+                         ['release without deferred retirement', 'event after heap release',
+                          'capture after heap release'])
+
+    def test_capture_must_match_heap_records(self):
+        with self.assertRaisesRegex(ValueError, 'inconsistent heap generation'):
+            self.trace(dict(event='damage_population', side=1, overflow=1, records=[],
+                            heap_generations=[[self.birth['id'], 8]]))
+
     def test_preview_or_miss_is_not_a_dispatch_overlap(self):
         for test in (dict(self.collision, preview=1), dict(self.collision, hit=False)):
             row, = self.trace(self.birth, test, self.retire)['damage']

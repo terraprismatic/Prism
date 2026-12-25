@@ -389,6 +389,8 @@ struct DamageCounts {
     shot_callbacks: usize,
     #[cfg(feature = "trial-replay")]
     records: Vec<[u32; 3]>,
+    #[cfg(feature = "trial-replay")]
+    heap_generations: Vec<(usize, Option<u64>)>,
 }
 
 // Priority 27 has 128 inline slots (+0x10..+0x6410). At 0x11ebac
@@ -425,6 +427,12 @@ fn capture_overflow(
             }
             stage.insert(prior, addr, Kind::Core("manager_27_overflow"), &data)?;
             counts.overflow += 1;
+            #[cfg(feature = "trial-replay")]
+            if crate::native::tracing_damage() {
+                counts
+                    .heap_generations
+                    .push((u32_at(&data, 0x90), live.born(addr)));
+            }
         }
         if word(stage, link) != Some(addr as u32)
             || word(stage, link + 8) != Some(prev as u32)
@@ -635,6 +643,9 @@ fn read_stage(
             // Keep detailed samples near capacity and throughout heap lifetimes.
             if !_counts.records.is_empty() && (_counts.active >= 96 || _counts.overflow > 0) {
                 population["records"] = json!(_counts.records);
+            }
+            if !_counts.heap_generations.is_empty() {
+                population["heap_generations"] = json!(_counts.heap_generations);
             }
             report(population);
         }
