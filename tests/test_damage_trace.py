@@ -9,6 +9,32 @@ from pathlib import Path
 trace = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/damage-trace.py"))
 
 
+class BirthPressure(unittest.TestCase):
+    def test_heap_hit_followed_by_inline_reuse(self):
+        # The first shot spills and hits, then an older inline slot opens.
+        # The identical final count alone cannot distinguish the two births.
+        heap = dict(frame=15, id=0x1010001)
+        old = dict(frame=15, id=0x10002, site=0x14f068)
+        new = dict(frame=15, id=0x10003)
+        changes = [(heap, "shot"), (dict(heap, site=0x14fc47), None),
+                   (old, None), (new, "shot")]
+        peak, births = trace["birth_pressure"](dict(frame=15, active=128, overflow=0), changes)
+        self.assertEqual(peak, 128)
+        self.assertEqual(list(births), [("shot", heap["id"], 128, 0x14fc47),
+                                        ("shot", new["id"], 127, None)])
+
+    def test_tag_requires_exhaustion_even_with_other_heap_records(self):
+        with self.assertRaisesRegex(ValueError, "tag disagrees"):
+            trace["birth_pressure"](dict(frame=15, active=129, overflow=2),
+                                    [(dict(frame=15, id=0x1010001), "shot")])
+
+    def test_reject_missing_retirement_or_wrong_frame(self):
+        pop = dict(frame=15, active=1, overflow=0, records=[[1, 1, 1]])
+        for frame in (14, 15):
+            with self.subTest(frame=frame), self.assertRaises(ValueError):
+                trace["birth_pressure"](pop, [(dict(frame=frame, id=2), "shot")])
+
+
 class DamageTrace(unittest.TestCase):
     def setUp(self):
         self.marker = {"event": "damage_rewind", "index": 10, "frame": 100,

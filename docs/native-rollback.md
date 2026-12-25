@@ -1490,6 +1490,33 @@ Check for a tagged birth and 14FC47 retirement before the same side's
 next capture, then inspect the free decision and collector accesses
 after 120718. A missing snapshot entry alone cannot establish a hit.
 
+### How close did a new shot get to spilling and hitting?
+
+Add `--pressure` to the damage reader above for traces with inline
+retirement events. Start at each side's captured active count minus
+overflow and undo that update's events in reverse order. Undoing an
+inline retirement adds one slot in use. Undoing an inline birth removes
+one. Heap events leave this count unchanged. The reader checks each
+birth tag against exhaustion, checks IDs when detailed lists exist,
+and drops pending events at correction and tick boundaries. This infers
+occupancy from the hooks. It does not read the native free chain at
+manager +6440, which 11EAE8 tests before branching to heap allocation.
+
+On both peers of `5701b306b6dd62a0`, the highest occupancy immediately
+before a same-update default hit's birth was **111 of 128**. Suika
+ended 10146 with 107 active. At 10147 one timer expired, then five shots
+were born before shot damage ID 0x14202. That sixth shot hit at 14FC47
+in the same update. Occupancy peaked at 113 and ended at 109. The shot
+would have needed 17 more occupied inline slots at birth to spill.
+
+The first heap shot arrived at 10172. At 10173 three inline retirements
+opened slots before seven shots. The first three used those slots and
+the last four spilled. A world effect then spilled too. Three older
+inline records retired later, leaving 125 inline plus seven heap at
+capture. This explains why an active count over 128 does not establish
+that the next shot must spill. For a follow-up trial, target the last
+four shots of the 10173 burst and check the enemy geometry above.
+
 ### Shared cards
 
 The card loop at 14E82A calls vtable +1C. All 18

@@ -7,6 +7,47 @@ import runpy
 
 open_log = runpy.run_path(str(Path(__file__).with_name("verify-versus.py")))["open_log"]
 HEAP = 0x1000000
+INLINE = 128
+
+
+def birth_pressure(population, changes):
+    """Undo one side's events from the capture, without crossing a restore."""
+    inline = population["active"] - population["overflow"]
+    if not 0 <= inline <= INLINE:
+        raise ValueError("invalid captured inline occupancy")
+    live = None
+    if "records" in population:
+        live = {r[0] for r in population["records"]}
+        if len(live) != population["active"] or sum(not k & HEAP for k in live) != inline:
+            raise ValueError("inconsistent captured damage IDs")
+    peak = inline
+    retired = {}
+    births = []
+    for row, caller in reversed(changes):
+        key = row["id"]
+        heap = bool(key & HEAP)
+        if row["frame"] != population["frame"]:
+            raise ValueError("damage events span multiple native frames")
+        if caller is None:
+            if live is not None:
+                if key in live:
+                    raise ValueError(f"retired damage still active at {row}")
+                live.add(key)
+            retired[key] = row["site"]
+            inline += int(not heap)
+        else:
+            if live is not None:
+                if key not in live:
+                    raise ValueError(f"unexplained disappearance at {row}")
+                live.remove(key)
+            inline -= int(not heap)
+            if heap != (inline == INLINE):
+                raise ValueError(f"damage tag disagrees with {inline} occupied inline slots at {row}")
+            births.append((caller, key, inline, retired.pop(key, None)))
+        peak = max(peak, inline)
+        if not 0 <= inline <= INLINE:
+            raise ValueError(f"invalid inline occupancy at {row}")
+    return peak, reversed(births)
 
 
 def check_rewind(marker, correction, original, replay):
@@ -44,7 +85,7 @@ def check_rewind(marker, correction, original, replay):
     return generations
 
 
-def summarize(lines, audit, frames, rewind_index=None):
+def summarize(lines, audit, frames, rewind_index=None, pressure=False):
     origins = defaultdict(set)
     births = defaultdict(set)
     releases = defaultdict(set)
@@ -56,6 +97,10 @@ def summarize(lines, audit, frames, rewind_index=None):
     pending = defaultdict(dict)
     before_capture = defaultdict(set)
     missing = defaultdict(set)
+    changes = defaultdict(list)
+    closest = {}
+    spills = defaultdict(set)
+    saw_inline_retire = False
     window = []
     marker = None
     replay = []
@@ -80,6 +125,15 @@ def summarize(lines, audit, frames, rewind_index=None):
                 (replay if marker else window).append(row)
         if event == "damage_population":
             last_capture = row["frame"]
+            if pressure:
+                side = row["side"]
+                peak, entries = birth_pressure(row, changes.pop(side, []))
+                for caller, key, used, site in entries:
+                    if key & HEAP:
+                        spills[side, caller].add((last_capture, key))
+                    if caller == "0x14ef4b" and site == 0x14fc47:
+                        sample = (used, peak, last_capture, key)
+                        closest[side] = max(closest.get(side, ()), sample)
             batch = pending.pop(row["side"], {})
             if row.get("records"):
                 live = {r[0] for r in row["records"]}
@@ -89,6 +143,7 @@ def summarize(lines, audit, frames, rewind_index=None):
         if event in ("network_tick", "network_corrected", "damage_rewind"):
             # The independent audit pass takes no population snapshots.
             pending.clear()
+            changes.clear()
         if event == "damage_birth":
             site = hex(row["site"])
             constructor = audit["constructors"][site]
@@ -99,15 +154,20 @@ def summarize(lines, audit, frames, rewind_index=None):
                 if caller not in constructor["callers"]:
                     raise ValueError(f"unknown constructor caller {caller} at {site}")
             origins[row["id"]].add(caller)
+            if pressure:
+                changes[(row["id"] >> 16) & 15].append((row, caller))
             pending[(row["id"] >> 16) & 15][row["id"]] = row["frame"], caller, "-"
             if row["id"] & HEAP:
                 births[row["id"]].add(row["frame"])
         elif event in ("damage_retire", "damage_inline_retire"):
             site = hex(row["site"])
             heap = bool(row["id"] & HEAP)
+            saw_inline_retire |= not heap
             if site not in audit["sites"]["retire"] or heap != (event == "damage_retire"):
                 raise ValueError(f"invalid retirement {row}")
             side = (row["id"] >> 16) & 15
+            if pressure:
+                changes[side].append((row, None))
             birth = pending[side].get(row["id"])
             if birth and birth[0] == row["frame"]:
                 pending[side][row["id"]] = birth[0], birth[1], site
@@ -156,10 +216,19 @@ def summarize(lines, audit, frames, rewind_index=None):
 
     if not origins or not samples:
         raise ValueError("no matching detailed samples in first round")
+    if pressure and not saw_inline_retire:
+        raise ValueError("pressure requires a trace with inline retirements")
     if rewind_index is not None:
         if not repeated or not repeated.issubset(handoffs):
             raise ValueError("missing audited rewind or delayed handoff")
         print(f"rewind {rewind_index} matched {len(repeated)} deferred generations on both passes")
+    for side, (used, peak, frame, key) in sorted(closest.items()):
+        print(f"side {side} closest same-update default hit {key:#x} frame {frame} "
+              f"inline before birth {used}/{INLINE} update peak {peak}")
+    for (side, caller), pairs in sorted(spills.items()):
+        print(f"side {side} heap caller {caller} distinct captured-update births {len(pairs)} "
+              f"frames {sorted({f for f, _ in pairs})}")
+
     def path_name(site):
         label = audit.get("retire_paths", {}).get(site)
         return f"{site} ({label})" if label else site
@@ -199,12 +268,14 @@ if __name__ == "__main__":
     parser.add_argument("frames", nargs="+", type=int)
     parser.add_argument("--rewind-index", type=int,
                         help="verify an isolated audited rewind of existing heap retirements")
+    parser.add_argument("--pressure", action="store_true",
+                        help="reconstruct inline occupancy (requires inline retirement probes)")
     args = parser.parse_args()
     audit = json.loads(args.index.read_text(encoding="utf8"))["damage_records"]
     hits = {}
     for role in ("host", "guest"):
         print(role)
         with open_log(args.archive, role) as lines:
-            hits[role] = summarize(lines, audit, set(args.frames), args.rewind_index)
+            hits[role] = summarize(lines, audit, set(args.frames), args.rewind_index, args.pressure)
     if hits["host"] != hits["guest"]:
         raise ValueError("peers rewound different heap retirements")
