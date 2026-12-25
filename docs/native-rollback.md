@@ -61,7 +61,7 @@ attachment.
   already been applied. Duplicate destinations preserve case numbering.
   Each method lists the jump sites it reaches. This covers all cases,
   including cases outside the stock script corpus.
-* `methods` contains 1,632 task, roster, card, laser, enemy and direct callee entries. The
+* `methods` contains 1,677 task, roster, card, laser, enemy and direct callee entries. The
   graph follows direct calls to exhaustion, treating the indexed heap
   and RNG primitives, 27A0 and 62F2D as leaves. Deduplicate cycles when
   traversing it. The shorter `tasks` witness lists retain a five-edge
@@ -1280,7 +1280,7 @@ each maximum and the first native frame at peak population. Counts
 include speculative and resimulated snapshots. They can miss objects
 created and retired within one update.
 
-The original guest log for `384e6f4c86f094bc` stopped at native frame
+The original guest log for `384e6f4c86f094bc` (build `06668e5f`) stopped at native frame
 10171. Its `unaccounted` event identifies allocation 91641, a live
 200-byte non-array object. Two links in `Manager(0, 27)` point four
 bytes into it. Offset 25424 is 0x10 + 127 × 0xC8 + 8, the last inline
@@ -1321,7 +1321,10 @@ of `scripts/replay-trial.py`. The trial DLL observes the six calls to
 EBP prologue, so the probe saves the caller's return RVA. The inlined
 2D9F5 path needs only the site. Birth reads the full ID at +90 before
 the constructor finishes. Retirement samples tagged IDs and callback
-indices before entering 120320. The snapshot walk records ID, callback
+indices before entering 120320. Untagged nonzero IDs emit
+`damage_inline_retire` without entering the heap decision tracker.
+`damage_records.retire_paths` labels all thirteen call sites. In particular,
+14F068 is shot cleanup and 14FC47 is a default hit. The snapshot walk records ID, callback
 and flags at 96 or more active records or while any heap node remains.
 Run the following with the paired output archive and fresh audit index.
 
@@ -1419,9 +1422,54 @@ Corrections in the 10171..10221 window occurred at 10172 on the host
 and 10174..10175 on the guest. These covered births. Neither peer
 rewound a hit retirement in this window. The trace establishes storage
 lifetime through the synchronous callback return. It does not validate
-the values written by the collector. The remaining cases to exercise
-are a correction crossing 10185..10189 and a heap hit before the first
-capture of its damage record.
+the values written by the collector.
+
+### Rewinding Suika's eight heap hits
+
+For source `384e6f4c86f094bc`, set `PRISM_DAMAGE_TRACE=1` and
+`PRISM_DAMAGE_REWIND=13922` for the local paired replay. The latter
+is a zero-based network index. The original source stops printed during
+input recovery precede the local replay. Use the resulting paired archive
+for both seats in the verifier.
+
+```text
+python scripts/verify-versus.py HOST.zip HOST.zip --pacing
+python scripts/damage-trace.py HOST.zip INDEX.json 9021 10171 10174 10175 10212 --rewind-index 13922
+python tests/test_damage_trace.py
+```
+
+Only a traced first-round archived trial can request this correction.
+It needs all nine checkpoints and no concurrent network correction.
+The reader expects an isolated interval with an advancing native clock,
+two population samples per update and no new heap damage births.
+
+Match `5701b306b6dd62a0` (adapter prefix `8adf201af80ed911`) reached
+logical update 14012 at native frame 10190. Both peers restored 10182
+and reapplied identical inputs through 10190. All 16 population samples
+matched the original pass. The independent repeat matched all 54,943,794
+final checkpoint bytes on each peer. The eight 14FC47 retirements in
+the table above occurred in the same order with the same per-peer
+generations on the original and both replays. Each generation had one
+handoff at the frame listed above. All three rounds agreed on 17,035
+shared states and input pairs. The forced correction occurred in the
+local continuation, after the last recovered submission.
+
+**Same-update hits occurred in inline storage.** Both peers saw the
+same 28 distinct frame/ID pairs on Suika's side at detailed captures
+from 10139 through 10164. For example, at 10139, 14EF4B created IDs
+0x141C3 and 0x141C5. Callback-one records retired at 14FC47 before
+the population walk and were absent from the active list. Across the
+whole first round the probes saw 1,294 such same-frame inline pairs on
+the host and 1,201 on the guest, including speculative histories.
+Detailed lists are only available near capacity or during overflow.
+
+No heap birth retired before its first capture in this trace. The first
+spill at 10171 came from world effect 11CD74. The eight heap shots born
+at 10172..10175 survived to 10185 or later. The next discriminating
+case is a point-blank shot from 14EF4B with all 128 inline slots occupied.
+Check for a tagged birth and 14FC47 retirement before the same side's
+next capture, then inspect the free decision and collector accesses
+after 120718. A missing snapshot entry alone cannot establish a hit.
 
 ### Shared cards
 
