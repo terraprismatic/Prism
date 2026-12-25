@@ -1637,12 +1637,45 @@ with 111 inline slots occupied at birth. At 10174 both saw 142A2 hit
 with 112 slots occupied. The host also simulated a version with 114
 occupied. Counting that version alone would overstate shared pressure.
 
-The next check is to keep the first trajectory until the last advancing
-updates before 10172 and vary vertical movement toward enemy 72321.
-At 10171 its center was 22 units below shot 1014292 in the first run.
-Measure the shot itself and check earlier retirements. A same-update
-heap hit still requires a tagged birth, a dispatch-enabled overlap and
-14FC47 retirement on the same branch before capture.
+#### Late vertical movement
+
+Source `384e6f4c86f094bc`, adapter prefix `42f0616011fef548`. In the
+intermediate run `9eb219e395213be0` both peers agreed on 14,032 updates.
+P2 peaked at 123 captured records. Shot 142A1 hit immediately at 10174
+with 123/128 slots occupied before birth on both peers. No heap births.
+
+Use the same damage and collision settings as above. `--p2-down` replaces
+up with down independently of horizontal movement, focus and attacks.
+In the original confirmed worlds, indices 13892..13901 advance native
+frames 10161..10170. The next two inputs are neutral continuation.
+
+```text
+python scripts/replay-trial.py HOST.zip GUEST.zip --game GAME --p2-down 13892 13902
+python scripts/replay-trial.py HOST.zip GUEST.zip --game GAME --p2-right 13813 13850 --p2-down 13899 13902
+python scripts/damage-trace.py PAIRED.zip INDEX.json 10171 10172 10173 10175 --pressure --collisions
+```
+
+* `ed129c8743a962f2`: 14,002, 3,685 and 1,892 shared updates agreed.
+  P2 reached Y 432 at 10165 and stayed there, only 30 units below the
+  original Y 402. Shot 14298 used inline slot capacity (123 occupied)
+  and did not retire at birth. The first spill was a world effect at
+  10173. Only three shots spilled, all at 10175; all 63 dispatch-enabled
+  birth tests missed. The heap-only probe cannot locate inline 14298.
+* `2ece8793864a4d74`: 14,032 shared updates agreed. P2 ended the tape
+  at Y 414. Both peers retained the ten heap shot births and four heap
+  world births of `6e4b88fda11bd99f`, peaking at 137 records at 10173.
+  All 228 dispatch-enabled and 1,120 preview birth tests missed.
+  At 10171 shot 1014292 stayed at (48.25, 443.96). At 10172 shot
+  1014298 moved from (59.24, 414) to (59.24, 426).
+
+Enemy 72321 was 32.77 and 43.52 units away horizontally from those
+respective shots. Even the half-diagonal of a 16×16 shot plus radius
+12 only reaches 23.32. Changing Y alone cannot close either gap at
+those X positions. Next, compare the pre-birth paths of inline 142A1
+in `9eb219e395213be0` and its preceding shots: vary the start of the
+rightward movement to recover five slots without losing that hit.
+A same-update heap hit still requires a tagged birth, a dispatch-enabled
+overlap and 14FC47 retirement on the same branch before capture.
 
 ### Shared cards
 
