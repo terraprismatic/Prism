@@ -156,8 +156,8 @@ if __name__ == "__main__":
                         help="force P2 down on first-round input indices [START, STOP)")
     parser.add_argument("--p2-unfocus", action="store_true",
                         help="release focus during --p2-right (can change the shot pattern)")
-    experiment.add_argument("--loading-test", choices=("control", "private", "recorded-prefix"),
-                            help="skew rematch loading and select the loading-effect RNG experiment")
+    experiment.add_argument("--loading-test", choices=("control", "private", "recorded-prefix", "playable"),
+                            help="playable uses private loading RNG without skew; other modes skew rematch loading")
     args = parser.parse_args()
     if args.uncapped and not args.game:
         parser.error("--uncapped requires --game")

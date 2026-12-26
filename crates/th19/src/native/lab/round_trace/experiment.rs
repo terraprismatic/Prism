@@ -6,6 +6,7 @@ struct Experiment {
     host: bool,
     private: bool,
     recorded_prefix: bool,
+    skew: bool,
 }
 static TEST: OnceLock<Experiment> = OnceLock::new();
 static ARMED: AtomicBool = AtomicBool::new(false);
@@ -20,9 +21,10 @@ pub(in crate::native::lab) fn install(sites: &mut Vec<(layout::CallSite, *const 
     {
         return;
     }
-    let (private, recorded_prefix) = match std::env::var("PRISM_LOADING_TEST").as_deref() {
+    let mode = std::env::var("PRISM_LOADING_TEST");
+    let (private, recorded_prefix) = match mode.as_deref() {
         Ok("control") => (false, false),
-        Ok("private") => (true, false),
+        Ok("private" | "playable") => (true, false),
         Ok("recorded-prefix") => (true, true),
         _ => return,
     };
@@ -30,6 +32,7 @@ pub(in crate::native::lab) fn install(sites: &mut Vec<(layout::CallSite, *const 
         host: settings.seat == 0,
         private,
         recorded_prefix,
+        skew: mode.as_deref() != Ok("playable"),
     });
     sites.push((
         layout::CallSite {
@@ -81,7 +84,7 @@ unsafe extern "thiscall" fn timer(this: usize, value: u32) -> u32 {
             // batch regardless of how often the dispatcher runs the child.
             advance_shared(base);
         }
-        if test.host {
+        if test.skew && test.host {
             std::thread::sleep(Duration::from_millis(110));
         }
     }
@@ -123,7 +126,7 @@ pub(super) fn observe(base: usize, tick: u32, phase: &str, frame: u32) {
             );
         }
     }
-    if tick == 0 && !test.host {
+    if test.skew && tick == 0 && !test.host {
         std::thread::sleep(Duration::from_millis(180));
     }
 }
