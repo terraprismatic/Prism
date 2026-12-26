@@ -7,6 +7,8 @@ from contextlib import contextmanager
 from itertools import zip_longest
 from pathlib import Path
 
+ROUND_RESULTS = ("confirmed_knockout", "confirmed_timeout")
+
 
 @contextmanager
 def open_log(path, role):
@@ -141,14 +143,14 @@ def rounds(path, seat, pacing=False, *, allow_interrupted=False, observe=None):
                         raise ValueError(f"Selection changed after confirmation in {path}")
                     start["selection"] = selection
                 worlds, inputs, depth, intervals = [], [], [], []
-            elif event in ("network_tick", "network_complete", "confirmed_knockout"):
+            elif event in ("network_tick", "network_complete", *ROUND_RESULTS):
                 if not start:
                     raise ValueError(f"Missing round start in {path}")
                 worlds.extend(row["worlds"])
                 if event != "network_tick":
                     if "victory_ticks" in row:
-                        if row["victory_ticks"] != 60 or event != "confirmed_knockout":
-                            raise ValueError("Incorrect post-knockout interval")
+                        if row["victory_ticks"] != 60 or event not in ROUND_RESULTS:
+                            raise ValueError("Incorrect victory interval")
                         row["motion"] = []
                         positions = set()
                         for i in range(row["victory_ticks"]):
@@ -167,7 +169,7 @@ def rounds(path, seat, pacing=False, *, allow_interrupted=False, observe=None):
                             row["motion"].append(motion["mask"])
                             if motion["position"]:
                                 positions.add(tuple(motion["position"]))
-                        print(f"P{seat+1} saw {len(positions)} distinct winner positions after KO")
+                        print(f"P{seat+1} saw {len(positions)} distinct winner positions after round end")
                     if pacing:
                         report_pacing(seat, start.get("round", 1), intervals)
                         report_damage(seat, start.get("round", 1), damage)
@@ -240,6 +242,30 @@ def summary(seat, start, worlds, inputs, depth, finish):
     return start, worlds, inputs, finish
 
 
+def timeout_winner(world, score):
+    result = world.get("timeout")
+    combat = world.get("combat")
+    if not isinstance(result, dict) or not isinstance(combat, dict):
+        raise ValueError("Missing timeout evidence")
+    flags = result.get("flags")
+    lives = combat.get("lives")
+    wins = result.get("wins")
+    if (world.get("native_frame") != 18000 or result.get("limit") != 18000
+            or type(result.get("remaining")) is not int or result["remaining"] != 0
+            or type(flags) is not int or not 0 <= flags <= 0xffffffff
+            or not flags & 0x80000 or flags & 0x300000 == 0x300000
+            or not isinstance(lives, list) or len(lives) != 2
+            or any(type(n) is not int or n not in (1, 2) for n in lives)
+            or not isinstance(wins, list) or any(type(n) is not int for n in wins)):
+        raise ValueError("Missing decisive timeout")
+    winner = (flags >> 22) & 1
+    expected = score.copy()
+    expected[winner] += 1
+    if wins != expected:
+        raise ValueError("Native timeout score mismatch")
+    return winner
+
+
 def verify_round(host, guest, score, *, evidence=None):
     a, left, p1, one = host
     b, right, p2, two = guest
@@ -275,7 +301,7 @@ def verify_round(host, guest, score, *, evidence=None):
         # Peers can batch different numbers of updates. The digest covers
         # combat even when that optional summary is absent.
         different = left[i] != right[i]
-        if (different and complete and one["event"] == "confirmed_knockout"
+        if (different and complete and one["event"] in ROUND_RESULTS
                 and i + 1 < matched and left[i].get("hash")
                 and right[i].get("hash") and ("combat" in left[i]) != ("combat" in right[i])):
             different = ({k: v for k, v in left[i].items() if k != "combat"} !=
@@ -309,18 +335,26 @@ def verify_round(host, guest, score, *, evidence=None):
     count = min(a["ticks"], max(0, matched - a["delay"]))
     trace = dict(frame=a["frame"], seed=a["seed"], rules=a["rules"], delay=a["delay"],
                  inputs=list(zip(p1[:count], p2[:count])))
-    if complete and one["event"] == "confirmed_knockout" and "round" in a:
+    if complete and one["event"] == "confirmed_timeout" and any(
+            "round" not in start or "score" not in start for start in (a, b)):
+        raise ValueError("Missing timeout round metadata")
+    if complete and one["event"] in ROUND_RESULTS and "round" in a:
         if one.get("motion") != two.get("motion"):
-            raise ValueError("Winner movement inputs differ after knockout")
-        combat = left[matched - 1]["combat"]
-        losers = [i for i in range(2) if combat["lives"][i] == 0 and combat["state"][i] == 2]
-        if len(losers) != 1 or combat["lives"][1-losers[0]] <= 0:
-            raise ValueError("Missing decisive knockout")
-        winner = 1 - losers[0]
+            raise ValueError("Winner movement inputs differ after round end")
+        if one["event"] == "confirmed_timeout":
+            winner = timeout_winner(left[matched - 1], score)
+            if timeout_winner(right[matched - 1], score) != winner:
+                raise ValueError("Timeout winners disagree")
+        else:
+            combat = left[matched - 1]["combat"]
+            losers = [i for i in range(2) if combat["lives"][i] == 0 and combat["state"][i] == 2]
+            if len(losers) != 1 or combat["lives"][1-losers[0]] <= 0:
+                raise ValueError("Missing decisive knockout")
+            winner = 1 - losers[0]
         score[winner] += 1
         for result in (one, two):
             if result["winner"] != winner or result["score"] != score or result["round"] != sum(score):
-                raise ValueError("Incorrect result at knockout")
+                raise ValueError("Incorrect round result")
         print(f"Round {sum(score)}   P{winner+1} wins   {score[0]}-{score[1]}")
         trace.update(winner=winner, score=score.copy())
     return trace, complete, differences

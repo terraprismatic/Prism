@@ -1230,15 +1230,20 @@ impl Run {
             crate::native::hud::advance(depth, plan.next);
             for w in &worlds {
                 link.hashes.push(w.check());
-                if let Some(winner) = w.winner()? {
+                if let Some(winner) = w.winner(self.score)? {
                     let matched = link.end(Some(winner))?;
                     if matched != w.index_from(session.start.frame) {
-                        return Err("unverified knockout");
+                        return Err("unverified round result");
                     }
                     let number = self.score.round();
                     self.score.award(winner)?;
+                    let event = if w.timeout.is_some() {
+                        "confirmed_timeout"
+                    } else {
+                        "confirmed_knockout"
+                    };
                     report(
-                        json!({"event":"confirmed_knockout","frame":frame,"round":number,
+                        json!({"event":event,"frame":frame,"round":number,
                         "winner":winner,"score":self.score,"matched":matched,"victory_ticks":crate::bridge::VICTORY_TICKS,
                         "worlds":worlds.iter().take_while(|x| x.index_from(session.start.frame) <= matched).collect::<Vec<_>>()}),
                     );

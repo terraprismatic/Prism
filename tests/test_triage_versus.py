@@ -21,6 +21,46 @@ def rows(seat):
             dict(event='replay_end', result={'Ok': None})]
 
 
+class Timeout(unittest.TestCase):
+    verifier = runpy.run_path(str(Path(__file__).parents[1] / 'scripts/verify-versus.py'))
+
+    def peer(self, seat, winner):
+        _, start, tick, end, _ = rows(seat)
+        start.update(round=2, score=[0, 1], rules={'wins': 2})
+        score = [1, 1] if winner == 0 else [0, 2]
+        end.update(event='confirmed_timeout', round=2, winner=winner, score=score)
+        world = end['worlds'][0]
+        world.update(native_frame=18000, combat=dict(lives=[1, 2], state=[1, 5]),
+                     timeout=dict(flags=0x4280000 | (winner << 22), limit=18000,
+                                  remaining=0, wins=score.copy()))
+        return start, tick['worlds'] + [world], [seat + 1], end
+
+    def test_native_award(self):
+        for winner in (0, 1):
+            peers = [self.peer(s, winner) for s in (0, 1)]
+            if winner == 0:
+                for peer in peers:
+                    peer[1][-1]['hash'] = 'a' * 32
+            trace, complete, differences = self.verifier['verify_round'](*peers, [0, 1])
+            self.assertTrue(complete)
+            self.assertEqual(differences, 0)
+            self.assertEqual(trace['winner'], winner)
+            peers[1][-1]['winner'] = 1 - winner
+            with self.assertRaisesRegex(ValueError, 'Incorrect round result'):
+                self.verifier['verify_round'](*peers, [0, 1])
+
+    def test_invalid_evidence(self):
+        for key, value in [('wins', [0, 1]), ('remaining', 1), ('remaining', False),
+                           ('flags', 0x4400000), ('flags', 0x4780000), ('limit', 0),
+                           ('native_frame', 17999), ('combat', {'lives': [0, 2]}),
+                           ('combat', {'lives': [True, 2]}), ('combat', None), ('timeout', [])]:
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                world = self.peer(0, 1)[1][-1]
+                target = world if key in world else world['timeout']
+                target[key] = value
+                self.verifier['timeout_winner'](world, [0, 1])
+
+
 class Triage(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()

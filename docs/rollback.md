@@ -243,11 +243,17 @@ the full digest. Compact logs keep it separate so a pre-v10 source can
 still be compared on the original fields. A new source requires the
 script check on the rerun too.
 
-Protocol 11 checks both enemy ID counters live. At a confirmed KO,
+For stock timeouts, look for `confirmed_timeout` at the end of the
+finalized worlds, not just `network_complete`. The last world must show
+native frame 18000, an expired clock, both players alive and one native
+win awarded to the indicated side. Draws are unsupported. Check the 60
+victory inputs and the next round or `match_complete` separately.
+
+Protocol 11 checks both enemy ID counters live. At a confirmed result,
 the native dispatcher can be several predictions ahead. Enemy spawns
 during the victory sequence can advance the counters differently on
 each PC. Compare `round_seed.prior_enemy_ids` with `round_seed.enemy_ids`.
-Only the latter come from the confirmed KO. Prism restores them after
+Only the latter come from the confirmed result. Prism restores them after
 teardown and before either new enemy manager allocates IDs. Older
 recordings may therefore differ in their next round's actor hashes.
 Check the IDs, the script digest and positions before blaming the RNG.

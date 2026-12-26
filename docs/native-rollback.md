@@ -3,7 +3,7 @@
 The [loading animation](#the-loading-animation) accounts for the observed
 ten-draw rematch split. The [ANM audit](#other-animation-consumers) lists
 related candidates. The [priority 41 child](#priority-41-has-a-concrete-child-to-classify)
-now has a confirmed post-timeout failure.
+appeared after rollback ran past a native timeout award in this trial.
 
 All addresses below are hexadecimal RVAs in the stock executable. Add
 0x400000 for the preferred virtual address in objdump. Offsets prefixed
@@ -37,6 +37,15 @@ shared prefixes. The launcher disconnects followed native validation stops.
   including every compact source field on both seats. Both seats reported
   two `transient_timeout` batches of 28. The tape ended at native frame
   18130 without a second-round winner.
+  Replay `df6604c29905ce9c` matched both source prefixes (8,905 then
+  20,327 host / 20,325 guest). At update 20,328, native frame 18000,
+  both confirmed Orin's 0–2 award with lives [1,2], flags 04680000 and
+  clock zero. Both completed 60 victory inputs per round and `replay_end` Ok.
+  At 116BCF the game calls 115540. Controller +140 bit 19 marks a decision;
+  115975 skips draws (mask 300000 set), otherwise bit 22 selects the side
+  incremented at 1159B6. Validate against the previous score using globals
+  22B0C0 + BC + side × C8 and limit/remaining at +A5C/+A60. A timeout
+  followed by a new round remains unverified.
 - `6e92af4339e294f8` (Hisami/Biten): all 26,146 states agreed. Host
   round rates fell from 43.78 to 39.29 to 37.80 Hz. Profile native update
   and capture separately before attributing the cost to scope geometry.
@@ -1308,9 +1317,10 @@ child. Replaying `91074d255b92a9f0` with `PRISM_ENEMY_ARENA=1`,
 appended to the second round after `prepare` produced `4c5a2a42c02ff5c8`.
 Both peers stopped at native frame 18320 after 20,640 matching round-two
 worlds. The sole missing live birth was a non-array 0x200 object linked
-at `Manager(0, 41) + 0x310`. This confirms overlap with active rollback
-in the synthetic continuation, not in the original recording. Trace its
-constructor, outgoing links and release paths before capture or deferral.
+at `Manager(0, 41) + 0x310`. This was presentation 320 frames after the
+native award. Forced button continuation `f0b58319fbe0c467` reached an
+unsafe immediate enemy arena release. Keep that guard and end rollback at
+the confirmed result rather than checkpointing this presentation child.
 
 ### All roster cleanup slots checked
 

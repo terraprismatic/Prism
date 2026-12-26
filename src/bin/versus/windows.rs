@@ -354,14 +354,18 @@ fn pack_log(
                             .ok_or("invalid enemy script digest")?
                             .into();
                     }
-                    if event == "confirmed_knockout" {
+                    if matches!(event.as_str(), "confirmed_knockout" | "confirmed_timeout") {
                         compact["combat"] = w["combat"].take();
+                    }
+                    if w.get("timeout").is_some() {
+                        compact["timeout"] = w["timeout"].take();
+                        compact["native_frame"] = w["native_frame"].take();
                     }
                     *w = compact;
                 }
             }
         }
-        if event == "confirmed_knockout" {
+        if matches!(event.as_str(), "confirmed_knockout" | "confirmed_timeout") {
             writeln!(
                 replay,
                 "{}",

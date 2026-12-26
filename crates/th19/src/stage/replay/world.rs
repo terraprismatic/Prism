@@ -13,6 +13,8 @@ pub(super) struct World {
     wave: Sequence,
     table: String,
     combat: Combat,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) timeout: Option<Timeout>,
     players: [[i32; 8]; 2],
     enemies: [usize; 2],
     // Included explicitly in the live check. Preserve the v10 recording
@@ -27,6 +29,46 @@ pub(super) struct World {
     attack_state: [String; 2],
     lasers: [usize; 2],
     laser_state: [String; 2],
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(super) struct Timeout {
+    flags: u32,
+    limit: usize,
+    remaining: usize,
+    wins: [usize; 2],
+}
+
+impl Timeout {
+    fn read(stage: &Stage, base: usize, combat: Combat) -> Result<Option<Self>> {
+        if stage.frame() != 18000 || combat.lives.contains(&0) {
+            return Ok(None);
+        }
+        let globals = base + layout::VERSUS_GLOBALS;
+        Ok(Some(Self {
+            flags: stage.round.flags,
+            limit: get(stage, globals + 0xa5c)?,
+            remaining: get(stage, globals + 0xa60)?,
+            wins: [get(stage, globals + 0xbc)?, get(stage, globals + 0xc8 + 0xbc)?],
+        }))
+    }
+
+    fn winner(&self, mut score: crate::bridge::Score) -> Result<u8> {
+        // 115975 skips the award for a draw. Otherwise bit 22 selects
+        // the side whose +BC win counter is incremented at 1159B6.
+        if self.limit != 18000 || self.remaining != 0 || self.flags & 0x80000 == 0 {
+            return Err("unverified timeout clock or result");
+        }
+        if self.flags & 0x300000 == 0x300000 {
+            return Err("unsupported timeout draw");
+        }
+        let side = ((self.flags >> 22) & 1) as u8;
+        score.award(side)?;
+        if self.wins != score.0.map(usize::from) {
+            return Err("native timeout score mismatch");
+        }
+        Ok(side)
+    }
 }
 
 fn get(stage: &Stage, address: usize) -> Result<usize> {
@@ -452,7 +494,13 @@ impl World {
         }
     }
 
-    pub(super) fn winner(&self) -> Result<Option<u8>> {
+    pub(super) fn winner(&self, score: crate::bridge::Score) -> Result<Option<u8>> {
+        if let Some(timeout) = &self.timeout {
+            if !self.combat.lives.iter().all(|n| (1..=2).contains(n)) {
+                return Err("invalid timeout lives");
+            }
+            return timeout.winner(score).map(Some);
+        }
         match self.combat.lives {
             [0, 0] => Err("simultaneous knockout"),
             [0, 1..=2] if self.combat.state[0] == 2 => Ok(Some(1)),
@@ -465,6 +513,7 @@ impl World {
     }
 
     pub(super) fn read(stage: &Stage, base: usize) -> Result<Self> {
+        let combat = Combat::read(stage, base)?;
         let mut players = [[0; 8]; 2];
         let mut lasers = [0; 2];
         let mut laser_state: [String; 2] = Default::default();
@@ -503,7 +552,8 @@ impl World {
             rng: Round::rng(stage, base).ok_or("missing world RNG")?,
             wave: Sequence::read(stage, base)?,
             table: wave_table(stage, base)?,
-            combat: Combat::read(stage, base)?,
+            timeout: Timeout::read(stage, base, combat)?,
+            combat,
             players,
             enemies: stage.enemies,
             enemy_ids: [
@@ -581,6 +631,24 @@ impl Confirmations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeout_requires_a_decisive_native_award() {
+        let score = crate::bridge::Score([0, 1]);
+        let mut t = Timeout { flags: 0x4680000, limit: 18000, remaining: 0, wins: [0, 2] };
+        assert_eq!(t.winner(score), Ok(1));
+        t.flags &= !0x400000;
+        assert!(t.winner(score).is_err());
+        t.wins = [1, 1];
+        assert_eq!(t.winner(score), Ok(0));
+        t.remaining = 1;
+        assert!(t.winner(score).is_err());
+        t.remaining = 0;
+        t.flags |= 0x300000;
+        assert!(t.winner(score).is_err());
+        t.flags = layout::ROUND_ACTIVE;
+        assert!(t.winner(score).is_err());
+    }
 
     fn empty() -> Stage {
         Stage::empty(Round {

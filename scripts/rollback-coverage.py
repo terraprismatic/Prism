@@ -538,7 +538,7 @@ def observe(lines, constructors, *, rematch=False, native=False):
         if rematch and not first_round:
             if event == 'network_start':
                 in_second = row['round'] == 2
-            elif event == 'confirmed_knockout':
+            elif event in ('confirmed_knockout', 'confirmed_timeout'):
                 in_second = False
             elif in_second and event == 'damage_birth' and row['id'] & HEAP:
                 if (not row.get('rematch_stress') or row['site'] != 0x120109
