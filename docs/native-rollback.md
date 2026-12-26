@@ -9,6 +9,30 @@ All addresses below are hexadecimal RVAs in the stock executable. Add
 0x400000 for the preferred virtual address in objdump. Offsets prefixed
 with + are relative to an object. Priorities are decimal.
 
+## Arena trial 5fa9ddd0-arena
+
+The 11 host/guest pairs in `games/arena1` share adapter prefix
+`e12becd8989e4acb`. Host-first `verify-versus.py --pacing` passed nine
+matches (161,445 states). Both interrupted matches agreed through their
+shared prefixes. The launcher disconnects followed native validation stops.
+
+- `69149a68dd576d71` (Mamizou/Nazrin): both peers rejected callback 0,
+  registered and declared length 2,688 at native frame 2731. Add only the
+  observed 48 Ã— 56 layout to `stage.rs`. The 512-slot uncapped replay
+  `d173f2e63eeaf134` matched all 3,030 host and 3,028 guest compact worlds
+  using the launcher's separate ECL and world digests. Both replay peers
+  agreed for 3,162 updates through native frame 2823. The continuation
+  beyond the recorded inputs is not a full human match.
+- `91074d255b92a9f0` (Aunn/Orin): 8,905 then 20,325 matching states.
+  At round two frame 18000 both sequences advanced by 77: 21 captured
+  births, 28 more births of 0x6ec bytes no longer live, and 28 remaining
+  events. Last event freed the first such birth. No live births were
+  missing. Trace the allocation sites and `world_2_free` (11C209) by
+  generation before accepting any transient group; size is not identity.
+- `6e92af4339e294f8` (Hisami/Biten): all 26,146 states agreed. Host
+  round rates fell from 43.78 to 39.29 to 37.80 Hz. Profile native update
+  and capture separately before attributing the cost to scope geometry.
+
 ## Reproduce the index
 
 Use Python 3.10+, GNU objdump on PATH and the unpacked stock ECL directory
@@ -1062,7 +1086,7 @@ shared scripts belong in a slab of outer enemy records.
 #### Trial outer-enemy arena
 
 On standalone v1.10c, add `PRISM_ENEMY_ARENA=1` and optionally
-`PRISM_ENEMY_CAPACITY=128` (1–512, default 512) to the paired trial.
+`PRISM_ENEMY_CAPACITY=128` (1ï¿½512, default 512) to the paired trial.
 Only the network bridge trial installs the factory hook. Storage tracing
 is optional. The verified thiscall at 10D453 forwards through D6B50 with
 size 68E4 and alignment argument 4, retaining native locking. Only this
@@ -1119,7 +1143,7 @@ New enemies and native storage retain the full-read path.
 Paired standalone replay of `384e6f4c86f094bc`, zero delay, 75 ms extra
 one-way latency, full logs, no synthetic damage or storage tracing:
 
-| Run | Replay adapter | Match | R1 Hz host/guest | R1 p95 ms | Capture µs per corrected tick |
+| Run | Replay adapter | Match | R1 Hz host/guest | R1 p95 ms | Capture ï¿½s per corrected tick |
 | --- | --- | --- | --- | --- | --- |
 | Previous, native heap | `96edd6e62ae8cdad` | `35166bfe1d5afd3e` | 48.85/48.84 | 44.26/45.62 | 3657/3510 |
 | Arena | `0d82af68f967d97e` | `5c1132efe32edbc6` | 49.27/49.26 | 43.29/44.58 | 3538/3458 |
@@ -1139,7 +1163,7 @@ Do not infer an overall reliability improvement from this test.
 
 After those setup failures, the playable arena variant now routes only
 stream B calls from the identified synchronous loading child during ticks
-0–15 through the private generator described above. This does not advance
+0ï¿½15 through the private generator described above. This does not advance
 shared RNG to a recorded prefix, change seed checks or carry scheduling
 delays into the package. Later waves can differ from native-heap recordings.
 The plain offline-lab variant remains unchanged.

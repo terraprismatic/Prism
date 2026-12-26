@@ -118,6 +118,7 @@ const EFFECT_LAYOUTS: &[(usize, usize)] = &[
     (0, 9 * 56),
     (0, 17 * 56),
     (0, 32 * 56),
+    (0, 48 * 56), // Mamizou vs Nazrin
     (0, 256 * 56), // Yuuma C2
     (1, 0x1f10),
     (2, 0x193c),
