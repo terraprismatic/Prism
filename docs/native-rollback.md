@@ -2,8 +2,8 @@
 
 The [loading animation](#the-loading-animation) accounts for the observed
 ten-draw rematch split. The [ANM audit](#other-animation-consumers) lists
-related candidates. The lifetime of the child at priority 41 owner +0x310
-is a separate question with no confirmed failure.
+related candidates. The [priority 41 child](#priority-41-has-a-concrete-child-to-classify)
+now has a confirmed post-timeout failure.
 
 All addresses below are hexadecimal RVAs in the stock executable. Add
 0x400000 for the preferred virtual address in objdump. Offsets prefixed
@@ -27,8 +27,16 @@ shared prefixes. The launcher disconnects followed native validation stops.
   At round two frame 18000 both sequences advanced by 77: 21 captured
   births, 28 more births of 0x6ec bytes no longer live, and 28 remaining
   events. Last event freed the first such birth. No live births were
-  missing. Trace the allocation sites and `world_2_free` (11C209) by
-  generation before accepting any transient group; size is not identity.
+  missing. Replay `f8b2ff57ca62c635` traced all 28 on each peer through
+  return RVAs 14571A → 11C699 → D6BA7, then 11B2A2 → 11C20E in reverse
+  generation order. Stack matching still rejected `c7a9683794b7652f`.
+  Mark the verified calls at 11C694 and 11C209 directly. At frame 18000
+  require a contiguous live prefix followed by a complete reverse-freed
+  batch with no surviving addresses. Never replay those released slots.
+  The timeout rerun `fb168a59f2142e88` matched 8,905 and 20,458 worlds,
+  including every compact source field on both seats. Both seats reported
+  two `transient_timeout` batches of 28. The tape ended at native frame
+  18130 without a second-round winner.
 - `6e92af4339e294f8` (Hisami/Biten): all 26,146 states agreed. Host
   round rates fell from 43.78 to 39.29 to 37.80 Hz. Profile native update
   and capture separately before attributing the cost to scope geometry.
@@ -1295,11 +1303,14 @@ the owner at 1D1A50 via 1287A. Prism lists 0x530 bytes for this task.
 The two principal releases go directly to 633ED outside the configured
 hooks. The 0x200 size is absent from the current object spawn list.
 Restoring the owner alone would restore an address without restoring the
-child. First sample +0x310 at each priority 41 entry and exit around KO,
-results and the next round. Correlate non-null intervals with retained
-rollback frames and confirm whether Versus ever takes the creation path.
-If disjoint, document the phase boundary. If they overlap, trace the
-child's own links and destructor before adding capture or deferral.
+child. Replaying `91074d255b92a9f0` with `PRISM_ENEMY_ARENA=1`,
+`--uncapped --loading-test playable` and 1,800 extra `[0,0]` input pairs
+appended to the second round after `prepare` produced `4c5a2a42c02ff5c8`.
+Both peers stopped at native frame 18320 after 20,640 matching round-two
+worlds. The sole missing live birth was a non-array 0x200 object linked
+at `Manager(0, 41) + 0x310`. This confirms overlap with active rollback
+in the synthetic continuation, not in the original recording. Trace its
+constructor, outgoing links and release paths before capture or deferral.
 
 ### All roster cleanup slots checked
 

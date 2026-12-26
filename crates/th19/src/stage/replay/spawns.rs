@@ -1,6 +1,6 @@
 //! Reuse storage only when every intervening allocator event is
 //! accounted for. Only newly linked, still-live objects can supply slots.
-//! Same-update laser and ECL releases are evidence only, never replay storage.
+//! Same-update releases are evidence only, never replay storage.
 use super::*;
 use std::collections::BTreeSet;
 use std::mem::MaybeUninit;
@@ -11,8 +11,13 @@ const MAX_PENDING: usize = 64;
 // independently of the offline speculative allocation count.
 const MAX_BIRTHS: usize = 1024;
 const MAX_RESERVED_BYTES: usize = 8 * 1024 * 1024;
+fn timeout_factory(len: usize, array: bool) -> bool {
+    !array && len == 0x6ec && crate::native::WORLD_2_FACTORY.get()
+}
+
 struct Birth {
     serial: u64,
+    timeout_effect: bool,
     released: Option<u64>,
     ptr: *mut u8,
     array: bool,
@@ -367,6 +372,7 @@ impl Tape {
         }
         let mut birth = self.rewindable.swap_remove(index);
         birth.serial = serial;
+        birth.timeout_effect = timeout_factory(len, array);
         self.discarded.remove(&addr);
         self.discarded_bytes -= len;
         self.recycled += 1;
@@ -533,6 +539,7 @@ unsafe fn record_birth(ptr: *mut u8, len: usize, serial: u64, array: bool, zeroe
             std::borrow::Cow::Owned(bytes.into_vec())
         };
         t.remember(Birth {
+            timeout_effect: timeout_factory(len, array),
             #[cfg(feature = "enemy-arena")]
             enemy: !array && len == ENEMY_LEN && crate::native::creating_enemy(),
             #[cfg(feature = "trial-replay")]
@@ -560,6 +567,7 @@ pub(crate) fn releasing(addr: usize, live: &Allocations) {
         laser_array_size(len)
     } else {
         matches!(len, 0x19b0 | 0x1f88 | 0x3c | ecl::CONTEXT | ecl::NODE)
+            || (len == 0x6ec && crate::native::WORLD_2_FREE.get() == addr)
     };
     if !candidate {
         return;
@@ -570,6 +578,7 @@ pub(crate) fn releasing(addr: usize, live: &Allocations) {
         };
         let b = &t.entries[index];
         if b.array != array
+            || (!array && len == 0x6ec && !b.timeout_effect)
             || b.bytes.len() != len
             || b.released.is_some()
             || live.born(addr) != Some(b.serial)
@@ -647,6 +656,31 @@ fn curve_child(entries: &VecDeque<Birth>, index: usize, live: &Allocations) -> b
                 && child.bytes.len() == [(cap + 1) * 56, (cap + 1) * 32, cap * 60][i]
                 && word(&reader, base + offset) == Some(child.ptr.addr() as u32)
         })
+}
+
+// At timeout the world task creates an uninterrupted suffix of world_2
+// effects and destroys the entire list newest first, before capture.
+fn timeout_suffix(prior: u64, live: &Allocations, serials: &[u64]) -> Option<usize> {
+    let start = prior.checked_add(serials.len() as u64)?;
+    let extra = live.sequence().checked_sub(start)?;
+    if extra == 0 || extra % 2 != 0 || !serials.iter().copied().eq(prior + 1..=start) {
+        return None;
+    }
+    let count = usize::try_from(extra / 2).ok()?;
+    TAPE.with_borrow(|t| {
+        let batch = t.entries.iter().skip(t.entries.len().checked_sub(count)?);
+        batch
+            .enumerate()
+            .all(|(i, b)| {
+                b.timeout_effect
+                    && !b.array
+                    && b.bytes.len() == 0x6ec
+                    && b.serial == start + 1 + i as u64
+                    && b.released == Some(live.sequence() - i as u64)
+                    && live.born(b.ptr.addr()).is_none()
+            })
+            .then_some(count)
+    })
 }
 
 fn transient_groups(prior: u64, live: &Allocations, serials: &[u64]) -> Option<(usize, usize)> {
@@ -829,11 +863,29 @@ pub(super) fn transition(
             .any(|(i, &s)| s != prior + i as u64 + 1)
     {
         if mode.is_late()
+            && after.frame() == 18000
+            && let Some(count) = timeout_suffix(prior, live, &serials)
+        {
+            report(json!({"event":"transient_timeout","frame":after.frame(),"count":count}));
+            return Ok(serials);
+        }
+        if mode.is_late()
             && let Some((pairs, curves)) = transient_groups(prior, live, &serials)
         {
             report(json!({"event":"transient_pairs","frame":after.frame(),
                 "pairs":pairs,"curves":curves}));
             return Ok(serials);
+        }
+        if after.frame() == 18000 {
+            TAPE.with_borrow(|t| {
+                let effects = t
+                    .entries
+                    .iter()
+                    .filter(|b| b.serial > prior && b.bytes.len() == 0x6ec)
+                    .map(|b| (b.serial, b.timeout_effect, b.released))
+                    .collect::<Vec<_>>();
+                report(json!({"event":"timeout_rejected","effects":effects}));
+            });
         }
         let events = TAPE.with_borrow(|t| {
             t.entries
@@ -922,6 +974,45 @@ pub(super) fn finish() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeout_requires_exact_reverse_releases_after_retained_births() {
+        let mut live = Allocations::default();
+        let mut slots = vec![[0u8; 0x6ec]; 29];
+        for (i, slot) in slots.iter_mut().enumerate() {
+            crate::native::WORLD_2_FACTORY.set(i != 0);
+            let ptr = slot.as_mut_ptr();
+            // SAFETY: all buffers outlive the synthetic update.
+            unsafe {
+                live.register(ptr, slot.len());
+                record(ptr, slot.len(), live.sequence(), false);
+            }
+        }
+        crate::native::WORLD_2_FACTORY.set(false);
+        for slot in slots[1..].iter_mut().rev() {
+            let ptr = slot.as_mut_ptr();
+            releasing(ptr.addr(), &live);
+            TAPE.with_borrow(|t| {
+                let birth = t.entries.iter().find(|b| b.ptr == ptr).unwrap();
+                assert!(birth.released.is_none());
+            });
+            crate::native::WORLD_2_FREE.set(ptr.addr());
+            releasing(ptr.addr(), &live);
+            crate::native::WORLD_2_FREE.set(0);
+            live.remove(ptr);
+        }
+        assert_eq!(timeout_suffix(0, &live, &[1]), Some(28));
+        assert_eq!(timeout_suffix(0, &live, &[2]), None);
+        assert_eq!(timeout_suffix(0, &live, &[]), None);
+        TAPE.with_borrow_mut(|t| t.entries.back_mut().unwrap().timeout_effect = false);
+        assert_eq!(timeout_suffix(0, &live, &[1]), None);
+        TAPE.with_borrow_mut(|t| {
+            let last = t.entries.back_mut().unwrap();
+            last.timeout_effect = true;
+            last.released = Some(live.sequence());
+        });
+        assert_eq!(timeout_suffix(0, &live, &[1]), None);
+    }
 
     #[test]
     fn transient_curve_requires_all_three_owned_arrays_in_order() {
@@ -1045,6 +1136,7 @@ mod tests {
         TAPE.with_borrow_mut(|t| {
             t.remember(Birth {
                 serial: live.sequence(),
+                timeout_effect: false,
                 released: None,
                 ptr,
                 array: false,

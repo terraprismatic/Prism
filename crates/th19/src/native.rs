@@ -49,6 +49,12 @@ pub(crate) mod hud;
 #[cfg(feature = "offline-lab")]
 mod lab;
 
+#[cfg(feature = "offline-lab")]
+thread_local! {
+    pub(crate) static WORLD_2_FACTORY: Cell<bool> = const { Cell::new(false) };
+    pub(crate) static WORLD_2_FREE: Cell<usize> = const { Cell::new(0) };
+}
+
 #[cfg(feature = "trial-replay")]
 pub(crate) fn tracing_damage() -> bool {
     lab::damage_trace::ENABLED.load(std::sync::atomic::Ordering::Relaxed)

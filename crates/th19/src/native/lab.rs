@@ -81,6 +81,35 @@ const TRIAL_GUEST_CHARACTER: layout::CallSite = layout::CallSite {
 };
 type SelectCursor = unsafe extern "thiscall" fn(usize, u32) -> u32;
 
+const WORLD_FACTORY: layout::CallSite = layout::CallSite {
+    name: "world_2_factory",
+    rva: 0x11c694,
+    instruction: [0xe8, 0xb7, 0xa4, 0xfb, 0xff],
+    target: 0xd6b50,
+    target_prefix: &[0x55, 0x8b, 0xec, 0x6a, 0xff],
+};
+
+unsafe extern "thiscall" fn world_factory(
+    this: *mut c_void,
+    len: usize,
+    align: usize,
+) -> *mut c_void {
+    type Factory = unsafe extern "thiscall" fn(*mut c_void, usize, usize) -> *mut c_void;
+    // Keep the verified D6B50 allocator wrapper and its locking intact.
+    let original =
+        unsafe { std::mem::transmute::<usize, Factory>(lab_base() + WORLD_FACTORY.target) };
+    let prior = WORLD_2_FACTORY.replace(len == 0x6ec && align == 4);
+    let ptr = unsafe { original(this, len, align) };
+    WORLD_2_FACTORY.set(prior);
+    ptr
+}
+
+unsafe extern "C" fn world_free(ptr: *mut c_void) {
+    let prior = WORLD_2_FREE.replace(ptr.addr());
+    unsafe { prism_free(ptr) };
+    WORLD_2_FREE.set(prior);
+}
+
 // The Versus rematch path destroys the old stage at 0x132f8f then
 // constructs the next one at 0x132faa, inside the same dispatcher tick.
 const TRIAL_RESET: layout::CallSite = layout::CallSite {
@@ -728,6 +757,7 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
             (0x162b4, "laser_segment_free"),
             (0x14d5a, "curve_segment_free"),
         ];
+        sites.push((WORLD_FACTORY, world_factory as *const ()));
         for (rva, name) in releases.into_iter().chain(
             network_releases
                 .into_iter()
@@ -738,7 +768,12 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
             site.name = name;
             site.instruction[1..]
                 .copy_from_slice(&((site.target as i32 - rva as i32 - 5).to_le_bytes()));
-            sites.push((site, prism_free as *const ()));
+            let release = if rva == 0x11c209 {
+                world_free
+            } else {
+                prism_free
+            };
+            sites.push((site, release as *const ()));
         }
         let alloc = |rva, name| (rva, BG_ALLOCATE, name, allocate_background as *const ());
         let free = |rva, name| (rva, BG_FREE, name, free_background as *const ());
