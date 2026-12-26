@@ -113,6 +113,13 @@ def archive_path(out):
     return archives[0]
 
 
+def require_uncapped(info, recorded_rounds):
+    for role, peer in info['peers'].items():
+        for row in peer['rounds'][:recorded_rounds]:
+            if not row.get('uncapped_loop'):
+                raise ValueError(f"{role} round {row['round']}: uncapped loop not active; check display mode")
+
+
 def run(game, picks, tape, loading_test=None, *, uncapped=False):
     target = build(game, env=replay_env())
     out = Path(tempfile.mkdtemp(dir=target, prefix="trial-replay-"))
@@ -124,7 +131,16 @@ def run(game, picks, tape, loading_test=None, *, uncapped=False):
         env["PRISM_LOADING_TEST"] = loading_test
     launch(target, out, game, picks, tape, env).check_returncode()
     archive = archive_path(out)
-    verify["verify"](archive, archive, None, not uncapped)
+    if uncapped:
+        diagnostics = runpy.run_path(str(Path(__file__).with_name('triage-versus.py')))
+        info = diagnostics['triage'](archive)
+        if info['category'] != 'success':
+            diagnostics['display'](info)
+            raise ValueError(info['category'])
+        require_uncapped(info, len(tape))
+        print('Verified uncapped replay:', [r['matching_prefix'] for r in info['rounds']])
+    else:
+        verify["verify"](archive, archive, None, True)
 
 
 if __name__ == "__main__":

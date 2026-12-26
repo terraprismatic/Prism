@@ -16,7 +16,7 @@ trial = batch['trial']
 KEY = '384e6f4c86f094bc'
 
 
-def paired(path, *, rng=1, extra=False, desync=False):
+def paired(path, *, rng=1, extra=False, desync=False, uncapped=False):
     players = [[0] * 4] * 2
     with zipfile.ZipFile(path, 'w') as z:
         for seat, role in enumerate(('host', 'guest')):
@@ -25,6 +25,8 @@ def paired(path, *, rng=1, extra=False, desync=False):
                          human_p1=True, delay=0, ticks=2, seed=[1], score=[0, 0],
                          picks=[dict(character=0, card=0)] * 2, initial=dict(players=players)),
                     dict(event='network_corrected', applied=[[], []], stage_us=10)]
+            if uncapped:
+                rows.append(dict(event='replay_uncapped', loop='b5fe0'))
             for i in range(2 + extra):
                 world = dict(frame=91+i, inputs=[1, 2], players=players, hash='same',
                              rng=0 if not i else rng + seat * desync)
@@ -55,6 +57,7 @@ class Batch(unittest.TestCase):
     def fake_launch(self, target, out, game, picks, tape, env, *, log):
         options = self.options.get(out.name, {}).copy()
         code = options.pop('code', 0)
+        options.setdefault('uncapped', env.get('PRISM_REPLAY_UNCAPPED') == '1')
         if not options.pop('missing', False):
             (out / 'logs').mkdir()
             paired(out / 'logs' / 'local-logs-host.zip', **options)
@@ -106,6 +109,11 @@ class Batch(unittest.TestCase):
         self.assertEqual(runs[1]['triage']['category'], 'success')
         self.assertEqual(runs[1]['difference'], dict(round=1, update=2, frame=92,
                                                     reason='different world', fields=['rng']))
+
+    def test_uncapped_requires_native_evidence(self):
+        self.options['native-1'] = dict(uncapped=False)
+        run, = self.invoke('--profiles', 'native', '--uncapped', status=1)
+        self.assertIn('uncapped loop not active', run['failure'])
 
     def test_repeated_control_and_extra_or_missing_world(self):
         self.options['native-2'] = dict(extra=True)

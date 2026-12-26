@@ -26,6 +26,33 @@ pub(super) mod round_trace;
 mod roster;
 mod scope;
 mod selection;
+
+#[cfg(feature = "trial-replay")]
+const FRAME_LOOP: layout::CallSite = layout::CallSite {
+    name: "replay_frame_loop",
+    rva: 0xb777b,
+    instruction: [0xe8, 0x60, 0xe8, 0xff, 0xff],
+    target: 0xb5fe0,
+    target_prefix: &[0x53, 0x8b, 0xdc, 0x83, 0xec, 0x08],
+};
+
+#[cfg(feature = "trial-replay")]
+unsafe extern "thiscall" fn replay_frame_loop(window: usize) -> i32 {
+    type FrameLoop = unsafe extern "thiscall" fn(usize) -> i32;
+    let base = lab_base();
+    if window == base + 0x22cdf0 && crate::stage::replay::network::uncapped_poll() {
+        // B603F saves the previous real sample. Use it as the next deadline
+        // instead of waiting for B60A3's 1/60 s increment. B6074 still checks
+        // the real clock, and the native update, draw and Present all run.
+        // SAFETY: verified v1.10c window singleton on its own dispatch thread.
+        unsafe {
+            let last = ((window + 0x20d0) as *const f64).read_volatile();
+            ((window + 0x20d8) as *mut f64).write_volatile(last);
+        }
+    }
+    // SAFETY: original thiscall target and prefix verified at installation.
+    unsafe { std::mem::transmute::<usize, FrameLoop>(base + FRAME_LOOP.target)(window) }
+}
 pub(super) static CPU: AtomicBool = AtomicBool::new(false);
 static AUTO_MENU: AtomicBool = AtomicBool::new(false);
 static VERIFIED: AtomicBool = AtomicBool::new(false);
@@ -517,6 +544,14 @@ extern "C" fn Initialize(_graphics: *mut c_void) -> bool {
         sites.push((round_trace::CHILD, round_trace::child as *const ()));
         #[cfg(feature = "trial-replay")]
         round_trace::experiment::install(&mut sites);
+        #[cfg(feature = "trial-replay")]
+        if !config.human
+            && config.delay == Some(0)
+            && std::env::var_os("PRISM_TRIAL_REPLAY").is_some()
+            && std::env::var_os("PRISM_REPLAY_UNCAPPED").as_deref() == Some(std::ffi::OsStr::new("1"))
+        {
+            sites.push((FRAME_LOOP, replay_frame_loop as *const ()));
+        }
         #[cfg(feature = "trial-replay")]
         damage_trace::install(&mut sites);
         #[cfg(feature = "enemy-arena")]

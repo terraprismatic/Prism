@@ -445,6 +445,8 @@ thread_local! {
     static VICTORY: std::cell::Cell<Option<(usize, u8, crate::bridge::Score)>> = const {std::cell::Cell::new(None)};
     static LOADING_TRIAL: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static BETWEEN: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+    #[cfg(feature = "trial-replay")]
+    static UNCAPPED: std::cell::Cell<Option<bool>> = const {std::cell::Cell::new(None)};
     static HUMAN_INPUT: std::cell::Cell<u32> = const {std::cell::Cell::new(0)};
     static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
 }
@@ -462,6 +464,18 @@ pub(crate) fn sample_p1(base: usize) {
 // local movement out of the baseline even on those transition polls.
 pub(crate) fn loading_trial() -> bool {
     LOADING_TRIAL.get()
+}
+
+#[cfg(feature = "trial-replay")]
+pub(crate) fn uncapped_poll() -> bool {
+    let Some(reported) = UNCAPPED.get() else {
+        return false;
+    };
+    if !reported {
+        report(json!({"event":"replay_uncapped","loop":"b5fe0"}));
+        UNCAPPED.set(Some(true));
+    }
+    true
 }
 
 pub(crate) fn between_rounds() -> bool {
@@ -812,6 +826,8 @@ impl Run {
         let limit = archived.map_or(script.ticks(), |inputs| inputs.len() + 120);
         if self.network.is_none() {
             LOADING_TRIAL.set(false);
+            #[cfg(feature = "trial-replay")]
+            UNCAPPED.set(archived.map(|_| false));
             let delay = usize::from(settings.delay.unwrap_or_else(|| {
                 prism_rollback::recommended_delay(std::time::Duration::from_millis(BASE_RTT_MS))
             }));
@@ -1247,6 +1263,8 @@ impl Run {
                     crate::native::damage_boundary("after_collect", number);
                     PENDING.set(None);
                     HUMAN_INPUT.set(0);
+                    #[cfg(feature = "trial-replay")]
+                    UNCAPPED.set(None);
                     BETWEEN.set(true);
                     return Ok(());
                 }

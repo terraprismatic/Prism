@@ -19,6 +19,33 @@ Timing fields are independent sums divided by the number of applied ticks
 in corrections logging that field. Do not add overlapping timers. Compare
 only like workloads. Pacing uses positive poll intervals after the first poll.
 
+## Native replay batches
+
+```powershell
+python -B scripts/replay-batch.py HOST.zip GUEST.zip --game target/phase1-clean-13922 --profiles arena arena128 --uncapped
+```
+
+Use a clean standalone v1.10c installation. Pass a combined ZIP twice.
+The default runs `native` then `arena` (512 slots). `arena128` exercises
+fallback. For source `384e6f4c86f094bc`, use `--profiles pressure-damage
+pressure pressure128` for the damage arena alone and with each enemy capacity;
+the runner adds `pressure-native` as the stressed control. Use `--repeat N`
+for a repeated sweep or `--dry-run` to inspect the plan without launching.
+
+One build serves the sequential runs. Each candidate must pass paired triage
+and match its first control's finalized host worlds and round outcomes. Check
+`target/replay-batch-*/report.json` for flags, archives and failure details.
+A failing control invalidates comparisons. Pressure agreement alone does not
+prove that a particular rewind path ran; check the damage trace separately.
+
+`--uncapped` is opt-in for both batch and single `replay-trial.py` runs.
+The developer adapter reuses the previous real timer sample as the next
+frame deadline in the B5FE0 loop during recorded combat only. Menus, loading,
+victory and bot-only rematches retain normal pacing. Other display loops
+are unsupported: require `replay_uncapped` on both seats in recorded rounds.
+The 75 ms simulated packet delay and prediction limits remain active. Faster
+polls can change correction depth. Use paced runs for performance comparisons.
+
 ## Replay enemy storage offline
 
 ```powershell

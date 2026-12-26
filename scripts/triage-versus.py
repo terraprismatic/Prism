@@ -54,6 +54,8 @@ class Peer:
             self.current.setdefault('round', 1)
             self.data['rounds'].append(self.current)
             self.recent.clear()
+        elif event == 'replay_uncapped' and self.current:
+            self.current['uncapped_loop'] = row['loop']
         elif event == 'network_tick' and self.current:
             interval = row.get('interval_us')
             if row['index'] and type(interval) is int and interval > 0:

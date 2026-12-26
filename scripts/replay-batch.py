@@ -8,6 +8,7 @@ from pathlib import Path
 import runpy
 import subprocess
 import tempfile
+import time
 
 trial = runpy.run_path(str(Path(__file__).with_name('replay-trial.py')))
 diagnostics = runpy.run_path(str(Path(__file__).with_name('triage-versus.py')))
@@ -68,7 +69,7 @@ def performance(peers):
                 max_stage_us=max((r['worst_stage']['stage_us'] for r in rows if 'worst_stage' in r), default=None))
 
 
-def evaluate(run, archive, controls, uncapped):
+def evaluate(run, archive, controls, uncapped, recorded_rounds):
     info = diagnostics['triage'](archive)
     run['triage'] = info
     if uncapped:
@@ -82,6 +83,8 @@ def evaluate(run, archive, controls, uncapped):
     if run['exit_code']:
         run['failure'] = f"launcher exited {run['exit_code']}"
         return
+    if uncapped:
+        trial['require_uncapped'](info, recorded_rounds)
     if run['id'] == run['control']:
         controls[run['id']] = archive
     elif run['control'] not in controls:
@@ -120,6 +123,11 @@ def summary(run):
         p = run['performance']
         text += (f" min Hz {p['min_hz']} max p95 {p['max_p95_us']} us"
                  f" corrections {p['corrections']} worst stage {p['max_stage_us']} us")
+    if 'elapsed_s' in run:
+        text += f" ({run['elapsed_s']} s)"
+    if 'triage' in run:
+        text += f" match {run['triage']['peers']['host'].get('match_id', '-')}"
+        text += ' prefixes ' + '/'.join(str(r['matching_prefix']) for r in run['triage']['rounds'])
     return text
 
 
@@ -139,8 +147,8 @@ def main(argv=None):
         parser.error('--repeat must be positive')
     if not args.dry_run and not args.game:
         parser.error('--game required unless --dry-run')
-    if args.json and args.json.resolve() in (args.host.resolve(), args.guest.resolve()):
-        parser.error('report must not overwrite a source archive')
+    if args.json and args.json.exists():
+        parser.error('choose a new report path')
     picks, tape = trial['prepare'](args.host, args.guest)
     source = trial['verify']['match_id'](args.host, 'host')
     if any(p.startswith('pressure') for p in args.profiles) and source != '384e6f4c86f094bc':
@@ -172,12 +180,14 @@ def main(argv=None):
             out.mkdir()
             env = trial['replay_env'](isolated=True, uncapped=args.uncapped)
             env.update(run['flags'])
+            start = time.monotonic()
             with (out / 'launcher.log').open('w') as log:
                 result = trial['launch'](target, out, args.game, picks, tape, env, log=log)
+            run['elapsed_s'] = round(time.monotonic() - start, 2)
             run['exit_code'] = result.returncode
             archive = trial['archive_path'](out)
             run['archive'] = str(archive)
-            evaluate(run, archive, controls, args.uncapped)
+            evaluate(run, archive, controls, args.uncapped, len(tape))
         except diagnostics['ERRORS'] as error:
             run['failure'] = str(error)
         run['passed'] = 'failure' not in run
