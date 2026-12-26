@@ -86,9 +86,20 @@ class Triage(unittest.TestCase):
         self.assertEqual(r['rounds'][0]['first_difference'], 1)
         self.assertEqual(r['peers']['guest']['stop']['frame'], 93)
 
+    def test_animation_rejection_precedes_disconnect(self):
+        self.host[0]['launcher_error'] = 'os error 10054'
+        self.host[3:] = [dict(event='unknown_animation_effect', callback=0, size=2688, registered=2688),
+                         dict(event='network_error', frame=92, reason='unverified animation effect')]
+        r = self.report()
+        self.assertEqual(r['category'], 'unsupported_checkpoint_object')
+        self.assertEqual(r['peers']['host']['checkpoint_diagnostic']['registered'], 2688)
+
     def test_interrupted_allocator(self):
         for peer, reason in zip((self.host, self.guest), ('peer stopped', 'unaccounted allocator event')):
             peer[3:] = [dict(event='network_error', frame=92, reason=reason)]
+        self.guest.insert(3, dict(event='unaccounted', births=[[1, 120, 1, 'world_1'],
+                                                             [2, 1772, None, None]]))
         r = self.report()
+        self.assertEqual(r['peers']['guest']['checkpoint_diagnostic']['non_live_birth_sizes'], {1772: 1})
         self.assertEqual(r['category'], 'allocation_or_ownership_failure')
         self.assertEqual(r['rounds'][0]['matching_prefix'], 1)

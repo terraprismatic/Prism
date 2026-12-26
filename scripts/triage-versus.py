@@ -71,6 +71,12 @@ class Peer:
             if row.get('stage_us', -1) > self.current.get('worst_stage', {}).get('stage_us', -1):
                 self.current['worst_stage'] = dict(depth=depth, **subset(row,
                     'frame native_frame stage_us restore_us update_us discarded recycled reserved_bytes'))
+        elif event in ('unknown_animation_effect', 'unaccounted'):
+            detail = subset(row, 'event callback size registered frame before after last missing')
+            if event == 'unaccounted':
+                detail['non_live_birth_sizes'] = dict(Counter(
+                    size for _, size, live, _ in row.get('births', []) if live is None))
+            self.data.setdefault('checkpoint_diagnostic', dict(round=len(self.data['rounds']), **detail))
         elif event.endswith('_error'):
             self.data.setdefault('first_error', dict(round=len(self.data['rounds']),
                 recent=list(self.recent), **subset(row, 'event frame native_frame reason message')))
@@ -141,7 +147,7 @@ def classify(report):
     reasons = ' '.join(str(value) for p in peers for value in
                        (p.get('first_error'), p.get('end'), p.get('launcher_error'))).lower()
     for category, pattern in [('allocation_or_ownership_failure', r'allocat|ownership|double free'),
-                              ('unsupported_checkpoint_object', r'unsupported .*object|unsupported .*checkpoint'),
+                              ('unsupported_checkpoint_object', r'unsupported .*object|unsupported .*checkpoint|unverified animation effect'),
                               ('rollback_validation_failure', r'restore failed|rollback validation|checkpoint mismatch'),
                               ('transport_or_disconnect', r'disconnect|connection reset|peer stopped|os error 10054')]:
         if re.search(pattern, reasons):
@@ -195,7 +201,7 @@ def display(report):
             print(f"  R{info['round']} {info.get('hz', '-')} Hz  p95 {info.get('p95_us', '-')} us"
                   f"  corrections {info['corrections']}/{info['polls']}"
                   f"  stage {info['per_corrected_tick'].get('stage_us', '-')} us/tick")
-        for field in ('read_error', 'first_error', 'stop', 'launcher_error'):
+        for field in ('read_error', 'checkpoint_diagnostic', 'first_error', 'stop', 'launcher_error'):
             if peer.get(field):
                 print(f'  {field}: {peer[field]}')
     for info in report['rounds']:
